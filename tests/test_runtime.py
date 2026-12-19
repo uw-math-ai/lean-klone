@@ -10,8 +10,13 @@ import unittest
 from pathlib import Path
 
 from lean_klone.runtime import (
+    HostResourceLimits,
     Runner,
+    _read_cgroup_v1_working_set,
+    _read_cgroup_v2_working_set,
     _with_affinity,
+    read_host_resource_limits,
+    read_process_tree_pss_bytes,
     scrub_container_env,
 )
 
@@ -104,6 +109,60 @@ class RuntimeTests(unittest.TestCase):
                     timeout=0.3,
                 )
             self.assertFalse(marker.exists())
+
+    def test_pss_reader(self) -> None:
+        self.assertGreater(read_process_tree_pss_bytes(os.getpid()), 0)
+
+    def test_cgroup_working_set_subtracts_inactive_file_page_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v2 = Path(td) / "v2"
+            v2.mkdir()
+            (v2 / "memory.current").write_text("50000000000\n", encoding="ascii")
+            (v2 / "memory.stat").write_text(
+                "anon 12000000000\nactive_file 8000000000\ninactive_file 25000000000\n",
+                encoding="ascii",
+            )
+            self.assertEqual(_read_cgroup_v2_working_set(v2), 25000000000)
+
+            v1 = Path(td) / "v1"
+            v1.mkdir()
+            (v1 / "memory.usage_in_bytes").write_text("40000000000\n", encoding="ascii")
+            (v1 / "memory.stat").write_text(
+                "inactive_file 1000000000\ntotal_inactive_file 15000000000\n",
+                encoding="ascii",
+            )
+            self.assertEqual(_read_cgroup_v1_working_set(v1), 25000000000)
+
+            v2_nostat = Path(td) / "v2_nostat"
+            v2_nostat.mkdir()
+            (v2_nostat / "memory.current").write_text("12345\n", encoding="ascii")
+            self.assertEqual(_read_cgroup_v2_working_set(v2_nostat), 12345)
+
+    def test_read_host_resource_limits_reads_cgroup_v2_and_vm_maps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cg = Path(td) / "cg"
+            cg.mkdir()
+            (cg / "memory.max").write_text("137438953472\n", encoding="ascii")
+            (cg / "memory.events").write_text("low 0\nhigh 2\noom 1\noom_kill 3\n", encoding="ascii")
+            (cg / "pids.current").write_text("42\n", encoding="ascii")
+            (cg / "pids.max").write_text("4096\n", encoding="ascii")
+            vm_maps = Path(td) / "max_map_count"
+            vm_maps.write_text("65530\n", encoding="ascii")
+
+            limits = read_host_resource_limits(cgroup_dir=cg, vm_max_map_count_path=vm_maps)
+            self.assertIsInstance(limits, HostResourceLimits)
+            self.assertEqual(limits.vm_max_map_count, 65530)
+            self.assertEqual(limits.cgroup_memory_max_bytes, 137438953472)
+            self.assertEqual(limits.cgroup_oom_kills, 3)
+            self.assertEqual(limits.cgroup_pids_current, 42)
+            self.assertEqual(limits.cgroup_pids_max, 4096)
+            self.assertIsNotNone(limits.open_fds)
+            self.assertIsNotNone(limits.fd_soft_limit)
+
+            # "max" values map cleanly to None.
+            (cg / "pids.max").write_text("max\n", encoding="ascii")
+            self.assertIsNone(read_host_resource_limits(cgroup_dir=cg, vm_max_map_count_path=vm_maps).cgroup_pids_max)
+
 
 if __name__ == "__main__":
     unittest.main()

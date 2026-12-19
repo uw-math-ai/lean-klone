@@ -376,3 +376,88 @@ def _read_optional_int(path: Path) -> int | None:
         return int(raw)
     except ValueError:
         return None
+
+
+@dataclass(frozen=True)
+class HostResourceLimits:
+    """Snapshot of host kernel and cgroup resource ceilings relevant to Lean 4 workers."""
+
+    vm_max_map_count: int | None
+    cgroup_memory_max_bytes: int | None
+    cgroup_oom_kills: int | None
+    cgroup_pids_current: int | None
+    cgroup_pids_max: int | None
+    open_fds: int | None
+    fd_soft_limit: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def read_host_resource_limits(
+    *,
+    cgroup_dir: Path | None = None,
+    vm_max_map_count_path: Path | None = None,
+) -> HostResourceLimits:
+    """Read host kernel & cgroup v2 ceilings (`vm.max_map_count`, memory, OOM kills, PIDs, FDs)."""
+    cg = cgroup_dir if cgroup_dir is not None else _find_cgroup_v2_dir()
+    map_path = vm_max_map_count_path if vm_max_map_count_path is not None else Path("/proc/sys/vm/max_map_count")
+    vm_max_maps = _read_optional_int(map_path)
+
+    mem_max: int | None = None
+    oom_kills: int | None = None
+    pids_cur: int | None = None
+    pids_max: int | None = None
+    if cg is not None and cg.is_dir():
+        mem_max = _read_optional_int(cg / "memory.max")
+        events_path = cg / "memory.events"
+        if events_path.is_file():
+            oom_kills = _read_cgroup_stat_field(events_path, "oom_kill")
+        pids_cur = _read_optional_int(cg / "pids.current")
+        pids_max = _read_optional_int(cg / "pids.max")
+
+    open_fds: int | None = None
+    try:
+        open_fds = len(os.listdir("/proc/self/fd"))
+    except OSError:
+        pass
+    fd_soft: int | None = None
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft >= 0:
+            fd_soft = int(soft)
+    except (OSError, ValueError):
+        pass
+
+    return HostResourceLimits(
+        vm_max_map_count=vm_max_maps,
+        cgroup_memory_max_bytes=mem_max,
+        cgroup_oom_kills=oom_kills,
+        cgroup_pids_current=pids_cur,
+        cgroup_pids_max=pids_max,
+        open_fds=open_fds,
+        fd_soft_limit=fd_soft,
+    )
+
+
+def read_cgroup_memory_bytes() -> int | None:
+    """Read current cgroup v2/v1 working-set memory (excluding reclaimable `inactive_file`)."""
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in cg_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hier, controllers, rel_path = parts
+        rel = rel_path.lstrip("/")
+        if hier == "0" and controllers == "":
+            val = _read_cgroup_v2_working_set(Path("/sys/fs/cgroup") / rel)
+            if val is not None:
+                return val
+        elif "memory" in controllers.split(","):
+            val = _read_cgroup_v1_working_set(Path("/sys/fs/cgroup/memory") / rel)
+            if val is not None:
+                return val
+    return None

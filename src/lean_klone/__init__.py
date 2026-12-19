@@ -40,7 +40,10 @@ from .packs import (
     verify_pack_tar,
 )
 from .runtime import (
+    HostResourceLimits,
     Runner,
+    read_cgroup_memory_bytes,
+    read_host_resource_limits,
     read_process_tree_pss_bytes,
 )
 from .store import (
@@ -76,6 +79,7 @@ __all__ = [
     "BaseLayerVerificationReport",
     "BlobStore",
     "BuildJobInfo",
+    "HostResourceLimits",
     "LayerCompatibilityReport",
     "LayerSpec",
     "LayeredWorkspace",
@@ -112,6 +116,8 @@ __all__ = [
     "load_repo_pins",
     "parse_lake_manifest",
     "purge_module_artifacts",
+    "read_cgroup_memory_bytes",
+    "read_host_resource_limits",
     "read_process_tree_pss_bytes",
     "require_compute_node",
     "validate_build_target",
