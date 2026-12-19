@@ -33,6 +33,7 @@ _PIN_CORE_KEYS = frozenset({"id", "pack", "url", "commit", "lean_toolchain"})
 _RECEIPT_CORE_KEYS = frozenset(
     {"schema", "pack", "repo_id", "commit", "lean_toolchain", "bytes", "built", "node", "verified", "sha256", "entry_count"}
 )
+_ARTIFACT_SUFFIXES = (".olean.server", ".olean.private", ".olean", ".ilean")
 _LAKEFILE_LEAN_SRCDIR_RE = re.compile(r'\bsrcDir\s*:=\s*(?:(?:System\.FilePath\.mk\s+|⟨\s*))?"([^"]+)"')
 
 
@@ -469,6 +470,8 @@ class _TarScan:
     manifest_bytes: bytes | None = None
     seen_pkgs: set[str] = field(default_factory=set)
     pkgs_with_git: set[str] = field(default_factory=set)
+    trace_stems: set[str] = field(default_factory=set)
+    olean_stems: set[str] = field(default_factory=set)
 
 
 def _lib_subpath(root_name: str, member_name: str) -> str | None:
@@ -519,8 +522,20 @@ def _scan_tar(tar_path: Path, root_name: str) -> _TarScan:
                     scan.pkgs_with_git.add(parts[3])
 
             lib_rel = _lib_subpath(root_name, name)
-            if lib_rel is not None and lib_rel.endswith(".trace"):
-                scan.trace_count += 1
+            if lib_rel is not None:
+                if lib_rel.endswith(".trace"):
+                    scan.trace_count += 1
+                    stem = name[: -len(".trace")]
+                    for suffix in _ARTIFACT_SUFFIXES:
+                        if stem.endswith(suffix):
+                            stem = stem[: -len(suffix)]
+                            break
+                    scan.trace_stems.add(stem)
+                else:
+                    for suffix in (".olean", ".olean.server", ".olean.private"):
+                        if lib_rel.endswith(suffix):
+                            scan.olean_stems.add(name[: -len(suffix)])
+                            break
     return scan
 
 
@@ -539,9 +554,46 @@ def _check_tar_structure(
             f"no Lake *.trace files under {root_name}/.lake/build/lib/lean/ "
             f"or {root_name}/.lake/packages/*/.lake/build/lib/lean/"
         )
+    else:
+        missing = sorted(scan.trace_stems - scan.olean_stems)
+        if missing:
+            shown = ", ".join(m.removeprefix(f"{root_name}/") for m in missing[:3])
+            more = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
+            msg = (
+                f"{len(missing)} Lake module trace(s) have no matching .olean in {root_name}: {shown}{more} "
+                "(artifact cache without restore? set LAKE_RESTORE_ARTIFACTS=true before packing)"
+            )
+            (warnings if allow_missing_artifacts else errors).append(msg)
 
     if scan.has_root_git:
         warnings.append(f"root git metadata {root_name}/.git is present (pack-repo should exclude it)")
+
+    if scan.has_any_pkgs:
+        git_required: set[str] | None = None
+        if scan.manifest_bytes is not None:
+            try:
+                m_obj = json.loads(scan.manifest_bytes.decode("utf-8"))
+                raw_pkgs = m_obj.get("packages", []) if isinstance(m_obj, Mapping) else []
+                if isinstance(raw_pkgs, list):
+                    git_required = {
+                        e["name"]
+                        for e in raw_pkgs
+                        if isinstance(e, Mapping)
+                        and isinstance(e.get("name"), str)
+                        and e["name"] in scan.seen_pkgs
+                        and e.get("type", "git") == "git"
+                    }
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                git_required = None
+        if git_required is not None:
+            missing_git = sorted(git_required - scan.pkgs_with_git)
+            if missing_git:
+                errors.append(
+                    f"missing .lake/packages/<pkg>/.git metadata in {root_name} for git package(s): "
+                    f"{', '.join(missing_git)} (never use bare --exclude=.git; Lake will re-clone packages)"
+                )
+        elif not scan.has_pkg_git:
+            errors.append(f"missing .lake/packages/*/.git metadata in {root_name} (never use bare --exclude=.git)")
 
 
 def _pin_is_mathlib(pin: RepoPin) -> bool:

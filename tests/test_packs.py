@@ -92,6 +92,28 @@ class PackTests(unittest.TestCase):
             self.assertTrue(report.has_package_git)
             self.assertFalse(report.has_forbidden_root_git)
 
+    def test_missing_traces_or_stripped_package_git_fails(self) -> None:
+        pins = load_repo_pins(REPO_ROOT / "examples/repos.json")
+        pin = pins["brouwer"]
+        with tempfile.TemporaryDirectory() as tmp:
+            no_trace = Path(tmp) / "no-trace.tar"
+            _make_fake_pack(no_trace, pin.pack, include_trace=False)
+            r1 = verify_pack_tar(no_trace, pin=pin, require_receipt=False)
+            self.assertFalse(r1.ok)
+            self.assertTrue(any("*.trace" in e for e in r1.errors))
+
+            no_olean = Path(tmp) / "no-olean.tar"
+            _make_fake_pack(no_olean, pin.pack, include_olean=False)
+            r_pair = verify_pack_tar(no_olean, pin=pin, require_receipt=False)
+            self.assertFalse(r_pair.ok)
+            self.assertTrue(any("no matching .olean" in e for e in r_pair.errors))
+
+            no_pkg_git = Path(tmp) / "no-pkg-git.tar"
+            _make_fake_pack(no_pkg_git, pin.pack, include_pkg_git=False)
+            r2 = verify_pack_tar(no_pkg_git, pin=pin, require_receipt=False)
+            self.assertFalse(r2.ok)
+            self.assertTrue(any(".lake/packages/*/.git" in e for e in r2.errors))
+
     def test_root_git_produces_warning(self) -> None:
         pins = load_repo_pins(REPO_ROOT / "examples/repos.json")
         pin = pins["mathlib4"]
@@ -191,6 +213,18 @@ class PackTests(unittest.TestCase):
             )
             self.assertTrue(verify_pack_tar(tar_dep_ok, pin=lg, require_receipt=False).ok)
 
+            tar_dep_bad = Path(tmp) / "cli-bad.tar"
+            _make_fake_pack(
+                tar_dep_bad,
+                lg.pack,
+                toolchain=lg.lean_toolchain,
+                include_mathlib_dep=False,
+                extra_package="Cli",
+                include_pkg_git=False,
+            )
+            r_bad_git = verify_pack_tar(tar_dep_bad, pin=lg, require_receipt=False)
+            self.assertFalse(r_bad_git.ok)
+            self.assertTrue(any(".lake/packages/*/.git" in e for e in r_bad_git.errors))
 
     def test_legacy_receipt_roundtrips_with_extra_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
