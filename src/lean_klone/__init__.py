@@ -1,5 +1,10 @@
 """lean-klone: Fast, safe, reusable Lean 4 infrastructure for Hyak Klone."""
 
+from .lsp import (
+    LeanLspSession,
+    LspCheckResult,
+    LspDiagnostic,
+)
 from .packs import (
     BaseLayerReceipt,
     BaseLayerVerificationReport,
@@ -41,6 +46,9 @@ __all__ = [
     "BaseLayerVerificationReport",
     "LayerCompatibilityReport",
     "LayeredWorkspace",
+    "LeanLspSession",
+    "LspCheckResult",
+    "LspDiagnostic",
     "PackReceipt",
     "PackagePin",
     "RepoPin",
