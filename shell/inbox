@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Argv-safe container entry point for Python workers and Slurm jobs.
+# Usage:
+#   inbox DIR CMD...
+#   inbox --isolated DIR CMD...
+set -euo pipefail
+_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=env.sh
+source "${LEAN_KLONE_ENV_SH:-$_SCRIPT_DIR/env.sh}"
+inbox "$@"
