@@ -10,7 +10,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from lean_klone.lsp import LeanLspSession
+from lean_klone.lsp import (
+    WATCHED_FILE_CHANGED,
+    WATCHED_FILE_DELETED,
+    LeanLspSession,
+)
 from lean_klone.validation import ValidationError
 
 FAKE_LSP_SERVER = r"""
@@ -135,6 +139,217 @@ class LspLoopTests(unittest.TestCase):
                 LeanLspSession(proj, server_argv=[sys.executable, "-c", "import sys; sys.stderr.write('boom-lsp\\n'); sys.exit(1)"])
             self.assertIn("boom-lsp", str(ctx.exception))
 
+    def test_open_file_lru_eviction_watched_files_and_single_crash_recovery(self) -> None:
+        flaky_lsp = r"""
+import json, pathlib, sys
+
+log_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+crashed_once = set()
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], td["text"])
+        log({"op": "open", "uri": td["uri"]})
+    elif m == "textDocument/didChange":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], msg["params"]["contentChanges"][0]["text"])
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "workspace/didChangeWatchedFiles":
+        log({"op": "watched", "changes": msg["params"]["changes"]})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "FLAKY_ONCE" in text and uri not in crashed_once:
+            crashed_once.add(uri)
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32003, "message": "file worker crashed"}})
+            continue
+        if "ALWAYS_CRASH" in text:
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32003, "message": "permanent worker crash"}})
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            for name, content in (
+                ("A.lean", "theorem a : True := trivial\n"),
+                ("B.lean", "theorem b : True := trivial\n"),
+                ("C.lean", "theorem c : True := trivial\n"),
+                ("Flaky.lean", "-- FLAKY_ONCE\ntheorem f : True := trivial\n"),
+                ("Broken.lean", "-- ALWAYS_CRASH\ntheorem z : True := trivial\n"),
+            ):
+                (proj / name).write_text(content, encoding="utf-8")
+            ev_log = root / "events.jsonl"
+            srv = root / "flaky_lsp.py"
+            srv.write_text(flaky_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(ev_log)], max_open_files=2) as sess:
+                self.assertTrue(sess.check("A.lean").ok)
+                self.assertTrue(sess.check("B.lean").ok)
+                self.assertEqual(sess.open_files, ("A.lean", "B.lean"))
+                # Opening C.lean must evict A.lean (oldest LRU) via didClose.
+                self.assertTrue(sess.check("C.lean").ok)
+                self.assertEqual(sess.open_files, ("B.lean", "C.lean"))
+
+                # notify_watched_files sends workspace/didChangeWatchedFiles and closes deleted URIs.
+                sess.notify_watched_files([("B.lean", WATCHED_FILE_CHANGED), ("C.lean", WATCHED_FILE_DELETED)])
+                self.assertEqual(sess.open_files, ("B.lean",))
+
+                # Single crash auto-recovers once and sets recovered=True.
+                r_flaky = sess.check("Flaky.lean", retry_on_crash=True)
+                self.assertTrue(r_flaky.ok)
+                self.assertTrue(r_flaky.recovered)
+                self.assertTrue(r_flaky.to_dict()["recovered"])
+
+                # Permanent worker crash fails after at most 1 retry (no infinite loop).
+                with self.assertRaises(RuntimeError):
+                    sess.check("Broken.lean", retry_on_crash=True)
+
+            events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+            closed_uris = [e["uri"] for e in events if e["op"] == "close"]
+            self.assertTrue(any(u.endswith("/A.lean") for u in closed_uris))
+            self.assertTrue(any(u.endswith("/C.lean") for u in closed_uris))
+            self.assertTrue(any(e["op"] == "watched" for e in events))
+
+    def test_setup_file_error_forces_reopen_and_close_all_files_reloads(self) -> None:
+        """Reproduces Lean 4's cached `lake setup-file` failure until `didClose` + `didOpen`."""
+        setup_cache_lsp = r"""
+import json, pathlib, sys
+
+flag_path = pathlib.Path(sys.argv[1])
+ev_path = pathlib.Path(sys.argv[2])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+setup_ok = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["version"]
+        # Setup-file only runs on didOpen (matching real Lean 4 LSP watchdog behavior).
+        setup_ok[td["uri"]] = flag_path.exists()
+        log({"op": "open", "uri": td["uri"], "setup_ok": setup_ok[td["uri"]]})
+    elif m == "textDocument/didChange":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["version"]
+        log({"op": "change", "uri": td["uri"]})
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        setup_ok.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver = docs[uri]
+        diags = []
+        if not setup_ok.get(uri, False):
+            diags = [{
+                "severity": 1,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                "message": "failed to run lake setup-file: unknown module Dep",
+            }]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "DepUser.lean").write_text("import Dep\ntheorem ok : True := trivial\n", encoding="utf-8")
+            dep_built = root / "dep.olean"
+            ev_log = root / "events.jsonl"
+            srv = root / "setup_lsp.py"
+            srv.write_text(setup_cache_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(dep_built), str(ev_log)]) as sess:
+                # Before Dep is built, setup-file fails.
+                r1 = sess.check("DepUser.lean")
+                self.assertFalse(r1.ok)
+                self.assertIn("setup-file", r1.diagnostics[0].message)
+
+                # Once Dep is built, next check MUST close+reopen (not just didChange) so setup-file reruns.
+                dep_built.write_text("built", encoding="utf-8")
+                r2 = sess.check("DepUser.lean")
+                self.assertTrue(r2.ok)
+                self.assertEqual(r2.diagnostics, ())
+
+                # Explicit close_all_files closes open docs while keeping the LSP process alive.
+                self.assertEqual(sess.close_all_files(), 1)
+                self.assertEqual(sess.open_files, ())
+                self.assertTrue(sess.is_alive())
+
+            events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+            ops = [e["op"] for e in events]
+            self.assertEqual(ops, ["open", "close", "open", "close"])
+
     def test_timezone_defaults_to_utc_and_preserves_explicit_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -180,6 +395,32 @@ class LspLoopTests(unittest.TestCase):
                 self.assertIn("sorry", err.diagnostics[0].message)
                 self.assertNotIn("has_sorry", err.to_dict())
                 self.assertFalse(hasattr(err, "has_sorry"))
+
+    def test_inbox_invocation_passes_old_flag_by_default_and_respects_old_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj, argv = self._make_server(root)
+            argv_log = root / "inbox_argv.txt"
+            fake_inbox = root / "fake-inbox"
+            fake_inbox.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> \"{argv_log}\"\n"
+                f"exec {argv[0]} {argv[1]}\n",
+                encoding="utf-8",
+            )
+            fake_inbox.chmod(0o755)
+
+            with LeanLspSession(proj, inbox=fake_inbox, isolated=True, init_timeout=10.0):
+                pass
+            with LeanLspSession(proj, inbox=fake_inbox, isolated=True, old=False, init_timeout=10.0):
+                pass
+
+            lines = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertTrue(lines[0].endswith(" lake --old serve"), lines[0])
+            self.assertTrue(lines[1].endswith(" lake serve"), lines[1])
+            self.assertNotIn("--old", lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()

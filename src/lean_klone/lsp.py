@@ -7,9 +7,11 @@ per edit instead of ~10-16s for cold `lake build` + container startup).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -18,10 +20,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .runtime import scrub_container_env
-from .validation import ValidationError
+from .runtime import read_process_tree_pss_bytes, scrub_container_env
+from .validation import ValidationError, validate_positive_int
 
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+WATCHED_FILE_CREATED = 1
+WATCHED_FILE_CHANGED = 2
+WATCHED_FILE_DELETED = 3
 
 
 @dataclass(frozen=True)
@@ -56,14 +61,18 @@ class LspCheckResult:
     ok: bool
     diagnostics: tuple[LspDiagnostic, ...]
     elapsed_s: float
+    recovered: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "file": self.file,
             "ok": self.ok,
             "elapsed_s": round(self.elapsed_s, 3),
             "diagnostics": [d.to_dict() for d in self.diagnostics],
         }
+        if self.recovered:
+            out["recovered"] = True
+        return out
 
 
 def _encode_lsp(msg: Mapping[str, Any]) -> bytes:
@@ -111,30 +120,48 @@ class LeanLspSession:
         *,
         inbox: Path | str | None = None,
         isolated: bool = False,
+        rw_lake: bool = False,
         server_argv: Sequence[str | Path] | None = None,
         init_timeout: float = 180.0,
         extra_env: Mapping[str, str] | None = None,
+        lean_num_threads: int | None = None,
+        cpus: Sequence[int] | None = None,
+        max_open_files: int | None = None,
+        old: bool = True,
     ) -> None:
         self.project_dir = Path(project_dir).resolve()
         if not self.project_dir.is_dir():
             raise ValidationError(f"project directory does not exist: {self.project_dir}")
+        if max_open_files is not None:
+            validate_positive_int(max_open_files, "max_open_files")
+        if lean_num_threads is not None:
+            validate_positive_int(lean_num_threads, "lean_num_threads")
+        self.max_open_files = max_open_files
 
+        lake_cmd = ["lake", "--old", "serve"] if old else ["lake", "serve"]
         if server_argv is not None:
             cmd = [str(a) for a in server_argv]
         elif inbox is not None:
             flags = ["--isolated"] if isolated else []
-            cmd = [str(inbox), *flags, str(self.project_dir), "lake", "serve"]
+            cmd = [str(inbox), *flags, str(self.project_dir), *lake_cmd]
         else:
             if isolated:
                 raise ValidationError("--isolated requires --inbox")
-            cmd = ["lake", "serve"]
+            cmd = lake_cmd
+
+        if cpus:
+            taskset = shutil.which("taskset")
+            if taskset:
+                cmd = [taskset, "-c", ",".join(str(int(c)) for c in cpus), *cmd]
 
         env = os.environ.copy()
         if extra_env:
             env.update(extra_env)
         if isolated:
             env = scrub_container_env(env)
-            env["INBOX_RW_LAKE"] = "0"
+            env["INBOX_RW_LAKE"] = "1" if rw_lake else "0"
+        if lean_num_threads is not None:
+            env["LEAN_NUM_THREADS"] = str(lean_num_threads)
         env.setdefault("TZ", "UTC")
 
         self._stderr_file = tempfile.TemporaryFile(mode="w+b")
@@ -153,16 +180,33 @@ class LeanLspSession:
             raise
         self._buf = bytearray()
         self._next_id = 1
-        self._versions: dict[str, int] = {}
+        self._versions: OrderedDict[str, int] = OrderedDict()
         self._texts: dict[str, str] = {}
         self._from_disk: dict[str, bool] = {}
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
+        self._setup_failed_uris: set[str] = set()
         self._closed = False
         try:
             self._initialize(timeout=init_timeout)
         except Exception:
             self.close()
             raise
+
+    @property
+    def pid(self) -> int:
+        return self._proc.pid
+
+    @property
+    def open_files(self) -> tuple[str, ...]:
+        return tuple(self._rel_from_uri(uri) for uri in self._versions.keys())
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def memory_pss_bytes(self) -> int:
+        if not self.is_alive():
+            return 0
+        return read_process_tree_pss_bytes(self._proc.pid)
 
     def __enter__(self) -> "LeanLspSession":
         return self
@@ -267,11 +311,23 @@ class LeanLspSession:
         )
         self._send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
+    def _evict_lru_if_needed(self, incoming_uri: str) -> None:
+        if self.max_open_files is None or incoming_uri in self._versions:
+            return
+        while len(self._versions) >= self.max_open_files:
+            oldest_uri, _ = self._versions.popitem(last=False)
+            self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": oldest_uri}}})
+            self._texts.pop(oldest_uri, None)
+            self._from_disk.pop(oldest_uri, None)
+            self._diagnostics.pop(oldest_uri, None)
+            self._setup_failed_uris.discard(oldest_uri)
+
     def _sync_file(self, file_path: Path | str, content: str | None = None) -> tuple[str, str]:
         full, rel, uri = self._resolve_file(file_path)
         from_disk = content is None
         text = full.read_text(encoding="utf-8") if from_disk else content
         if uri not in self._versions:
+            self._evict_lru_if_needed(uri)
             self._versions[uri] = 1
             self._diagnostics[uri] = ()
             self._send(
@@ -286,6 +342,7 @@ class LeanLspSession:
         else:
             ver = self._versions[uri] + 1
             self._versions[uri] = ver
+            self._versions.move_to_end(uri)
             self._diagnostics[uri] = ()
             self._send(
                 {
@@ -301,18 +358,110 @@ class LeanLspSession:
         self._from_disk[uri] = from_disk
         return rel, uri
 
-    def check(self, file_path: Path | str, content: str | None = None, *, timeout: float = 120.0) -> LspCheckResult:
-        """Send open/change for `file_path` and wait for Lean's `textDocument/waitForDiagnostics`."""
-        t0 = time.monotonic()
-        rel, uri = self._sync_file(file_path, content)
-        self._request(
-            "textDocument/waitForDiagnostics",
-            {"uri": uri, "version": self._versions[uri]},
-            timeout=timeout,
+    def notify_watched_files(self, changes: Sequence[tuple[Path | str, int]]) -> None:
+        """Send `workspace/didChangeWatchedFiles` so `lake serve` refreshes `.olean`/source changes."""
+        payload: list[dict[str, Any]] = []
+        for path, change_type in changes:
+            if change_type not in (WATCHED_FILE_CREATED, WATCHED_FILE_CHANGED, WATCHED_FILE_DELETED):
+                raise ValidationError(f"invalid watched file change type: {change_type!r}")
+            _, _, uri = self._resolve_file(path)
+            if change_type == WATCHED_FILE_DELETED and uri in self._versions:
+                self._close_uri(uri)
+            payload.append({"uri": uri, "type": change_type})
+        if payload:
+            self._send({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": {"changes": payload}})
+
+    def _close_uri(self, uri: str) -> None:
+        if uri in self._versions:
+            self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
+            self._versions.pop(uri, None)
+            self._texts.pop(uri, None)
+            self._from_disk.pop(uri, None)
+            self._diagnostics.pop(uri, None)
+            self._setup_failed_uris.discard(uri)
+
+    def close_all_files(self) -> int:
+        """Close all open documents (`textDocument/didClose`) while keeping `lake serve` warm.
+
+        Forces the next `check()` to reopen with fresh `.olean`s and re-run `lake setup-file`.
+        """
+        uris = list(self._versions.keys())
+        for uri in uris:
+            self._close_uri(uri)
+        return len(uris)
+
+    @staticmethod
+    def _has_setup_file_error(diags: Sequence[LspDiagnostic]) -> bool:
+        markers = (
+            "setup-file",
+            "unknown module",
+            "unknown package",
+            "bad import",
+            "object file",
+            "failed to read file",
+            "invalid header",
+            "file worker",
         )
+        for d in diags:
+            if d.severity != "error":
+                continue
+            msg = d.message.lower()
+            if any(m in msg for m in markers):
+                return True
+        return False
+
+    def check(
+        self,
+        file_path: Path | str,
+        content: str | None = None,
+        *,
+        timeout: float = 120.0,
+        retry_on_crash: bool = True,
+    ) -> LspCheckResult:
+        """Send open/change for `file_path` and wait for Lean's `textDocument/waitForDiagnostics`.
+
+        When `retry_on_crash=True` and a single file worker crashes or wedges while the parent
+        `lake serve` watchdog stays alive, automatically closes and reopens that URI once.
+        Also reopens a URI whose previous check failed `lake setup-file`/import resolution,
+        since `didChange` alone does not re-run `lake setup-file` in Lean 4's LSP watchdog.
+        """
+        t0 = time.monotonic()
+        _, _, pre_uri = self._resolve_file(file_path)
+        if pre_uri in self._setup_failed_uris:
+            self._close_uri(pre_uri)
+        rel, uri = self._sync_file(file_path, content)
+        recovered = False
+        try:
+            self._request(
+                "textDocument/waitForDiagnostics",
+                {"uri": uri, "version": self._versions[uri]},
+                timeout=timeout,
+            )
+        except (TimeoutError, RuntimeError):
+            if not retry_on_crash or self._proc.poll() is not None:
+                raise
+            # Single recovery attempt: close and reopen only the affected file worker.
+            self._close_uri(uri)
+            rel, uri = self._sync_file(file_path, content)
+            self._request(
+                "textDocument/waitForDiagnostics",
+                {"uri": uri, "version": self._versions[uri]},
+                timeout=timeout,
+            )
+            recovered = True
         diags = self._diagnostics.get(uri, ())
+        if self._has_setup_file_error(diags):
+            self._setup_failed_uris.add(uri)
+        else:
+            self._setup_failed_uris.discard(uri)
         ok = not any(d.severity == "error" for d in diags)
-        return LspCheckResult(file=rel, ok=ok, diagnostics=diags, elapsed_s=time.monotonic() - t0)
+        return LspCheckResult(
+            file=rel,
+            ok=ok,
+            diagnostics=diags,
+            elapsed_s=time.monotonic() - t0,
+            recovered=recovered,
+        )
 
     def goal(self, file_path: Path | str, line: int, col: int, *, timeout: float = 30.0) -> list[str]:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
@@ -325,6 +474,8 @@ class LeanLspSession:
             disk_text = full.read_text(encoding="utf-8")
             if disk_text != self._texts.get(uri):
                 self.check(file_path, timeout=timeout)
+        else:
+            self._versions.move_to_end(uri)
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
@@ -340,12 +491,7 @@ class LeanLspSession:
 
     def close_file(self, file_path: Path | str) -> None:
         _, _, uri = self._resolve_file(file_path)
-        if uri in self._versions:
-            self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
-            self._versions.pop(uri, None)
-            self._texts.pop(uri, None)
-            self._from_disk.pop(uri, None)
-            self._diagnostics.pop(uri, None)
+        self._close_uri(uri)
 
     def close(self) -> None:
         if self._closed:

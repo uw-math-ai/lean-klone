@@ -14,6 +14,9 @@ from .custodian import (
     purge_module_artifacts,
 )
 from .lsp import (
+    WATCHED_FILE_CHANGED,
+    WATCHED_FILE_CREATED,
+    WATCHED_FILE_DELETED,
     LeanLspSession,
     LspCheckResult,
     LspDiagnostic,
@@ -88,6 +91,9 @@ __all__ = [
     "TrustedBaseLayer",
     "UntrustedDerivedLayer",
     "ValidationError",
+    "WATCHED_FILE_CHANGED",
+    "WATCHED_FILE_CREATED",
+    "WATCHED_FILE_DELETED",
     "WorkspaceAnalysis",
     "WorkspaceCustodian",
     "WorkspaceInfo",
