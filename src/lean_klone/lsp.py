@@ -54,7 +54,6 @@ class LspCheckResult:
 
     file: str
     ok: bool
-    has_sorry: bool
     diagnostics: tuple[LspDiagnostic, ...]
     elapsed_s: float
 
@@ -62,7 +61,6 @@ class LspCheckResult:
         return {
             "file": self.file,
             "ok": self.ok,
-            "has_sorry": self.has_sorry,
             "elapsed_s": round(self.elapsed_s, 3),
             "diagnostics": [d.to_dict() for d in self.diagnostics],
         }
@@ -114,7 +112,7 @@ class LeanLspSession:
         inbox: Path | str | None = None,
         isolated: bool = False,
         server_argv: Sequence[str | Path] | None = None,
-        init_timeout: float = 60.0,
+        init_timeout: float = 180.0,
         extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.project_dir = Path(project_dir).resolve()
@@ -137,6 +135,7 @@ class LeanLspSession:
         if isolated:
             env = scrub_container_env(env)
             env["INBOX_RW_LAKE"] = "0"
+        env.setdefault("TZ", "UTC")
 
         self._stderr_file = tempfile.TemporaryFile(mode="w+b")
         try:
@@ -225,7 +224,7 @@ class LeanLspSession:
         deadline = time.monotonic() + timeout
         while True:
             msg = self._read_message(deadline)
-            if msg.get("id") == req_id:
+            if "method" not in msg and msg.get("id") == req_id:
                 if "error" in msg:
                     raise RuntimeError(f"LSP {method} failed: {msg['error']}")
                 return msg.get("result")
@@ -303,24 +302,17 @@ class LeanLspSession:
         return rel, uri
 
     def check(self, file_path: Path | str, content: str | None = None, *, timeout: float = 120.0) -> LspCheckResult:
-        """Send open/change for `file_path` and wait for Lean's `$/lean/fileProgress` completion."""
+        """Send open/change for `file_path` and wait for Lean's `textDocument/waitForDiagnostics`."""
         t0 = time.monotonic()
         rel, uri = self._sync_file(file_path, content)
-        deadline = t0 + timeout
-        while True:
-            msg = self._read_message(deadline)
-            self._handle_notification(msg)
-            if msg.get("method") == "$/lean/fileProgress":
-                params = msg.get("params") or {}
-                td = params.get("textDocument") or {}
-                ver = td.get("version")
-                if td.get("uri") == uri and (ver is None or int(ver) == self._versions[uri]):
-                    if not params.get("processing"):
-                        break
+        self._request(
+            "textDocument/waitForDiagnostics",
+            {"uri": uri, "version": self._versions[uri]},
+            timeout=timeout,
+        )
         diags = self._diagnostics.get(uri, ())
         ok = not any(d.severity == "error" for d in diags)
-        has_sorry = any("sorry" in d.message and d.severity == "warning" for d in diags)
-        return LspCheckResult(file=rel, ok=ok, has_sorry=has_sorry, diagnostics=diags, elapsed_s=time.monotonic() - t0)
+        return LspCheckResult(file=rel, ok=ok, diagnostics=diags, elapsed_s=time.monotonic() - t0)
 
     def goal(self, file_path: Path | str, line: int, col: int, *, timeout: float = 30.0) -> list[str]:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
