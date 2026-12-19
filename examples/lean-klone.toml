@@ -1,0 +1,67 @@
+# Example lean-klone configuration for UW Math AI Lab workloads on Hyak Klone.
+# Paths may reference ${USER} and ${HOME}; environment variables prefixed with
+# LEAN_KLONE_* override fields here.
+
+schema = 1
+
+[lab]
+# Per-user runtime assets on persistent GPFS:
+#   containers/noble-scm.sif
+#   packs/elan-minimal.tar
+#   packs/toolchains/toolchain-<V>.tar{,.ok}
+#   packs/repos/<pack>.tar{,.ok}
+asset_root = "/gscratch/amath/${USER}/lean-klone"
+# Bind mounts exposed in TRUSTED inbox mode (never in --isolated mode).
+trusted_binds = ["/mmfs1", "/gscratch", "/scr"]
+
+[project]
+name = "example-lean-project"
+# Persistent project workspace (runs, logs, small metadata, recipes).
+root = "/gscratch/amath/${USER}/example-lean-project"
+# Optional pinned repo registry (relative paths resolve from this config file's directory).
+repos_file = "repos.json"
+
+[scratch]
+# Node-local NVMe scratch root on compute nodes. Never point this at /gscratch.
+node_root = "/scr/${USER}/lean-klone"
+# Forced TMPDIR inside jobs (overrides Slurm's GPFS TMPDIR).
+tmpdir = "/scr/${USER}/tmp"
+# Purgeable high-capacity tier (~21-day purge on Klone). Only for regenerable artifacts.
+scrubbed_root = "/gscratch/scrubbed/${USER}/example-lean-project"
+scrubbed_retention_days = 21
+
+[slurm]
+account = "amath"
+partition = "cpu-g2"
+ckpt_account = "ckpt-amath"
+ckpt_partition = "ckpt-all"
+python = "/usr/bin/python3.12"
+log_dir = "/gscratch/amath/${USER}/example-lean-project/logs"
+
+[slurm.profiles.toolchain]
+cpus = 2
+mem_gb = 8
+time = "01:00:00"
+
+[slurm.profiles.pack]
+cpus = 16
+mem_gb = 64
+time = "06:00:00"
+
+[slurm.profiles.small]
+cpus = 8
+mem_gb = 64
+time = "04:00:00"
+workers = 4
+
+[slurm.profiles.medium]
+cpus = 8
+mem_gb = 192
+time = "12:00:00"
+workers = 4
+
+[slurm.profiles.mathlib]
+cpus = 16
+mem_gb = 320
+time = "24:00:00"
+workers = 8

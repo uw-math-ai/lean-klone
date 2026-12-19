@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "note": "Example pinned Lean 4 repositories: includes both lean-to-style Mathlib entries (extra metadata preserved) and a minimal standalone non-Mathlib library pin.",
+  "repos": [
+    {
+      "id": "brouwer",
+      "pack": "brouwer-7ad618b",
+      "url": "https://github.com/math-xmum/Brouwer",
+      "commit": "7ad618b835be4eec62dd38b8bb11c8764ae2da1d",
+      "lean_toolchain": "leanprover/lean4:v4.35.0",
+      "mathlib_rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+      "scopes": ["GameTheory", "Gametheory"],
+      "exclude_modules": ["GameTheory", "Gametheory.AxiomAudit"],
+      "size_class": "small"
+    },
+    {
+      "id": "pfr",
+      "pack": "pfr-1899ce8",
+      "url": "https://github.com/teorth/pfr",
+      "commit": "1899ce8ed95fc310cce53d4c7ecfa2beb20ebec4",
+      "lean_toolchain": "leanprover/lean4:v4.37.0-rc1",
+      "mathlib_rev": "c47f9ad906c5ec32a953f99911b446cd26dcc123",
+      "scopes": ["PFR", "PFRPalomar"],
+      "exclude_modules": ["PFR", "PFR.Examples", "PFRPalomar.Solution"],
+      "size_class": "medium"
+    },
+    {
+      "id": "mathlib4",
+      "pack": "mathlib4-348837d",
+      "url": "https://github.com/leanprover-community/mathlib4",
+      "commit": "348837d3aa976624060d7c35c183fff587c5a24a",
+      "lean_toolchain": "leanprover/lean4:v4.37.0-rc1",
+      "mathlib_rev": "348837d3aa976624060d7c35c183fff587c5a24a",
+      "scopes": ["Mathlib"],
+      "exclude_modules": ["Mathlib", "Mathlib.Tactic"],
+      "size_class": "mathlib"
+    },
+    {
+      "id": "lean-graph",
+      "pack": "lean-graph-4fffac3",
+      "url": "https://github.com/uw-math-ai/lean-graph",
+      "commit": "4fffac34af4d2bbc9dddb98ad77b01f29d3edfd0",
+      "lean_toolchain": "leanprover/lean4:v4.37.0-rc1"
+    }
+  ]
+}

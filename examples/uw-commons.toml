@@ -1,0 +1,43 @@
+# Configuration for running `uw-math-ai/uw-commons` on Hyak Klone's shared compile server.
+#
+# Layout (keep lean-klone outputs OUT of the git checkout):
+#   checkout:       /gscratch/amath/$USER/uw-commons                     (never written to)
+#   project.root:   /gscratch/amath/$USER/lean-klone-projects/uw-commons (logs/, runs/)
+#   layers/packs:   /gscratch/scrubbed/$USER/lean-klone/packs/layers     (regenerable, ~7-10 GB each)
+#
+# Render a shared compute-node compile & incremental LSP server job:
+#   lean-klone job render compile-server --config examples/uw-commons.toml \
+#       --profile build --toolchain v4.36.0 --base-layer uw-commons-v4360 \
+#       --out compile-server.job
+
+schema = 1
+
+[lab]
+asset_root = "/gscratch/amath/${USER}/lean-klone"
+
+[project]
+name = "uw-commons"
+# NOT the git checkout: logs/runs live here, never inside the checkout.
+root = "/gscratch/amath/${USER}/lean-klone-projects/uw-commons"
+
+[scratch]
+node_root = "/scr/${USER}/lean-klone"
+tmpdir = "/scr/${USER}/tmp"
+# Base layers are searched under <scrubbed_root>/packs/layers first.
+scrubbed_root = "/gscratch/scrubbed/${USER}/lean-klone"
+
+[slurm]
+account = "amath"
+partition = "cpu-g2"
+python = "/usr/bin/python3.12"
+log_dir = "/gscratch/amath/${USER}/lean-klone-projects/uw-commons/logs"
+
+[slurm.profiles.build]
+cpus = 16
+mem_gb = 64
+time = "04:00:00"
+
+[slurm.profiles.ci]
+cpus = 8
+mem_gb = 32
+time = "01:00:00"
