@@ -1605,6 +1605,123 @@ class CompileServerEngine:
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                 _run_trusted(["lake", "--old", "build", "proofwidgets:widgetPackageLock"])
         refresh_packages_git_index(env_dir / ".lake" / "packages")
+
+    def ensure_environment(
+        self,
+        *,
+        toolchain: str,
+        packages: Sequence[Mapping[str, Any]],
+        name: str | None = None,
+        force: bool = False,
+        fetch_mathlib_cache: bool = True,
+    ) -> dict[str, Any]:
+        """Ensure a dependency base layer exists for `(toolchain, packages)` with HPC headroom advisory."""
+        self._require_not_draining()
+        self._touch_activity()
+        try:
+            validate_version_tag(toolchain)
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+        cleaned_pkgs = self._validate_ensure_packages(packages)
+        req_pins = {p["name"]: p["rev"] for p in cleaned_pkgs}
+
+        with self._guard:
+            existing_layers = list(self._layers.values())
+        for layer in existing_layers:
+            if layer.toolchain == toolchain and manifest_pins_are_subset(req_pins, layer.packages):
+                return {"ok": True, "reused": True, "layer": layer.to_dict(), "elapsed_s": 0.0}
+
+        health = self.health()
+        min_scratch = max(self.config.min_scratch_free_bytes, self.config.min_ensure_scratch_free_bytes)
+        advisory_reasons: list[str] = []
+        if min_scratch > 0 and health.scratch_free_bytes < min_scratch:
+            advisory_reasons.append(
+                f"scratch free {health.scratch_free_bytes / (1024**3):.1f} GiB < ensure floor {min_scratch / (1024**3):.1f} GiB"
+            )
+        if self.config.mem_gb is not None:
+            mem_pct = (health.memory_used_bytes / (self.config.mem_gb * (1024**3))) * 100.0
+            if mem_pct >= self.config.max_ensure_mem_pct:
+                advisory_reasons.append(
+                    f"node working-set memory {mem_pct:.1f}% >= ensure threshold {self.config.max_ensure_mem_pct}%"
+                )
+        if advisory_reasons and not force:
+            raise ApiError(
+                409,
+                "capacity_advisory",
+                "node headroom is tight for provisioning a new cold environment: " + "; ".join(advisory_reasons),
+                retryable=False,
+                details={
+                    "reasons": advisory_reasons,
+                    "scratch_free_bytes": health.scratch_free_bytes,
+                    "memory_used_bytes": health.memory_used_bytes,
+                    "mem_gb": self.config.mem_gb,
+                    "active_workspaces": health.workspaces,
+                    "warm_lsp_sessions": health.warm_lsp_sessions,
+                    "active_builds": health.active_builds,
+                    "registered_layers": len(existing_layers),
+                    "options": [
+                        "Run `lean-klone server advise` to inspect live Klone partitions before booting a second node.",
+                        "Clean idle workspaces (`DELETE /v1/workspaces/<id>`) to reclaim RAM/scratch.",
+                        "Retry with `force: true` to provision on this node anyway.",
+                    ],
+                },
+            )
+
+        self._require_scratch_headroom()
+        t0 = time.monotonic()
+        with self._ensure_lock:
+            with self._guard:
+                for layer in self._layers.values():
+                    if layer.toolchain == toolchain and manifest_pins_are_subset(req_pins, layer.packages):
+                        return {"ok": True, "reused": True, "layer": layer.to_dict(), "elapsed_s": 0.0}
+
+            lean_home = self._ensure_toolchain_loaded(toolchain)
+            pin_digest = hashlib.sha256(
+                json.dumps(sorted(req_pins.items()), separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:10]
+            env_name = name.strip() if name else f"env-{toolchain}-{pin_digest}"
+            try:
+                validate_identifier(env_name, "name")
+            except ValidationError as exc:
+                raise ApiError(400, "invalid_request", str(exc)) from exc
+
+            env_dir = self.envs_dir / env_name
+            if env_dir.exists():
+                shutil.rmtree(env_dir)
+            stage_dir = self.envs_dir / f".stage-{env_name}-{uuid.uuid4().hex[:8]}"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                if self._env_builder is not None:
+                    self._env_builder(stage_dir, toolchain, cleaned_pkgs, lean_home, fetch_mathlib_cache)
+                else:
+                    self._default_build_synthetic_env(
+                        stage_dir,
+                        toolchain,
+                        cleaned_pkgs,
+                        lean_home,
+                        fetch_mathlib_cache,
+                    )
+                os.replace(stage_dir, env_dir)
+            finally:
+                if stage_dir.exists():
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+
+            actual_pins = read_manifest_package_pins(env_dir) or req_pins
+            spec = TrustedBaseLayer(
+                name=env_name,
+                toolchain=toolchain,
+                path=env_dir,
+                packages=actual_pins,
+                allow_metadata_overlay=True,
+                lake_config_file=None,
+            )
+            self.register_layer(spec)
+            return {
+                "ok": True,
+                "reused": False,
+                "layer": spec.to_dict(),
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            }
     def _run_lsp_call(self, rec: WorkspaceCustodian, op_label: str, rel: str, fn: Callable[[], Any]) -> Any:
         oom_before = self._current_oom_kills()
         try:
