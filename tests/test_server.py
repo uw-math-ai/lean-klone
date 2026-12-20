@@ -1,0 +1,1112 @@
+"""Offline unit & adversarial tests for `lean_klone.server`, `lean_klone.client`, and `compile-server` Slurm jobs."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from lean_klone.cli import main as cli_main
+from lean_klone.client import (
+    ClientApiError,
+    CompileServerClient,
+    WorkClient,
+    derive_workspace_id,
+    find_project_root,
+    parse_line_col,
+    read_toolchain_tag,
+    resolve_build_target,
+    resolve_connection_args,
+    select_base_layer,
+)
+from lean_klone.config import load_config
+from lean_klone.runtime import HostResourceLimits
+from lean_klone.custodian import (
+    allocate_server_cpu_slices,
+    classify_worker_failure,
+    extract_lean_imports,
+    purge_module_artifacts,
+)
+from lean_klone.http_api import CompileHttpServer
+from lean_klone.server import ServerConfig
+from lean_klone.store import (
+    TrustedBaseLayer,
+    find_missing_upstream_imports,
+    publish_package_build_artifacts,
+)
+from lean_klone.slurm import render_job_script
+
+FAKE_SERVER_LSP = r"""
+import contextlib
+import importlib.util
+import io
+import json, pathlib, sys
+from urllib.parse import unquote, urlparse
+
+log_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        uri, ver = td["uri"], td["version"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[uri] = (ver, text)
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "workspace/didChangeWatchedFiles":
+        # Verify write-before-LSP ordering: Created/Changed files must already exist on disk!
+        checks = []
+        for ch in msg["params"]["changes"]:
+            p = pathlib.Path(unquote(urlparse(ch["uri"]).path))
+            checks.append({"type": ch["type"], "exists": p.exists(), "name": p.name})
+        log({"op": "watched", "checks": checks})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        diags = []
+        if "BAD_TERM" in text:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}, "severity": 1, "message": "unknown identifier 'BAD_TERM'"})
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m == "$/lean/plainGoal":
+        pos = msg["params"]["position"]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"goals": [f"⊢ True @ {pos['line']}:{pos['character']}"]}})
+"""
+
+
+def _make_fake_layer(root: Path, name: str = "uwc-base", toolchain: str = "v4.36.0") -> tuple[Path, Path]:
+    tc_dir = root / "toolchains" / toolchain
+    (tc_dir / "bin").mkdir(parents=True, exist_ok=True)
+    layer_dir = root / "layers" / name
+    (layer_dir / ".lake" / "packages" / "dep").mkdir(parents=True, exist_ok=True)
+    (layer_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons").mkdir(parents=True, exist_ok=True)
+    (layer_dir / ".lake" / "build" / "ir" / "UWCommons").mkdir(parents=True, exist_ok=True)
+    (layer_dir / "lean-toolchain").write_text(f"leanprover/lean4:{toolchain}\n", encoding="utf-8")
+    (layer_dir / "lakefile.toml").write_text('name = "UWCommons"\ndefaultTargets = ["UWCommons"]\n', encoding="utf-8")
+    (layer_dir / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+    (layer_dir / "UWCommons").mkdir(exist_ok=True)
+    (layer_dir / "UWCommons" / "Base.lean").write_text("module\ntheorem base_thm : True := trivial\n", encoding="utf-8")
+    (layer_dir / ".lake" / "packages" / "dep" / "Dep.lean").write_text("def d := 1\n", encoding="utf-8")
+    return tc_dir, layer_dir
+
+
+def _make_fake_inbox(root: Path) -> Path:
+    inbox = root / "fake-inbox"
+    inbox.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "if [[ \"${1:-}\" == \"--isolated\" ]]; then shift; fi\n"
+        "dir=\"$1\"; shift\n"
+        "cd \"$dir\"\n"
+        "echo \"INBOX_THREADS=${LEAN_NUM_THREADS:-UNSET} TZ=${TZ:-UNSET}\"\n"
+        "echo \"INBOX_ARGV:$*\"\n"
+        "if [[ \"$*\" == *SLEEP_BUILD* ]]; then\n"
+        "  (sleep 30 && touch \"$dir/.grandchild-survived\") &\n"
+        "  wait\n"
+        "fi\n"
+        "if [[ \"$*\" == *FAIL_BUILD* ]]; then\n"
+        "  echo 'error: build failed' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "echo 'Build completed successfully.'\n",
+        encoding="utf-8",
+    )
+    inbox.chmod(inbox.stat().st_mode | stat.S_IXUSR)
+    return inbox
+
+
+class CompileServerTests(unittest.TestCase):
+    def test_allocate_server_cpu_slices(self) -> None:
+        # Single build slot still gets explicit disjoint CPUs (unlike partition_cpus(1) == []).
+        lsp, builds = allocate_server_cpu_slices(list(range(8)), build_slots=1, lsp_cpus=4, build_cpus_per_slot=4)
+        self.assertEqual(builds, ((0, 1, 2, 3),))
+        self.assertEqual(lsp, (4, 5, 6, 7))
+        self.assertTrue(set(lsp).isdisjoint(set(builds[0])))
+
+        # Multi-slot 16-CPU allocation splits cleanly.
+        lsp2, builds2 = allocate_server_cpu_slices(list(range(16)), build_slots=2, lsp_cpus=4, build_cpus_per_slot=6)
+        self.assertEqual(builds2, ((0, 1, 2, 3, 4, 5), (6, 7, 8, 9, 10, 11)))
+        self.assertEqual(lsp2, (12, 13, 14, 15))
+
+        # Tiny 1-core fallback still works cleanly.
+        lsp3, builds3 = allocate_server_cpu_slices([0], build_slots=2)
+        self.assertEqual(lsp3, (0,))
+        self.assertEqual(builds3, ((0,), (0,)))
+
+        # Default (lsp_cpus=None) on >=8 cores balances ~50/50 between LSP and build slots.
+        lsp16, builds16 = allocate_server_cpu_slices(list(range(16)), build_slots=2)
+        self.assertEqual(len(lsp16), 8)
+        self.assertEqual(builds16, ((0, 1, 2, 3), (4, 5, 6, 7)))
+        self.assertEqual(lsp16, (8, 9, 10, 11, 12, 13, 14, 15))
+
+        lsp8_1, builds8_1 = allocate_server_cpu_slices(list(range(8)), build_slots=1)
+        self.assertEqual(builds8_1, ((0, 1, 2, 3),))
+        self.assertEqual(lsp8_1, (4, 5, 6, 7))
+
+        lsp8_2, builds8_2 = allocate_server_cpu_slices(list(range(8)), build_slots=2)
+        self.assertEqual(builds8_2, ((0, 1), (2, 3)))
+        self.assertEqual(lsp8_2, (4, 5, 6, 7))
+
+        # Small core counts (2 and 4 cores) keep graceful non-empty disjoint slices.
+        lsp2c, builds2c = allocate_server_cpu_slices([0, 1], build_slots=1)
+        self.assertEqual(builds2c, ((0,),))
+        self.assertEqual(lsp2c, (1,))
+        lsp4c, builds4c = allocate_server_cpu_slices([0, 1, 2, 3], build_slots=1)
+        self.assertEqual(builds4c, ((0, 1, 2),))
+        self.assertEqual(lsp4c, (3,))
+
+    def test_purge_module_artifacts_removes_all_module_system_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            lib = ws / ".lake/build/lib/lean/UWCommons/KleeMinty"
+            ir = ws / ".lake/build/ir/UWCommons/KleeMinty"
+            lib.mkdir(parents=True)
+            ir.mkdir(parents=True)
+            created = []
+            for p in (
+                lib / "Old.olean",
+                lib / "Old.olean.server",
+                lib / "Old.olean.private",
+                lib / "Old.ilean",
+                lib / "Old.trace",
+                ir / "Old.c",
+                ir / "Old.ir",
+                ir / "Old.o",
+                ir / "Old.setup.json",
+                ir / "Old.irsetup.json",
+            ):
+                p.write_bytes(b"x")
+                created.append(p)
+            keep = lib / "Keep.olean"
+            keep.write_bytes(b"keep")
+
+            purged = purge_module_artifacts(ws, "UWCommons/KleeMinty/Old.lean")
+            self.assertEqual(len(purged), len(created))
+            for p in created:
+                self.assertFalse(p.exists())
+            self.assertTrue(keep.exists())
+
+    def test_end_to_end_unix_socket_sync_check_goal_build_cancel_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            ev_log = root / "lsp_events.jsonl"
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            work_root = root / "server_work"
+            sock_path = work_root / "api.sock"
+            ready_file = root / "runs" / "42.ready.json"
+
+            mem_state = {"bytes": 100 * 1024 * 1024}
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock_path,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir, sha256="abc123"),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                ready_file=ready_file,
+                job_id="42",
+                walltime_s=3600,
+                cpus=(0, 1, 2, 3),
+                mem_gb=1,  # 80% soft limit = ~858 MB
+                lsp_cpus=2,
+                build_slots=1,
+                build_cpus_per_slot=2,
+                max_lsp_sessions=1,
+                max_open_files=6,
+                watchdog_interval_s=60.0,
+            )
+            srv = CompileHttpServer(cfg, memory_reader=lambda: mem_state["bytes"])
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # Verify 0700 dir, 0600 socket, and 0600 zero-secret .ready.json.
+                self.assertEqual(stat.S_IMODE(work_root.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(sock_path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(ready_file.stat().st_mode), 0o600)
+                ready = json.loads(ready_file.read_text(encoding="utf-8"))
+                self.assertEqual(ready["job_id"], "42")
+                self.assertEqual(ready["socket_path"], str(sock_path))
+                self.assertNotIn("token", ready)
+
+                cli = CompileServerClient(socket_path=sock_path)
+                h = cli.health()
+                self.assertEqual(h["state"], "ready")
+                self.assertEqual(h["build_cpu_slices"], [[0, 1]])
+                self.assertEqual(h["lsp_cpus"], [2, 3])
+
+                # Local agent checkout matching base layer metadata + one new file + one base file.
+                checkout = root / "checkout"
+                (checkout / "UWCommons").mkdir(parents=True)
+                (checkout / "UWCommons" / "Base.lean").write_text(
+                    (layer_dir / "UWCommons" / "Base.lean").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                (checkout / "UWCommons" / "Work.lean").write_text("module\ntheorem w : True := trivial\n", encoding="utf-8")
+                (checkout / "formalizations").mkdir()
+                (checkout / "formalizations" / "work.json").write_text('{"scope":"theorem"}\n', encoding="utf-8")
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (checkout / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+
+                # 1. Sync + check + goal.
+                sync1 = cli.sync("ws1", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(sync1["applied"])
+                self.assertIn("UWCommons/Work.lean", sync1["written"])
+                self.assertIn("formalizations/work.json", sync1["written"])
+
+                # Second sync with zero edits writes nothing (preserves mtime).
+                ws_work_file = work_root / "workspaces" / "ws1" / "UWCommons" / "Work.lean"
+                mtime_before = ws_work_file.stat().st_mtime_ns
+                sync2 = cli.sync("ws1", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertEqual(sync2["written"], [])
+                self.assertEqual(ws_work_file.stat().st_mtime_ns, mtime_before)
+
+                chk = cli.check("ws1", ["UWCommons/Work.lean"])
+                self.assertTrue(chk["ok"])
+                gl = cli.goal("ws1", "UWCommons/Work.lean", 2, 10)
+                self.assertEqual(gl["goals"], ["⊢ True @ 1:9"])
+
+                # 2. Editing Base.lean in ws1 must NOT mutate base layer (hardlink safety).
+                (checkout / "UWCommons" / "Base.lean").write_text("module\ntheorem base_thm : True := BAD_TERM\n", encoding="utf-8")
+                cli.sync("ws1", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertNotIn("BAD_TERM", (layer_dir / "UWCommons" / "Base.lean").read_text(encoding="utf-8"))
+                chk_bad = cli.check("ws1", ["UWCommons/Base.lean"])
+                self.assertFalse(chk_bad["ok"])
+
+                # 3. Deleting Work.lean purges ALL Lean 4 module-system artifacts while preserving dirs.
+                ws_dir = work_root / "workspaces" / "ws1"
+                for art in (
+                    ws_dir / ".lake/build/lib/lean/UWCommons/Work.olean",
+                    ws_dir / ".lake/build/lib/lean/UWCommons/Work.olean.private",
+                    ws_dir / ".lake/build/lib/lean/UWCommons/Work.olean.server",
+                    ws_dir / ".lake/build/lib/lean/UWCommons/Work.ilean",
+                    ws_dir / ".lake/build/ir/UWCommons/Work.irsetup.json",
+                ):
+                    art.parent.mkdir(parents=True, exist_ok=True)
+                    art.write_bytes(b"artifact")
+                (checkout / "UWCommons" / "Work.lean").unlink()
+                sync_del = cli.sync("ws1", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertIn("UWCommons/Work.lean", sync_del["deleted"])
+                self.assertGreaterEqual(len(sync_del["purged_artifacts"]), 5)
+                self.assertFalse((ws_dir / ".lake/build/lib/lean/UWCommons/Work.olean.private").exists())
+
+                # Verify write-before-LSP ordering in LSP event log!
+                events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+                watched = [e for e in events if e["op"] == "watched"]
+                self.assertTrue(watched)
+                for ev in watched:
+                    for item in ev["checks"]:
+                        if item["type"] in (1, 2):
+                            self.assertTrue(item["exists"], f"file missing on disk during LSP notify: {item}")
+
+                # 4. Adversarial rejections: metadata mutation, path escape, forbidden binary.
+                (checkout / "lakefile.toml").write_text('name = "Mutated"\n', encoding="utf-8")
+                with self.assertRaises(ClientApiError) as meta_ctx:
+                    cli.sync("ws1", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertEqual(meta_ctx.exception.code, "metadata_change_requires_layer_rebuild")
+                self.assertFalse(meta_ctx.exception.retryable)
+                (checkout / "lakefile.toml").write_text((layer_dir / "lakefile.toml").read_text(encoding="utf-8"), encoding="utf-8")
+
+                with self.assertRaises(ClientApiError) as path_ctx:
+                    cli.check("ws1", ["../escape.lean"])
+                self.assertEqual(path_ctx.exception.code, "invalid_path")
+
+                with self.assertRaises(ClientApiError) as bin_ctx:
+                    cli.submit_build("ws1", argv=["bash", "-c", "id"])
+                self.assertEqual(bin_ctx.exception.code, "invalid_request")
+
+                # 5. Async build: submit (202) -> stream logs -> succeeded, passing LEAN_NUM_THREADS=2 & lake --old build!
+                bld = cli.submit_build("ws1", targets=["UWCommons.Base"], old=True)
+                self.assertIn(bld["state"], ("queued", "running", "succeeded"))
+                logs: list[str] = []
+                done = cli.wait_build(bld["build_id"], poll_interval_s=0.05, on_log=logs.append)
+                self.assertEqual(done["state"], "succeeded")
+                self.assertEqual(done["exit_code"], 0)
+                full_log = "".join(logs)
+                self.assertIn("INBOX_THREADS=2 TZ=UTC", full_log)
+                self.assertIn("lake --old build --no-ansi UWCommons.Base", full_log)
+
+                # 6. Async build cancel kills entire process group (grandchild does not survive).
+                slow = cli.submit_build("ws1", argv=["lake", "build", "SLEEP_BUILD"])
+                for _ in range(40):
+                    st = cli.get_build(slow["build_id"])
+                    if st["state"] == "running":
+                        break
+                    time.sleep(0.05)
+                cli.cancel_build(slow["build_id"])
+                final_slow = cli.wait_build(slow["build_id"], poll_interval_s=0.05)
+                self.assertEqual(final_slow["state"], "cancelled")
+                self.assertFalse((ws_dir / ".grandchild-survived").exists())
+
+                # 7. Workspace-level LSP LRU eviction (max_lsp_sessions = 1).
+                cli.sync("ws2", checkout, toolchain="v4.36.0", base_layer="uwc-base")
+                cli.check("ws2", ["UWCommons/Base.lean"])
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 1)
+
+                # 8. Userspace memory soft-cap watchdog evicts LSP and aborts running build!
+                slow2 = cli.submit_build("ws2", argv=["lake", "build", "SLEEP_BUILD"])
+                for _ in range(40):
+                    if cli.get_build(slow2["build_id"])["state"] == "running":
+                        break
+                    time.sleep(0.05)
+                mem_state["bytes"] = 950 * 1024 * 1024  # > 80% of 1 GB
+                srv.engine.run_watchdog_tick()
+                aborted = cli.wait_build(slow2["build_id"], poll_interval_s=0.05)
+                self.assertEqual(aborted["state"], "failed")
+                self.assertEqual(aborted["reason"], "memory_limit_exceeded")
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 0)
+                mem_state["bytes"] = 100 * 1024 * 1024
+
+                # 9. CLI smoke check (`lean-klone work health`) & drain mode (`503 retryable`).
+                cli_out = io.StringIO()
+                with contextlib.redirect_stdout(cli_out):
+                    self.assertEqual(cli_main(["work", "health", "--socket", str(sock_path)]), 0)
+                self.assertEqual(json.loads(cli_out.getvalue())["state"], "ready")
+                cli.drain()
+                self.assertEqual(cli.health()["state"], "draining")
+                with self.assertRaises(ClientApiError) as drain_ctx:
+                    cli.check("ws2", ["UWCommons/Base.lean"])
+                self.assertEqual(drain_ctx.exception.code, "backend_draining")
+                self.assertTrue(drain_ctx.exception.retryable)
+
+                # 10. Graceful shutdown cleans up socket and .ready.json.
+                cli.shutdown()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+                self.assertFalse(sock_path.exists())
+                self.assertFalse(ready_file.exists())
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_compile_server_slurm_template_no_requeue_and_bash_syntax(self) -> None:
+        cfg = load_config(Path(__file__).resolve().parents[1] / "examples/uw-commons.toml")
+        script = render_job_script(
+            "compile-server",
+            cfg,
+            profile_name="small",
+            toolchain="v4.36.0",
+            base_layer="uw-commons-v4360",
+            use_ckpt=True,  # Even with --ckpt, compile-server MUST NOT emit --requeue!
+        )
+        self.assertNotIn("#SBATCH --requeue", script)
+        self.assertIn('rm -f -- "$READY_FILE"', script)
+        self.assertIn("ulimit -s", script)
+        self.assertIn("server run", script)
+        self.assertIn("--isolated", script)
+        self.assertIn("api.sock", script)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "compile-server.sh"
+            p.write_text(script, encoding="utf-8")
+            res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--auto-materialize-imports", script)
+        self.assertIn("--trace-jsonl", script)
+        self.assertIn('--lake-config-file "$LAKE_CONFIG"', script)
+        # uw-commons small profile defaults to 64 GB -> MAX_LSP_SESSIONS defaults to 4.
+        self.assertIn('--max-lsp-sessions "${MAX_LSP_SESSIONS:-4}"', script)
+
+        # Verify memory-scaled MAX_LSP_SESSIONS defaults across <48G, 48-95G, and >=96G profiles.
+        script_low = render_job_script(
+            "compile-server", cfg, profile_name="ci", toolchain="v4.36.0", base_layer="uw-commons-v4360"
+        )  # 32 GB -> 2
+        self.assertIn('--max-lsp-sessions "${MAX_LSP_SESSIONS:-2}"', script_low)
+        cfg_ex = load_config(Path(__file__).resolve().parents[1] / "examples/lean-klone.toml")
+        script_mid = render_job_script(
+            "compile-server", cfg_ex, profile_name="small", toolchain="v4.36.0", base_layer="uw-commons-v4360"
+        )  # 64 GB -> 4
+        self.assertIn('--max-lsp-sessions "${MAX_LSP_SESSIONS:-4}"', script_mid)
+        script_hi = render_job_script(
+            "compile-server", cfg_ex, profile_name="medium", toolchain="v4.36.0", base_layer="uw-commons-v4360"
+        )  # 192 GB -> 6
+        self.assertIn('--max-lsp-sessions "${MAX_LSP_SESSIONS:-6}"', script_hi)
+
+    def test_extract_lean_imports_module_system_and_comments(self) -> None:
+        src = """
+/- outer comment
+   /- nested comment
+      import Fake.Nested
+   -/
+   import Fake.Outer
+-/
+-- import Fake.LineComment
+module
+prelude
+public import Mathlib.Topology.Compactness -- trailing comment
+meta import Lean
+public meta import TauCeti.Optimization.Basic
+import all UWCommons.KleeMinty.DeformedCube
+private import LeanPool.Helper
+
+/-- docstring mentioning
+import Fake.InDocstring
+-/
+def foo : Nat := 1
+"""
+        self.assertEqual(
+            extract_lean_imports(src),
+            [
+                "Mathlib.Topology.Compactness",
+                "Lean",
+                "TauCeti.Optimization.Basic",
+                "UWCommons.KleeMinty.DeformedCube",
+                "LeanPool.Helper",
+            ],
+        )
+
+    def test_on_demand_upstream_materialization_trust_boundary_and_shared_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            # Add upstream package sources WITHOUT prebuilt .oleans in the base layer.
+            (layer_dir / ".lake/packages/mathlib/Mathlib/Analysis").mkdir(parents=True)
+            (layer_dir / ".lake/packages/mathlib/Mathlib/Analysis/Convex.lean").write_text(
+                "module\ntheorem convex_thm : True := trivial\n", encoding="utf-8"
+            )
+            (layer_dir / ".lake/packages/lean-pool/LeanPool").mkdir(parents=True)
+            (layer_dir / ".lake/packages/lean-pool/LeanPool/Helper.lean").write_text(
+                "module\ntheorem pool_helper : True := trivial\n", encoding="utf-8"
+            )
+
+            trusted_calls_log = root / "trusted_calls.log"
+            # Fake inbox that differentiates trusted (materialize) vs --isolated (build)
+            # and asserts ZERO agent files exist in the trusted upstream staging dir!
+            fake_inbox = root / "mat-inbox"
+            fake_inbox.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+iso=0
+if [[ "${{1:-}}" == "--isolated" ]]; then iso=1; shift; fi
+dir="$1"; shift
+cd "$dir"
+if [[ "$iso" == "0" ]]; then
+  # Trust boundary assertion: agent-written file MUST NOT exist in trusted staging dir!
+  if [[ -e "$dir/UWCommons/AgentCode.lean" ]]; then
+    echo "TRUST_BOUNDARY_VIOLATION: agent code present in trusted staging dir!" >&2
+    exit 99
+  fi
+  if [[ "${{LAKE_RESTORE_ARTIFACTS:-}}" != "true" ]]; then
+    echo "MISSING_RESTORE_ARTIFACTS" >&2
+    exit 98
+  fi
+  echo "$*" >> "{trusted_calls_log}"
+  if [[ "$1 $2 $3" == "lake exe mathlib/cache" ]]; then
+    # Simulate Mathlib cache restoring Convex.olean
+    mkdir -p "$dir/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Analysis"
+    echo "olean" > "$dir/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Analysis/Convex.olean"
+    exit 0
+  fi
+  # Simulate `lake --old build --no-ansi LeanPool.Helper` compiling LeanPool from source
+  for arg in "$@"; do
+    if [[ "$arg" == LeanPool.* ]]; then
+      rel="${{arg//.//}}.olean"
+      mkdir -p "$dir/.lake/packages/lean-pool/.lake/build/lib/lean/$(dirname "$rel")"
+      echo "olean" > "$dir/.lake/packages/lean-pool/.lake/build/lib/lean/$rel"
+    fi
+  done
+  exit 0
+fi
+# Isolated build: verify both upstream .oleans are now present locally!
+test -f "$dir/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Analysis/Convex.olean"
+test -f "$dir/.lake/packages/lean-pool/.lake/build/lib/lean/LeanPool/Helper.olean"
+echo "ISOLATED_BUILD_OK"
+""",
+                encoding="utf-8",
+            )
+            fake_inbox.chmod(fake_inbox.stat().st_mode | stat.S_IXUSR)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            sock = root / "srv" / "api.sock"
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=1,
+                auto_materialize_imports=True,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "checkout"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/AgentCode.lean").write_text(
+                    "module\n"
+                    "public import Mathlib.Analysis.Convex\n"
+                    "import LeanPool.Helper\n"
+                    "import TotallyFake.TypoModule\n"
+                    "theorem my_thm : True := trivial\n",
+                    encoding="utf-8",
+                )
+
+                # Agent 1 sync triggers automatic upstream materialization!
+                res1 = cli.sync("agent1", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(res1["applied"])
+                self.assertEqual(sorted(res1["materialized_imports"]), ["LeanPool.Helper", "Mathlib.Analysis.Convex"])
+                # Base layer on /scr must remain untouched!
+                self.assertFalse((layer_dir / ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Analysis/Convex.olean").exists())
+
+                # Isolated build in agent1 now sees both upstream .oleans offline!
+                b1 = cli.submit_build("agent1", targets=["UWCommons.AgentCode"])
+                self.assertEqual(cli.wait_build(b1["build_id"], poll_interval_s=0.02)["state"], "succeeded")
+
+                calls_after_a1 = trusted_calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(calls_after_a1), 2)  # 1 cache get (Mathlib) + 1 lake build (LeanPool)
+
+                # Agent 2 shares the per-layer shared-packages symlink, so both materialized
+                # upstream .oleans are already visible immediately (ZERO extra materialization or trusted calls!).
+                res2 = cli.sync("agent2", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertEqual(res2["materialized_imports"], [])
+                self.assertEqual(len(trusted_calls_log.read_text(encoding="utf-8").splitlines()), 2)
+                ws2_pkgs = root / "srv" / "workspaces" / "agent2" / ".lake" / "packages"
+                self.assertTrue(ws2_pkgs.is_symlink())
+                self.assertTrue((ws2_pkgs / "mathlib/.lake/build/lib/lean/Mathlib/Analysis/Convex.olean").is_file())
+                self.assertTrue((ws2_pkgs / "lean-pool/.lake/build/lib/lean/LeanPool/Helper.olean").is_file())
+                b2 = cli.submit_build("agent2", targets=["UWCommons.AgentCode"])
+                self.assertEqual(cli.wait_build(b2["build_id"], poll_interval_s=0.02)["state"], "succeeded")
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_trace_recording_and_scaled_replay_end_to_end(self) -> None:
+        replay_spec = importlib.util.spec_from_file_location(
+            "replay_trace", Path(__file__).resolve().parents[1] / "scripts" / "replay_trace.py"
+        )
+        assert replay_spec is not None and replay_spec.loader is not None
+        replay_mod = importlib.util.module_from_spec(replay_spec)
+        replay_spec.loader.exec_module(replay_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            trace_jsonl = root / "trace" / "requests.jsonl"
+            blob_dir = root / "trace" / "blobs"
+
+            # Server 1: record real client traffic.
+            sock1 = root / "srv1" / "api.sock"
+            cfg1 = ServerConfig(
+                work_root=root / "srv1",
+                socket_path=sock1,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp1.jsonl")),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=2,
+                trace_jsonl=trace_jsonl,
+                trace_blob_dir=blob_dir,
+            )
+            srv1 = CompileHttpServer(cfg1)
+            t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            t1.start()
+            try:
+                cli1 = CompileServerClient(socket_path=sock1)
+                for ws_name in ("agent-a", "agent-b"):
+                    co = root / f"co-{ws_name}"
+                    (co / "UWCommons").mkdir(parents=True)
+                    for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                        (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                    (co / "UWCommons/Task.lean").write_text(f"module\ntheorem {ws_name.replace('-', '_')} : True := trivial\n", encoding="utf-8")
+                    cli1.sync(ws_name, co, toolchain="v4.36.0", base_layer="uwc-base")
+                    self.assertTrue(cli1.check(ws_name, ["UWCommons/Task.lean"])["ok"])
+                    self.assertTrue(cli1.goal(ws_name, "UWCommons/Task.lean", 2, 10)["ok"])
+                    b = cli1.submit_build(ws_name, targets=["UWCommons.Task"])
+                    self.assertEqual(cli1.wait_build(b["build_id"], poll_interval_s=0.02)["state"], "succeeded")
+            finally:
+                srv1.close()
+                t1.join(timeout=5.0)
+
+            self.assertTrue(trace_jsonl.is_file())
+            rows = [json.loads(ln) for ln in trace_jsonl.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(r.get("kind") == "http" and r.get("action") == "sync" for r in rows))
+            self.assertTrue(any(r.get("kind") == "build_completed" and r.get("state") == "succeeded" for r in rows))
+
+            # Server 2: replay recorded 2-agent trace scaled 3x -> 6 concurrent agent streams!
+            sock2 = root / "srv2" / "api.sock"
+            cfg2 = ServerConfig(
+                work_root=root / "srv2",
+                socket_path=sock2,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp2.jsonl")),
+                cpus=(0, 1),
+                build_slots=2,
+                max_lsp_sessions=2,
+            )
+            srv2 = CompileHttpServer(cfg2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                cli2 = CompileServerClient(socket_path=sock2)
+                report = replay_mod.replay_trace(cli2, trace_jsonl, blob_dir, speedup=0.0, scale=3, wait_builds=True)
+                self.assertTrue(report["ok"], f"replay errors: {report['unexpected_errors']}")
+                self.assertEqual(report["streams"], 6)
+                self.assertEqual(report["build_states"].get("succeeded"), 6)
+            finally:
+                srv2.close()
+                t2.join(timeout=5.0)
+
+    def test_successful_build_closes_open_lsp_files_and_incremental_sync_scans_only_written(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            lsp_log = root / "lsp.jsonl"
+            sock = root / "srv" / "api.sock"
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(lsp_log)),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=2,
+                auto_materialize_imports=True,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+                (co / "UWCommons/B.lean").write_text("module\ntheorem b : True := trivial\n", encoding="utf-8")
+
+                # First sync scans all files and marks scanned_initial_imports=True.
+                cli.sync("ws1", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(srv.engine._workspaces["ws1"].scanned_initial_imports)
+
+                # Subsequent no-op sync must not invoke materializer at all.
+                called: list[list[str]] = []
+                orig_ensure = srv.engine._materializer.ensure_modules
+                def _spy(rec, imports, **kwargs):
+                    called.append(list(imports))
+                    return orig_ensure(rec, imports, **kwargs)
+                srv.engine._materializer.ensure_modules = _spy  # type: ignore[method-assign]
+                cli.sync("ws1", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertEqual(called, [])
+
+                # Check opens A.lean in LSP; successful build must close open docs (didClose)
+                # so the next check reopens with fresh .oleans while keeping LSP warm.
+                self.assertTrue(cli.check("ws1", ["UWCommons/A.lean"])["ok"])
+                b = cli.submit_build("ws1", targets=["UWCommons.A"])
+                self.assertEqual(cli.wait_build(b["build_id"], poll_interval_s=0.02)["state"], "succeeded")
+                events = [json.loads(ln) for ln in lsp_log.read_text(encoding="utf-8").splitlines()]
+                self.assertTrue(any(e.get("op") == "close" and e.get("uri", "").endswith("/A.lean") for e in events))
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 1)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_shared_packages_hardlinks_atomic_add_only_publish_and_safe_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            existing_olean = layer_dir / ".lake/packages/dep/.lake/build/lib/lean/Dep.olean"
+            existing_olean.parent.mkdir(parents=True, exist_ok=True)
+            existing_olean.write_bytes(b"ORIGINAL_BASE_OLEAN")
+            base_dep_ino = (layer_dir / ".lake/packages/dep/Dep.lean").stat().st_ino
+            base_olean_ino = existing_olean.stat().st_ino
+
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+
+                cli.sync("ws1", co, toolchain="v4.36.0", base_layer="uwc-base")
+                cli.sync("ws2", co, toolchain="v4.36.0", base_layer="uwc-base")
+
+                shared_pkgs = (work_root / "shared-packages" / "uwc-base-v4.36.0" / "packages").resolve()
+                self.assertTrue(shared_pkgs.is_dir())
+                ws1_pkgs = work_root / "workspaces" / "ws1" / ".lake" / "packages"
+                ws2_pkgs = work_root / "workspaces" / "ws2" / ".lake" / "packages"
+                self.assertTrue(ws1_pkgs.is_symlink())
+                self.assertTrue(ws2_pkgs.is_symlink())
+                self.assertEqual(ws1_pkgs.resolve(), shared_pkgs)
+                self.assertEqual(ws2_pkgs.resolve(), shared_pkgs)
+
+                # Hardlinked same-FS packages preserve exact inodes from immutable base layer!
+                self.assertEqual((shared_pkgs / "dep/Dep.lean").stat().st_ino, base_dep_ino)
+                self.assertEqual((shared_pkgs / "dep/.lake/build/lib/lean/Dep.olean").stat().st_ino, base_olean_ino)
+
+                # Atomic add-only publisher: skips existing hardlinked files (never mutating layer_dir!)
+                # while publishing brand new artifacts visible to all workspaces immediately.
+                fake_stage = root / "fake-stage"
+                stage_lib = fake_stage / ".lake/packages/dep/.lake/build/lib/lean"
+                stage_lib.mkdir(parents=True)
+                (stage_lib / "Dep.olean").write_bytes(b"SHOULD_NOT_OVERWRITE_BASE")
+                (stage_lib / "NewMod.olean").write_bytes(b"BRAND_NEW_OLEAN")
+
+                published = publish_package_build_artifacts(fake_stage, shared_pkgs)
+                self.assertEqual(published, 1)
+                self.assertEqual(existing_olean.read_bytes(), b"ORIGINAL_BASE_OLEAN")
+                self.assertEqual(existing_olean.stat().st_ino, base_olean_ino)
+                self.assertEqual((shared_pkgs / "dep/.lake/build/lib/lean/Dep.olean").read_bytes(), b"ORIGINAL_BASE_OLEAN")
+                self.assertEqual((ws2_pkgs / "dep/.lake/build/lib/lean/NewMod.olean").read_bytes(), b"BRAND_NEW_OLEAN")
+                self.assertFalse((layer_dir / ".lake/packages/dep/.lake/build/lib/lean/NewMod.olean").exists())
+
+                # Deleting ws1 removes only ws1's symlink and MUST leave shared_pkgs & ws2 intact!
+                cli.delete_workspace("ws1")
+                self.assertFalse((work_root / "workspaces" / "ws1").exists())
+                self.assertTrue(shared_pkgs.is_dir())
+                self.assertEqual((ws2_pkgs / "dep/.lake/build/lib/lean/NewMod.olean").read_bytes(), b"BRAND_NEW_OLEAN")
+                self.assertEqual((ws2_pkgs / "dep/Dep.lean").stat().st_ino, base_dep_ino)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_work_cli_auto_discovery_auto_sync_and_404_resync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root, name="uw-commons-v4360", toolchain="v4.36.0")
+            _, other_layer = _make_fake_layer(root, name="other-proj-v4360", toolchain="v4.36.0")
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(
+                    TrustedBaseLayer(name="uw-commons-v4360", toolchain="v4.36.0", path=layer_dir),
+                    TrustedBaseLayer(name="other-proj-v4360", toolchain="v4.36.0", path=other_layer),
+                ),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                co = root / "uw-commons"
+                (co / "UWCommons" / "Sub").mkdir(parents=True)
+                (co / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+                (co / "lakefile.toml").write_text((layer_dir / "lakefile.toml").read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "lake-manifest.json").write_text((layer_dir / "lake-manifest.json").read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/Sub/Demo.lean").write_text("module\ntheorem ok : True := trivial\n", encoding="utf-8")
+
+                # Pure helper checks.
+                self.assertEqual(find_project_root(co / "UWCommons" / "Sub"), co.resolve())
+                self.assertEqual(read_toolchain_tag(co), "v4.36.0")
+                self.assertEqual(resolve_build_target(co, "UWCommons/Sub/Demo.lean"), "UWCommons.Sub.Demo")
+                self.assertEqual(resolve_build_target(co, "UWCommons.Sub.Demo"), "UWCommons.Sub.Demo")
+                self.assertEqual(parse_line_col("12:4"), (12, 4))
+                self.assertEqual(parse_line_col("12", 4), (12, 4))
+                self.assertEqual(resolve_connection_args(env={"LEAN_KLONE_SOCKET": str(sock)}), (sock, None))
+
+                cli = CompileServerClient(socket_path=sock)
+                # Disambiguates uw-commons-v4360 vs other-proj-v4360 using directory/package name.
+                self.assertEqual(select_base_layer(cli, co, "v4.36.0"), "uw-commons-v4360")
+                ws_id = derive_workspace_id(co)
+                self.assertTrue(ws_id.startswith("UWCommons-"))
+
+                # Run CLI `lean-klone work` commands purely via env LEAN_KLONE_SOCKET + CWD!
+                old_cwd = Path.cwd()
+                old_sock = os.environ.get("LEAN_KLONE_SOCKET")
+                os.environ["LEAN_KLONE_SOCKET"] = str(sock)
+                os.chdir(co / "UWCommons")
+                try:
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "check", "Sub/Demo.lean"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("OK: UWCommons/Sub/Demo.lean", buf.getvalue())
+
+                    # Goal supports LINE:COL and auto-syncs.
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "goal", "Sub/Demo.lean", "2:10"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("⊢ True @ 1:9", buf.getvalue())
+
+                    # Build accepts a .lean file path and converts to Lake target.
+                    buf, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                        rc = cli_main(["work", "build", "Sub/Demo.lean"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("OK: built UWCommons.Sub.Demo", buf.getvalue())
+
+                    # Diagnostics format as file:line:col: error: ... and exit 1.
+                    (co / "UWCommons/Sub/Demo.lean").write_text("module\ntheorem bad : True := BAD_TERM\n", encoding="utf-8")
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "check", "Sub/Demo.lean"])
+                    self.assertEqual(rc, 1)
+                    self.assertIn("UWCommons/Sub/Demo.lean:1:1: error:", buf.getvalue())
+
+                    # Simulate server restart / TTL eviction: delete workspace remotely,
+                    # then WorkClient.check(..., auto_sync=False) transparently re-syncs on 404!
+                    cli.delete_workspace(ws_id)
+                    (co / "UWCommons/Sub/Demo.lean").write_text("module\ntheorem ok2 : True := trivial\n", encoding="utf-8")
+                    wc = WorkClient.discover(cli, project_dir=co)
+                    res = wc.check(["UWCommons/Sub/Demo.lean"], auto_sync=False)
+                    self.assertTrue(res["ok"])
+
+                    # Status & idempotent clean.
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "status", "--json"])
+                    self.assertEqual(rc, 0)
+                    st = json.loads(buf.getvalue())
+                    self.assertEqual(st["context"]["base_layer"], "uw-commons-v4360")
+                    self.assertIsNotNone(st["workspace"])
+
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "clean"])
+                    self.assertEqual(rc, 0)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(["work", "clean"])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("already absent", buf.getvalue())
+                finally:
+                    os.chdir(old_cwd)
+                    if old_sock is None:
+                        os.environ.pop("LEAN_KLONE_SOCKET", None)
+                    else:
+                        os.environ["LEAN_KLONE_SOCKET"] = old_sock
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_classify_worker_failure_and_moved_srcdir_artifact_purge_and_target(self) -> None:
+        self.assertEqual(classify_worker_failure("exit", oom_kill_delta=1), (503, "worker_oom_killed", "cgroup_oom_kill"))
+        self.assertEqual(classify_worker_failure("No space left on device"), (507, "scratch_full", "enospc"))
+        self.assertEqual(classify_worker_failure("Too many open files"), (503, "fd_limit_exceeded", "emfile"))
+        self.assertEqual(classify_worker_failure("mmap failed: Cannot allocate memory"), (503, "vma_or_memory_exhausted", "enomem_or_vma_limit"))
+        self.assertEqual(classify_worker_failure("killed", exit_code=137), (502, "worker_crashed", "sigkill"))
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            (proj / "src" / "Foo").mkdir(parents=True)
+            (proj / "lakefile.toml").write_text(
+                'name = "demo"\n[[lean_lib]]\nname = "Foo"\nsrcDir = "src"\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "Foo" / "Bar.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+            self.assertEqual(resolve_build_target(proj, "src/Foo/Bar.lean"), "Foo.Bar")
+
+            lib = proj / ".lake" / "build" / "lib" / "lean" / "Foo"
+            ir = proj / ".lake" / "build" / "ir" / "Foo"
+            lib.mkdir(parents=True)
+            ir.mkdir(parents=True)
+            for fname in ("Bar.olean", "Bar.olean.server", "Bar.olean.private", "Bar.ilean", "Bar.trace"):
+                (lib / fname).write_bytes(b"x")
+            (ir / "Bar.c").write_bytes(b"x")
+            purged = purge_module_artifacts(proj, "src/Foo/Bar.lean")
+            self.assertIn(".lake/build/lib/lean/Foo/Bar.olean", purged)
+            self.assertIn(".lake/build/ir/Foo/Bar.c", purged)
+            self.assertFalse((lib / "Bar.olean").exists())
+
+    def test_per_session_pss_blast_radius_isolation_oom_attribution_and_scratch_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            pss_by_ws = {"ws-bloated": 20 * 1024**3, "ws-healthy": 2 * 1024**3}
+            oom_counter = {"n": 0}
+
+            def _limits() -> HostResourceLimits:
+                return HostResourceLimits(
+                    vm_max_map_count=65530,
+                    cgroup_memory_max_bytes=128 * 1024**3,
+                    cgroup_oom_kills=oom_counter["n"],
+                    cgroup_pids_current=25,
+                    cgroup_pids_max=4096,
+                    open_fds=32,
+                    fd_soft_limit=65536,
+                )
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                build_slots=1,
+                max_lsp_sessions=4,
+                mem_gb=64,
+                max_lsp_session_mem_bytes=10 * 1024**3,
+                watchdog_interval_s=60.0,
+            )
+            srv = CompileHttpServer(
+                cfg,
+                memory_reader=lambda: 22 * 1024**3,  # well below 80% node soft limit (51.2 GiB)
+                limits_reader=_limits,
+                session_pss_reader=lambda ws_id, _sess: pss_by_ws.get(ws_id, 0),
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+
+                for ws in ("ws-bloated", "ws-healthy"):
+                    cli.sync(ws, co, toolchain="v4.36.0", base_layer="uwc-base")
+                    self.assertTrue(cli.check(ws, ["UWCommons/A.lean"])["ok"])
+
+                h0 = cli.health()
+                self.assertEqual(h0["warm_lsp_sessions"], 2)
+                self.assertEqual(h0["host_limits"]["vm_max_map_count"], 65530)
+
+                # Watchdog tick must recycle ONLY ws-bloated (>10 GiB) and keep ws-healthy warm!
+                srv.engine.run_watchdog_tick()
+                h1 = cli.health()
+                self.assertEqual(h1["warm_lsp_sessions"], 1)
+                self.assertEqual(h1["lsp_memory_recycles"], 1)
+                ws_map = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertFalse(ws_map["ws-bloated"]["lsp_warm"])
+                self.assertEqual(ws_map["ws-bloated"]["lsp_memory_recycles"], 1)
+                self.assertTrue(ws_map["ws-healthy"]["lsp_warm"])
+                self.assertEqual(ws_map["ws-healthy"]["lsp_pss_bytes"], 2 * 1024**3)
+                self.assertEqual(ws_map["ws-healthy"]["lsp_memory_recycles"], 0)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+            # Scratch headroom guard rejects new workspaces with 507 scratch_full.
+            sock2 = root / "srv2" / "api.sock"
+            cfg2 = ServerConfig(
+                work_root=root / "srv2",
+                socket_path=sock2,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp2.jsonl")),
+                cpus=(0, 1),
+                min_scratch_free_bytes=10**18,
+            )
+            srv2 = CompileHttpServer(cfg2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                cli2 = CompileServerClient(socket_path=sock2)
+                with self.assertRaises(ClientApiError) as ctx:
+                    cli2.sync("ws-full", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertEqual(ctx.exception.status, 507)
+                self.assertEqual(ctx.exception.code, "scratch_full")
+                self.assertTrue(ctx.exception.retryable)
+            finally:
+                srv2.close()
+                t2.join(timeout=5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
