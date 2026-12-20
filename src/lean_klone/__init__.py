@@ -1,5 +1,10 @@
 """lean-klone: Fast, safe, reusable Lean 4 infrastructure for Hyak Klone."""
 
+from .client import (
+    ClientApiError,
+    CompileServerClient,
+    scan_workspace_manifest,
+)
 from .custodian import (
     BuildJobInfo,
     ServerHealth,
@@ -79,6 +84,8 @@ __all__ = [
     "BaseLayerVerificationReport",
     "BlobStore",
     "BuildJobInfo",
+    "ClientApiError",
+    "CompileServerClient",
     "HostResourceLimits",
     "LayerCompatibilityReport",
     "LayerSpec",
@@ -120,6 +127,7 @@ __all__ = [
     "read_host_resource_limits",
     "read_process_tree_pss_bytes",
     "require_compute_node",
+    "scan_workspace_manifest",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",

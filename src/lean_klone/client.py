@@ -1,0 +1,647 @@
+"""Zero-dependency HTTP/1.1 client for `lean_klone.server` over Unix socket or SSH-forwarded TCP.
+
+Supports:
+  - Direct `AF_UNIX` connections to a compute-node `0700` `api.sock`
+  - Standard TCP `http://127.0.0.1:<port>` connections (e.g. via `ssh -L 127.0.0.1:8740:/scr/.../api.sock`)
+  - Local project scanning + two-step manifest-addressed sync (uploads only missing blobs)
+  - Incremental LSP `check` / `goal` queries
+  - Asynchronous `submit_build` / `get_build` / `wait_build` (with incremental log streaming & Ctrl-C cancel)
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlencode, urlparse
+
+from .packs import lean_file_to_module, manifest_pins_are_subset, read_manifest_package_pins
+from .validation import ValidationError
+
+MAX_BLOB_CHUNK_FILES = 256
+MAX_BLOB_CHUNK_BYTES = 12 * 1024 * 1024
+
+DEFAULT_SYNC_EXCLUDES = frozenset(
+    {
+        ".git",
+        ".lake",
+        ".venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        "node_modules",
+    }
+)
+
+
+class ClientApiError(RuntimeError):
+    """Structured error returned by `lean_klone.server`."""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(f"[{status} {code}] {message}")
+        self.status = status
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.details = dict(details or {})
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """`http.client.HTTPConnection` subclass communicating over an `AF_UNIX` domain socket."""
+
+    def __init__(self, socket_path: Path | str, timeout: float = 120.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(socket_path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _default_stat_cache_path(root: Path) -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    cache_dir = Path(tempfile.gettempdir()) / f"lean-klone-scan-cache-{uid}"
+    digest = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"{digest}.json"
+
+
+def _load_stat_cache(cache_path: Path | None) -> dict[str, list[Any]]:
+    if cache_path is None or not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_stat_cache(cache_path: Path | None, entries: Mapping[str, list[Any]]) -> None:
+    if cache_path is None:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(entries, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def scan_workspace_manifest(
+    project_dir: Path | str,
+    *,
+    exclude: Sequence[str] = (),
+    stat_cache_path: Path | str | None = None,
+    use_stat_cache: bool = False,
+) -> tuple[dict[str, str], dict[str, Path], list[str]]:
+    """Walk `project_dir` and return `(manifest_rel_to_sha256, sha256_to_path, keep_dirs)`.
+
+    Skips `.git`, `.lake`, and excluded top-level directories; records empty project
+    subdirectories in `keep_dirs` so Lake 5 globs never fail on empty directories.
+    When `use_stat_cache=True` or `stat_cache_path` is provided, caches `(mtime_ns, size) -> sha256`
+    outside the project checkout so warm scans of 64k-file repos skip re-hashing unchanged files.
+    """
+    root = Path(project_dir).resolve()
+    if not root.is_dir():
+        raise ValidationError(f"project directory does not exist: {root}")
+    excluded = set(DEFAULT_SYNC_EXCLUDES) | {e.strip("/") for e in exclude if e.strip("/")}
+    eff_cache_path = (
+        Path(stat_cache_path)
+        if stat_cache_path is not None
+        else (_default_stat_cache_path(root) if use_stat_cache else None)
+    )
+    prev_cache = _load_stat_cache(eff_cache_path)
+    next_cache: dict[str, list[Any]] = {}
+    cache_dirty = False
+
+    manifest: dict[str, str] = {}
+    blobs_by_sha: dict[str, Path] = {}
+    keep_dirs: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(root)
+        # Prune excluded directories in-place.
+        pruned: list[str] = []
+        for d in sorted(dirnames):
+            rel_child = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+            if d in excluded or rel_child in excluded:
+                continue
+            child_path = cur / d
+            if child_path.is_symlink():
+                continue
+            pruned.append(d)
+        dirnames[:] = pruned
+
+        if rel_dir != Path(".") and not filenames and not dirnames:
+            keep_dirs.append(rel_dir.as_posix())
+
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+            if rel in excluded or fname in excluded:
+                continue
+            sha: str | None = None
+            st_key: list[Any] | None = None
+            if eff_cache_path is not None:
+                try:
+                    st = fpath.stat()
+                    cached = prev_cache.get(rel)
+                    if (
+                        isinstance(cached, list)
+                        and len(cached) == 3
+                        and cached[0] == st.st_mtime_ns
+                        and cached[1] == st.st_size
+                        and isinstance(cached[2], str)
+                    ):
+                        sha = cached[2]
+                        st_key = cached
+                    else:
+                        st_key = [st.st_mtime_ns, st.st_size, ""]
+                except OSError:
+                    st_key = None
+            if sha is None:
+                h = hashlib.sha256()
+                with fpath.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        h.update(chunk)
+                sha = h.hexdigest()
+                if st_key is not None:
+                    st_key[2] = sha
+                    cache_dirty = True
+            if st_key is not None:
+                next_cache[rel] = st_key
+            manifest[rel] = sha
+            blobs_by_sha.setdefault(sha, fpath)
+
+    if eff_cache_path is not None and (cache_dirty or len(next_cache) != len(prev_cache)):
+        _save_stat_cache(eff_cache_path, next_cache)
+
+    return manifest, blobs_by_sha, sorted(keep_dirs)
+
+
+class CompileServerClient:
+    """Thin stdlib HTTP/1.1 client for `lean_klone.server`."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: Path | str | None = None,
+        url: str | None = None,
+        timeout: float = 150.0,
+    ) -> None:
+        if (socket_path is None) == (url is None):
+            raise ValidationError("CompileServerClient requires exactly one of socket_path or url")
+        self.socket_path = Path(socket_path) if socket_path is not None else None
+        self.url = url.rstrip("/") if url is not None else None
+        self.timeout = timeout
+        if self.url is not None:
+            parsed = urlparse(self.url)
+            if parsed.scheme != "http" or not parsed.hostname:
+                raise ValidationError(f"unsupported server url (expected http://host:port): {url!r}")
+            self._host = parsed.hostname
+            self._port = parsed.port or 80
+            self._base_path = parsed.path.rstrip("/")
+        else:
+            self._host = "localhost"
+            self._port = 80
+            self._base_path = ""
+        self._sync_state_lock = threading.Lock()
+        self._last_synced: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
+
+    def _open_conn(self, timeout: float | None = None) -> http.client.HTTPConnection:
+        eff_timeout = self.timeout if timeout is None else timeout
+        if self.socket_path is not None:
+            return _UnixHTTPConnection(self.socket_path, timeout=eff_timeout)
+        return http.client.HTTPConnection(self._host, self._port, timeout=eff_timeout)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json; charset=utf-8"
+            headers["Content-Length"] = str(len(body))
+        full_path = f"{self._base_path}{path}"
+        conn = self._open_conn(timeout=timeout)
+        try:
+            conn.request(method, full_path, body=body if payload is not None else None, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception as exc:
+            raise ClientApiError(resp.status, "invalid_response", f"non-JSON server response: {exc}") from exc
+
+        if resp.status >= 400:
+            err = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err, dict):
+                raise ClientApiError(
+                    resp.status,
+                    str(err.get("code", "server_error")),
+                    str(err.get("message", f"HTTP {resp.status}")),
+                    retryable=bool(err.get("retryable", False)),
+                    details=err.get("details") if isinstance(err.get("details"), dict) else None,
+                )
+            raise ClientApiError(resp.status, "server_error", f"HTTP {resp.status}: {data}")
+        return data
+
+    def health(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/health")
+
+    def layers(self) -> list[dict[str, Any]]:
+        return list(self._request("GET", "/v1/layers").get("layers", []))
+
+    def list_workspaces(self) -> list[dict[str, Any]]:
+        return list(self._request("GET", "/v1/workspaces").get("workspaces", []))
+
+    def upload_blobs(self, blobs: Mapping[str, str]) -> dict[str, Any]:
+        """Stage a bounded chunk of base64-encoded blobs on the server via `POST /v1/blobs`."""
+        return self._request("POST", "/v1/blobs", {"blobs": dict(blobs)})
+
+    def _run_sync_handshake(
+        self,
+        workspace_id: str,
+        payload: Mapping[str, Any],
+        blob_lookup: Callable[[str], bytes],
+        *,
+        chunk_files: int,
+        chunk_bytes: int,
+    ) -> dict[str, Any]:
+        first = self._request("POST", f"/v1/workspaces/{workspace_id}/sync", payload)
+        if first.get("applied"):
+            return first
+        need = list(first.get("need_blobs") or ())
+
+        # Fast single-shot path for small diffs; bounded chunked `POST /v1/blobs` for large repos.
+        chunk_map: dict[str, str] = {}
+        chunk_raw_bytes = 0
+        used_chunked = False
+        for sha in need:
+            raw = blob_lookup(sha)
+            b64 = base64.b64encode(raw).decode("ascii")
+            # Flush before adding if adding this blob would exceed chunk limits (unless chunk is empty).
+            if chunk_map and (len(chunk_map) >= chunk_files or chunk_raw_bytes + len(raw) > chunk_bytes):
+                self.upload_blobs(chunk_map)
+                used_chunked = True
+                chunk_map = {}
+                chunk_raw_bytes = 0
+            chunk_map[sha] = b64
+            chunk_raw_bytes += len(raw)
+            if used_chunked and (len(chunk_map) >= chunk_files or chunk_raw_bytes >= chunk_bytes):
+                self.upload_blobs(chunk_map)
+                chunk_map = {}
+                chunk_raw_bytes = 0
+
+        if used_chunked:
+            if chunk_map:
+                self.upload_blobs(chunk_map)
+            return self._request("POST", f"/v1/workspaces/{workspace_id}/sync", payload)
+
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/sync",
+            {**payload, "blobs": chunk_map},
+        )
+
+    def sync_manifest(
+        self,
+        workspace_id: str,
+        *,
+        toolchain: str,
+        base_layer: str,
+        manifest: Mapping[str, str],
+        blob_lookup: Callable[[str], bytes],
+        keep_dirs: Sequence[str] = (),
+        busy_wait_s: float | None = None,
+        cancel_active_builds: bool = False,
+        allow_metadata_overlay: bool = False,
+        chunk_files: int = MAX_BLOB_CHUNK_FILES,
+        chunk_bytes: int = MAX_BLOB_CHUNK_BYTES,
+        previous_manifest: Mapping[str, str] | None = None,
+        previous_manifest_sha256: str | None = None,
+        use_delta: bool = True,
+    ) -> dict[str, Any]:
+        """Two-step manifest-addressed sync with automatic delta fast-path and bounded chunking."""
+        sync_key = (workspace_id, toolchain, base_layer)
+        common_fields: dict[str, Any] = {
+            "toolchain": toolchain,
+            "base_layer": base_layer,
+            "keep_dirs": list(keep_dirs),
+            "cancel_active_builds": cancel_active_builds,
+            "allow_metadata_overlay": allow_metadata_overlay,
+        }
+        if busy_wait_s is not None:
+            common_fields["busy_wait_s"] = busy_wait_s
+
+        prev_state: tuple[str, Mapping[str, str]] | None = None
+        if previous_manifest is not None and previous_manifest_sha256 is not None:
+            prev_state = (previous_manifest_sha256, previous_manifest)
+        elif use_delta:
+            with self._sync_state_lock:
+                prev_state = self._last_synced.get(sync_key)
+
+        if prev_state is not None:
+            prev_sha, prev_manifest = prev_state
+            if prev_sha and len(prev_manifest) > 0:
+                delta_manifest = {
+                    rel: sha for rel, sha in manifest.items() if prev_manifest.get(rel) != sha
+                }
+                deleted_files = sorted(rel for rel in prev_manifest if rel not in manifest)
+                if len(delta_manifest) + len(deleted_files) < len(manifest):
+                    delta_payload: dict[str, Any] = {
+                        **common_fields,
+                        "base_manifest_sha256": prev_sha,
+                        "delta_manifest": delta_manifest,
+                        "deleted_files": deleted_files,
+                    }
+                    try:
+                        res = self._run_sync_handshake(
+                            workspace_id,
+                            delta_payload,
+                            blob_lookup,
+                            chunk_files=chunk_files,
+                            chunk_bytes=chunk_bytes,
+                        )
+                        if res.get("applied") and res.get("manifest_sha256"):
+                            with self._sync_state_lock:
+                                self._last_synced[sync_key] = (str(res["manifest_sha256"]), dict(manifest))
+                        return res
+                    except ClientApiError as exc:
+                        if exc.status == 409 and exc.code == "manifest_base_mismatch":
+                            with self._sync_state_lock:
+                                self._last_synced.pop(sync_key, None)
+                        else:
+                            raise
+
+        full_payload: dict[str, Any] = {
+            **common_fields,
+            "manifest": dict(manifest),
+        }
+        res = self._run_sync_handshake(
+            workspace_id,
+            full_payload,
+            blob_lookup,
+            chunk_files=chunk_files,
+            chunk_bytes=chunk_bytes,
+        )
+        if res.get("applied") and res.get("manifest_sha256"):
+            with self._sync_state_lock:
+                self._last_synced[sync_key] = (str(res["manifest_sha256"]), dict(manifest))
+        return res
+
+    def sync(
+        self,
+        workspace_id: str,
+        project_dir: Path | str,
+        *,
+        toolchain: str,
+        base_layer: str,
+        exclude: Sequence[str] = (),
+        busy_wait_s: float | None = None,
+        cancel_active_builds: bool = False,
+        allow_metadata_overlay: bool = False,
+        use_stat_cache: bool = False,
+        stat_cache_path: Path | str | None = None,
+        use_delta: bool = True,
+    ) -> dict[str, Any]:
+        """Two-step manifest-addressed sync uploading only missing file blobs (delta/chunked when large)."""
+        manifest, blobs_by_sha, keep_dirs = scan_workspace_manifest(
+            project_dir,
+            exclude=exclude,
+            use_stat_cache=use_stat_cache,
+            stat_cache_path=stat_cache_path,
+        )
+
+        def _load(sha: str) -> bytes:
+            src = blobs_by_sha.get(sha)
+            if src is None:
+                raise RuntimeError(f"server requested unknown blob sha256 {sha}")
+            return src.read_bytes()
+
+        return self.sync_manifest(
+            workspace_id,
+            toolchain=toolchain,
+            base_layer=base_layer,
+            manifest=manifest,
+            blob_lookup=_load,
+            keep_dirs=keep_dirs,
+            busy_wait_s=busy_wait_s,
+            cancel_active_builds=cancel_active_builds,
+            allow_metadata_overlay=allow_metadata_overlay,
+            use_delta=use_delta,
+        )
+
+    def analyze(
+        self,
+        workspace_id: str,
+        *,
+        files: Sequence[str] | None = None,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if files is not None:
+            payload["files"] = list(files)
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request("POST", f"/v1/workspaces/{workspace_id}/analyze", payload)
+
+    def ensure_environment(
+        self,
+        *,
+        toolchain: str,
+        packages: Sequence[Mapping[str, str]],
+        name: str | None = None,
+        force: bool = False,
+        fetch_mathlib_cache: bool = True,
+        timeout_s: float = 1800.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "toolchain": toolchain,
+            "packages": [dict(p) for p in packages],
+            "force": force,
+            "fetch_mathlib_cache": fetch_mathlib_cache,
+        }
+        if name is not None:
+            payload["name"] = name
+        return self._request("POST", "/v1/environments/ensure", payload, timeout=timeout_s + 30.0)
+
+    def promote_layer(
+        self,
+        workspace_id: str,
+        *,
+        name: str | None = None,
+        busy_wait_s: float | None = None,
+        timeout_s: float = 300.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/promote-layer",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
+    def materialize(
+        self,
+        workspace_id: str,
+        *,
+        modules: Sequence[str] | None = None,
+        busy_wait_s: float | None = None,
+        timeout_s: float = 600.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if modules is not None:
+            payload["modules"] = list(modules)
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/materialize",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
+    def check(
+        self,
+        workspace_id: str,
+        files: Sequence[str],
+        *,
+        timeout_s: float = 120.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"files": list(files), "timeout_s": timeout_s}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/check",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
+    def goal(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/goal",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def submit_build(
+        self,
+        workspace_id: str,
+        *,
+        targets: Sequence[str] = (),
+        argv: Sequence[str] | None = None,
+        old: bool = True,
+        timeout_s: float | None = None,
+        supersede: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"targets": list(targets), "old": old, "supersede": supersede}
+        if argv is not None:
+            payload["argv"] = list(argv)
+        if timeout_s is not None:
+            payload["timeout_s"] = timeout_s
+        return self._request("POST", f"/v1/workspaces/{workspace_id}/builds", payload)
+
+    def get_build(self, build_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
+        qs = urlencode({"offset": offset, "max_bytes": max_bytes})
+        return self._request("GET", f"/v1/builds/{build_id}?{qs}")
+
+    def cancel_build(self, build_id: str) -> dict[str, Any]:
+        return self._request("DELETE", f"/v1/builds/{build_id}")
+
+    def wait_build(
+        self,
+        build_id: str,
+        *,
+        poll_interval_s: float = 0.5,
+        on_log: Callable[[str], None] | None = None,
+        cancel_on_interrupt: bool = True,
+    ) -> dict[str, Any]:
+        """Poll an async build until terminal state, streaming log chunks via `on_log`."""
+        offset = 0
+        try:
+            while True:
+                status = self.get_build(build_id, offset=offset)
+                chunk = status.get("log", "")
+                if chunk and on_log is not None:
+                    on_log(chunk)
+                offset = int(status.get("log_offset", offset))
+                if status.get("state") in ("succeeded", "failed", "cancelled"):
+                    return status
+                time.sleep(poll_interval_s)
+        except KeyboardInterrupt:
+            if cancel_on_interrupt:
+                try:
+                    self.cancel_build(build_id)
+                except Exception:
+                    pass
+            raise
+
+    def delete_workspace(self, workspace_id: str) -> dict[str, Any]:
+        with self._sync_state_lock:
+            for key in [k for k in self._last_synced if k[0] == workspace_id]:
+                self._last_synced.pop(key, None)
+        return self._request("DELETE", f"/v1/workspaces/{workspace_id}")
+
+    def drain(self) -> dict[str, Any]:
+        return self._request("POST", "/v1/admin/drain", {})
+
+    def shutdown(self) -> dict[str, Any]:
+        return self._request("POST", "/v1/admin/shutdown", {})
+
+
+_WS_SANITIZE_RE = re.compile(r"[^A-Za-z0-9._-]+")
