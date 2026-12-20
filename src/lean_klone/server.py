@@ -1722,6 +1722,82 @@ class CompileServerEngine:
                 "layer": spec.to_dict(),
                 "elapsed_s": round(time.monotonic() - t0, 3),
             }
+
+    def promote_workspace_layer(
+        self,
+        workspace_id: str,
+        *,
+        name: str | None = None,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Promote a warm workspace's built `.lake/build` into a reusable read-only `UntrustedDerivedLayer`."""
+        self._require_not_draining()
+        self._require_scratch_headroom()
+        self._touch_activity()
+        rec = self._require_workspace(workspace_id)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        t0 = time.monotonic()
+
+        with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            manifest_sha = rec.current_manifest_digest()
+            layer_name = name.strip() if name else f"promoted-{workspace_id[:28]}-{manifest_sha[:8]}"
+            try:
+                validate_identifier(layer_name, "name")
+            except ValidationError as exc:
+                raise ApiError(400, "invalid_request", str(exc)) from exc
+
+            trusted_parent = self._materializer.resolve_trusted_layer(rec.layer)
+            parent_key = (trusted_parent.toolchain, trusted_parent.name) if trusted_parent is not None else None
+            shared_pkgs = self._ensure_shared_packages(rec.layer)
+
+            dst = self.promoted_layers_dir / layer_name
+            stage = self.promoted_layers_dir / f".stage-{layer_name}-{uuid.uuid4().hex[:8]}"
+            stage.mkdir(parents=True, exist_ok=True)
+            try:
+                for entry in sorted(rec.path.iterdir()):
+                    if entry.name in (".git", ".lake"):
+                        continue
+                    target = stage / entry.name
+                    if entry.is_dir():
+                        _reflink_copy(entry, target)
+                    elif entry.is_file():
+                        shutil.copy2(entry, target)
+                dst_lake = stage / ".lake"
+                dst_lake.mkdir(exist_ok=True)
+                src_build = rec.path / ".lake" / "build"
+                if src_build.is_dir():
+                    _reflink_copy(src_build, dst_lake / "build")
+                if shared_pkgs is not None:
+                    os.symlink(shared_pkgs, dst_lake / "packages")
+                elif (rec.path / ".lake" / "packages").is_dir():
+                    populate_shared_packages_dir(rec.path / ".lake" / "packages", dst_lake / "packages")
+
+                if dst.exists():
+                    shutil.rmtree(dst)
+                os.replace(stage, dst)
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage, ignore_errors=True)
+
+            pins = read_manifest_package_pins(dst) or dict(rec.layer.packages)
+            spec = UntrustedDerivedLayer(
+                name=layer_name,
+                toolchain=rec.layer.toolchain,
+                path=dst,
+                sha256=manifest_sha,
+                packages=pins,
+                allow_metadata_overlay=True,
+                parent_layer=parent_key,
+                source_workspace=workspace_id,
+                artifact_mode=rec.layer.artifact_mode,
+            )
+            self.register_layer(spec)
+            return {
+                "ok": True,
+                "layer": spec.to_dict(),
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            }
+
     def _run_lsp_call(self, rec: WorkspaceCustodian, op_label: str, rel: str, fn: Callable[[], Any]) -> Any:
         oom_before = self._current_oom_kills()
         try:
