@@ -3,7 +3,17 @@
 from .client import (
     ClientApiError,
     CompileServerClient,
+    WorkClient,
+    WorkContext,
+    derive_workspace_id,
+    find_project_root,
+    parse_line_col,
+    read_toolchain_tag,
+    resolve_build_target,
+    resolve_connection_args,
+    resolve_project_file,
     scan_workspace_manifest,
+    select_base_layer,
 )
 from .custodian import (
     BuildJobInfo,
@@ -105,6 +115,8 @@ __all__ = [
     "WATCHED_FILE_CHANGED",
     "WATCHED_FILE_CREATED",
     "WATCHED_FILE_DELETED",
+    "WorkClient",
+    "WorkContext",
     "WorkspaceAnalysis",
     "WorkspaceCustodian",
     "WorkspaceInfo",
