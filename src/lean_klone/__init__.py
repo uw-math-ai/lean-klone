@@ -1,4 +1,9 @@
-"""lean-klone: Fast, safe, reusable Lean 4 infrastructure for Hyak Klone."""
+"""lean-klone: Fast, safe, reusable Lean 4 infrastructure for Hyak Klone.
+
+Provides Klone container execution, configuration, deterministic hashing, immutable
+repo/toolchain packs, shared dependency base layers, node-local `/scr` scratch
+primitives, Slurm job templates, and the shared compute-node compile & LSP server.
+"""
 
 from .client import (
     ClientApiError,
@@ -15,6 +20,7 @@ from .client import (
     scan_workspace_manifest,
     select_base_layer,
 )
+from .config import KloneConfig, ResourceProfile, load_config
 from .custodian import (
     BuildJobInfo,
     ServerHealth,
@@ -28,6 +34,8 @@ from .custodian import (
     file_uses_module_system,
     purge_module_artifacts,
 )
+from .hashing import content_sha, layered_content_sha
+from .http_api import CompileHttpServer, write_ready_metadata
 from .lsp import (
     WATCHED_FILE_CHANGED,
     WATCHED_FILE_CREATED,
@@ -61,6 +69,9 @@ from .runtime import (
     read_host_resource_limits,
     read_process_tree_pss_bytes,
 )
+from .scratch import atomic_publish_file, replace_file
+from .server import CompileServerEngine, ServerConfig
+from .slurm import CapacityAdvice, advise_cluster_capacity
 from .store import (
     ApiError,
     ArtifactMode,
@@ -94,9 +105,13 @@ __all__ = [
     "BaseLayerVerificationReport",
     "BlobStore",
     "BuildJobInfo",
+    "CapacityAdvice",
     "ClientApiError",
+    "CompileHttpServer",
     "CompileServerClient",
+    "CompileServerEngine",
     "HostResourceLimits",
+    "KloneConfig",
     "LayerCompatibilityReport",
     "LayerSpec",
     "LayeredWorkspace",
@@ -106,7 +121,9 @@ __all__ = [
     "PackReceipt",
     "PackagePin",
     "RepoPin",
+    "ResourceProfile",
     "Runner",
+    "ServerConfig",
     "ServerHealth",
     "SyncResult",
     "TrustedBaseLayer",
@@ -120,11 +137,14 @@ __all__ = [
     "WorkspaceAnalysis",
     "WorkspaceCustodian",
     "WorkspaceInfo",
+    "advise_cluster_capacity",
     "allocate_server_cpu_slices",
+    "atomic_publish_file",
     "check_layer_compatibility",
     "classify_error_blame",
     "classify_worker_failure",
     "compose_layered_workspace",
+    "content_sha",
     "detect_layer_artifact_mode",
     "extract_archive_portable",
     "extract_lean_imports",
@@ -132,12 +152,15 @@ __all__ = [
     "find_missing_upstream_imports",
     "is_gpfs_path",
     "is_login_node",
+    "layered_content_sha",
+    "load_config",
     "load_repo_pins",
     "parse_lake_manifest",
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
     "read_process_tree_pss_bytes",
+    "replace_file",
     "require_compute_node",
     "scan_workspace_manifest",
     "validate_build_target",
@@ -147,4 +170,5 @@ __all__ = [
     "validate_version_tag",
     "verify_base_layer_tar",
     "verify_pack_tar",
+    "write_ready_metadata",
 ]

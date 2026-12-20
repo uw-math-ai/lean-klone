@@ -1,0 +1,798 @@
+"""Unified zero-dependency CLI for `lean-klone`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any, Sequence
+
+from . import __version__
+from .client import (
+    ClientApiError,
+    CompileServerClient,
+    WorkClient,
+    find_project_root,
+    parse_line_col,
+    read_toolchain_tag,
+    resolve_connection_args,
+)
+from .config import KloneConfig, load_config
+from .hashing import DEFAULT_EXCLUDES, content_sha, layered_content_sha
+from .http_api import CompileHttpServer
+from .packs import (
+    compose_layered_workspace,
+    load_repo_pins,
+    read_manifest_package_pins,
+    verify_base_layer_tar,
+    verify_pack_tar,
+)
+from .server import ServerConfig
+from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
+from .store import LayerSpec
+from .validation import ValidationError, is_login_node, require_compute_node
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _cmd_config_show(args: argparse.Namespace) -> int:
+    _print_json(load_config(args.config).to_dict())
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str, severity: str = "info") -> None:
+        checks.append({"check": name, "ok": ok, "severity": severity, "detail": detail})
+
+    add("python_version", sys.version_info >= (3, 11), f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "error")
+    login = is_login_node()
+    add("compute_node", not login, "running on login node (avoid heavy builds/tars here)" if login else "not a Klone login node", "warning")
+    for tool in ("apptainer", "flock", "tar", "zstd", "taskset", "sbatch", "squeue"):
+        found = shutil.which(tool)
+        add(f"bin:{tool}", found is not None, found or "not on PATH", "warning")
+    add("container_image", cfg.lab.container_image.is_file(), str(cfg.lab.container_image), "error")
+    add("asset_root", cfg.lab.asset_root.is_dir(), str(cfg.lab.asset_root), "warning")
+    add("project_root", cfg.project.root.is_dir(), str(cfg.project.root), "warning")
+    add("scratch_parent", cfg.scratch.node_root.parent.is_dir(), str(cfg.scratch.node_root), "warning")
+    map_count_path = Path("/proc/sys/vm/max_map_count")
+    if map_count_path.is_file():
+        try:
+            mc = int(map_count_path.read_text(encoding="utf-8").strip())
+            add("vm_max_map_count", mc >= 262144, f"{mc} (Lean mmaps each imported .olean*; <262144 can hit ENOMEM on very large corpora)", "warning")
+        except (OSError, ValueError):
+            pass
+    if cfg.repos_path.is_file():
+        pins = load_repo_pins(cfg.repos_path)
+        add("repos_file", True, f"{cfg.repos_path} ({len(pins)} repos)", "info")
+    else:
+        add("repos_file", False, f"not found: {cfg.repos_path}", "warning")
+
+    report = {"version": __version__, "ok": all(c["ok"] or c["severity"] != "error" for c in checks), "checks": checks}
+    _print_json(report)
+    return 0 if report["ok"] else 1
+
+
+def _cmd_hash(args: argparse.Namespace) -> int:
+    if not 1 <= args.length <= 64:
+        raise ValidationError(f"--length must be between 1 and 64, got {args.length}")
+    excludes = tuple(DEFAULT_EXCLUDES) + tuple(args.exclude or ())
+    if args.extra:
+        layers: list[tuple[str, Path, tuple[str, ...]]] = [("base", Path(args.path), excludes)]
+        for spec in args.extra:
+            if not spec or not spec.strip():
+                raise ValidationError("--extra value cannot be empty")
+            if "=" in spec:
+                name, path_str = spec.split("=", 1)
+                if not name.strip() or not path_str.strip():
+                    raise ValidationError(f"invalid --extra {spec!r}; expected LABEL=PATH with non-empty label and path")
+            else:
+                path_str = spec
+                name = Path(path_str).name
+            layers.append((name, Path(path_str), DEFAULT_EXCLUDES))
+        digest = layered_content_sha(layers, length=args.length)
+    else:
+        digest = content_sha(Path(args.path), excludes=excludes, length=args.length)
+    print(digest)
+    return 0
+
+
+def _cmd_pack_verify(args: argparse.Namespace) -> int:
+    if bool(args.repos_file) != bool(args.repo):
+        raise ValidationError("--repos-file and --repo must be passed together")
+    pin = None
+    if args.repos_file and args.repo:
+        pins = load_repo_pins(args.repos_file)
+        if args.repo not in pins:
+            raise ValidationError(f"unknown repo {args.repo!r} in {args.repos_file}")
+        pin = pins[args.repo]
+    report = verify_pack_tar(
+        args.archive,
+        pin=pin,
+        require_receipt=not args.no_receipt,
+        check_sha256=args.check_sha256,
+        require_mathlib=args.require_mathlib,
+        allow_missing_artifacts=args.allow_missing_artifacts,
+    )
+    _print_json(report.to_dict())
+    return 0 if report.ok else 1
+
+
+def _cmd_pack_list(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    toolchains = sorted(p.name for p in cfg.toolchain_packs_dir.glob("toolchain-*.tar")) if cfg.toolchain_packs_dir.is_dir() else []
+    repos = sorted(p.name for p in cfg.repo_packs_dir.glob("*.tar")) if cfg.repo_packs_dir.is_dir() else []
+    _print_json(
+        {
+            "asset_root": str(cfg.lab.asset_root),
+            "toolchain_packs_dir": str(cfg.toolchain_packs_dir),
+            "toolchains": toolchains,
+            "repo_packs_dir": str(cfg.repo_packs_dir),
+            "repos": repos,
+        }
+    )
+    return 0
+
+
+def _cmd_job_render(args: argparse.Namespace) -> int:
+    if args.base_layer and args.kind != "compile-server":
+        raise ValidationError("--base-layer is only supported for 'compile-server' jobs")
+    cfg: KloneConfig = load_config(args.config)
+    script = render_job_script(
+        args.kind,
+        cfg,
+        profile_name=args.profile,
+        repo=args.repo,
+        toolchain=args.toolchain,
+        pack_name=args.pack_name,
+        base_layer=args.base_layer,
+        shell_dir=args.shell_dir,
+        use_ckpt=args.ckpt,
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(script, encoding="utf-8")
+        out_path.chmod(0o755)
+        print(f"Wrote {out_path}")
+    else:
+        sys.stdout.write(script)
+    return 0
+
+
+def _cmd_layer_verify(args: argparse.Namespace) -> int:
+    report = verify_base_layer_tar(
+        args.archive,
+        require_receipt=not args.no_receipt,
+        check_sha256=args.check_sha256,
+        allow_missing_artifacts=args.allow_missing_artifacts,
+    )
+    _print_json(report.to_dict())
+    return 0 if report.ok else 1
+
+
+def _cmd_layer_compose(args: argparse.Namespace) -> int:
+    ws = compose_layered_workspace(
+        args.base_dir,
+        args.project_dir,
+        args.destination,
+        strict_manifest=not args.allow_extra_deps,
+        private_lake=args.private_lake,
+        exclude=tuple(args.exclude or ()),
+    )
+    _print_json(ws.to_dict())
+    return 0
+
+
+def _parse_toolchain_binding(raw: str) -> tuple[str, Path]:
+    if "=" not in raw:
+        raise ValidationError(f"--toolchain must be TAG=/path/to/lean_home, got {raw!r}")
+    tag, path_str = raw.split("=", 1)
+    return tag.strip(), Path(path_str.strip())
+
+
+def _parse_layer_binding(raw: str) -> LayerSpec:
+    if "=" not in raw or ":" not in raw.split("=", 1)[0]:
+        raise ValidationError(f"--layer must be NAME:TOOLCHAIN=/path/to/layer, got {raw!r}")
+    left, path_str = raw.split("=", 1)
+    name, toolchain = left.split(":", 1)
+    return LayerSpec(name=name.strip(), toolchain=toolchain.strip(), path=Path(path_str.strip()))
+
+
+def _cmd_server_run(args: argparse.Namespace) -> int:
+    require_compute_node()
+    toolchains = dict(_parse_toolchain_binding(item) for item in args.toolchain)
+    layers = tuple(_parse_layer_binding(item) for item in args.layer)
+    cfg = ServerConfig(
+        work_root=args.work_root,
+        socket_path=args.socket,
+        layers=layers,
+        toolchains=toolchains,
+        inbox=args.inbox,
+        isolated=args.isolated,
+        ready_file=args.ready_file,
+        job_id=args.job_id,
+        walltime_s=args.walltime_s,
+        mem_gb=args.mem_gb,
+        lsp_cpus=args.lsp_cpus,
+        build_slots=args.build_slots,
+        build_cpus_per_slot=args.build_cpus_per_slot,
+        max_lsp_sessions=args.max_lsp_sessions,
+        max_open_files=args.max_open_files,
+        max_queued_builds=args.max_queued_builds,
+        default_build_timeout_s=args.build_timeout,
+        memory_soft_limit_pct=args.memory_soft_limit_pct,
+        max_lsp_session_mem_pct=args.max_lsp_session_mem_pct,
+        min_scratch_free_bytes=int(args.min_scratch_free_gb * (1024**3)),
+        idle_timeout_s=args.idle_timeout,
+        workspace_ttl_s=args.workspace_ttl,
+        auto_materialize_imports=args.auto_materialize_imports,
+        materialize_timeout_s=args.materialize_timeout,
+        lake_config_file=args.lake_config_file,
+        trace_jsonl=args.trace_jsonl,
+        trace_blob_dir=args.trace_blob_dir,
+        toolchain_packs_dir=args.toolchain_packs_dir,
+        max_ensure_mem_pct=args.max_ensure_mem_pct,
+        min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
+    )
+    server = CompileHttpServer(cfg)
+    server.serve_forever()
+    return 0
+
+
+def _cmd_server_advise(args: argparse.Namespace) -> int:
+    srv_health = None
+    srv_layers: list[dict[str, Any]] = []
+    if args.socket is not None or args.url is not None:
+        cli = _make_client(args)
+        srv_health = cli.health()
+        srv_layers = cli.layers()
+    else:
+        try:
+            sock, url = resolve_connection_args()
+            cli = CompileServerClient(socket_path=sock, url=url)
+            srv_health = cli.health()
+            srv_layers = cli.layers()
+        except Exception:
+            pass
+
+    req_tc: str | None = args.toolchain
+    req_pins: dict[str, str] | None = None
+    if args.project is not None:
+        proj = find_project_root(args.project)
+        req_tc = req_tc or read_toolchain_tag(proj)
+        req_pins = read_manifest_package_pins(proj)
+
+    advice = advise_cluster_capacity(
+        server_health=srv_health,
+        server_layers=srv_layers,
+        requested_toolchain=req_tc,
+        requested_packages=req_pins,
+        account=args.account,
+        min_scratch_gb=args.min_scratch_gb,
+        max_mem_pct=args.max_mem_pct,
+    )
+    if args.json:
+        _print_json(advice.to_dict())
+        return 0
+    print(f"recommendation: {advice.recommendation}")
+    print(f"reason:         {advice.reason}")
+    if advice.server_health is not None:
+        sh = advice.server_health
+        free_gb = float(sh.get("scratch_free_bytes", 0)) / (1024**3)
+        mem_gb = float(sh.get("memory_used_bytes", 0)) / (1024**3)
+        print(
+            f"server:         {sh.get('host')} job={sh.get('job_id')} "
+            f"ram={mem_gb:.1f}GiB scratch_free={free_gb:.1f}GiB "
+            f"ws={sh.get('workspaces')} lsp={sh.get('warm_lsp_sessions')}/{sh.get('max_lsp_sessions')} "
+            f"builds={sh.get('active_builds')}/{sh.get('build_slots')}"
+        )
+    if advice.slurm_available:
+        for p in advice.partitions:
+            print(f"partition:      {p['partition']} nodes={p['nodes']} idle_cpus={p['cpus_idle']}/{p['cpus_total']}")
+        if advice.account_jobs:
+            aj = advice.account_jobs
+            print(
+                f"account {args.account}:  running={aj.get('running_jobs')} pending={aj.get('pending_jobs')} "
+                f"labmate_cpus={aj.get('labmate_running_cpus')} labmate_pending={aj.get('labmate_pending_jobs')}"
+            )
+    if advice.suggested_commands:
+        print("next:")
+        for cmd in advice.suggested_commands:
+            print(f"  {cmd}")
+    return 0
+
+
+def _cmd_server_drain(args: argparse.Namespace) -> int:
+    _print_json(_make_client(args).drain())
+    return 0
+
+
+def _cmd_server_shutdown(args: argparse.Namespace) -> int:
+    _print_json(_make_client(args).shutdown())
+    return 0
+
+
+def _make_client(args: argparse.Namespace) -> CompileServerClient:
+    sock, url = resolve_connection_args(socket_path=args.socket, url=args.url)
+    return CompileServerClient(socket_path=sock, url=url)
+
+
+def _make_work_client(args: argparse.Namespace) -> WorkClient:
+    cli = _make_client(args)
+    return WorkClient.discover(
+        cli,
+        project_dir=args.project,
+        workspace_id=args.workspace,
+        toolchain=args.toolchain,
+        base_layer=args.layer,
+        exclude=tuple(args.exclude or ()),
+    )
+
+
+def _cmd_work_health(args: argparse.Namespace) -> int:
+    _print_json(_make_client(args).health())
+    return 0
+
+
+def _cmd_work_layers(args: argparse.Namespace) -> int:
+    _print_json({"ok": True, "layers": _make_client(args).layers()})
+    return 0
+
+
+def _cmd_work_workspaces(args: argparse.Namespace) -> int:
+    _print_json({"ok": True, "workspaces": _make_client(args).list_workspaces()})
+    return 0
+
+
+def _cmd_work_status(args: argparse.Namespace) -> int:
+    res = _make_work_client(args).status()
+    if args.json:
+        _print_json(res)
+        return 0
+    ctx = res["context"]
+    srv = res["server"]
+    ws = res["workspace"]
+    ws_state = f"warm={ws.get('lsp_warm')} files={ws.get('file_count')}" if ws else "not synced yet"
+    print(f"project:   {ctx['project_dir']}")
+    print(f"workspace: {ctx['workspace_id']} ({ws_state})")
+    print(f"layer:     {ctx['base_layer']} ({ctx['toolchain']})")
+    print(
+        f"server:    {srv.get('host')} job={srv.get('job_id')} state={srv.get('state')} "
+        f"lsp={srv.get('warm_lsp_sessions')}/{srv.get('max_lsp_sessions')} "
+        f"builds={srv.get('active_builds')}/{srv.get('build_slots')} queued={srv.get('queued_builds')}"
+    )
+    return 0
+
+
+def _cmd_work_sync(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    res = wc.sync(cancel_active_builds=args.cancel_active_builds)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("applied") else 1
+    written = len(res.get("written") or ())
+    deleted = len(res.get("deleted") or ())
+    mat = res.get("materialized_imports") or ()
+    extra = f" materialized={len(mat)}" if mat else ""
+    print(f"synced {wc.context.workspace_id}: written={written} deleted={deleted}{extra}")
+    return 0 if res.get("applied") else 1
+
+
+def _cmd_work_check(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    res = wc.check(args.files, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+    for item in res.get("results") or ():
+        diags = item.get("diagnostics") or ()
+        for d in diags:
+            print(f"{d.get('file')}:{d.get('line')}:{d.get('col')}: {d.get('severity')}: {d.get('message')}")
+        if not diags and item.get("ok"):
+            print(f"OK: {item.get('file')} ({float(item.get('elapsed_s', 0.0)):.2f}s)")
+    return 0 if res.get("ok") else 1
+
+
+def _cmd_work_goal(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    line, col = parse_line_col(args.pos, args.col)
+    res = wc.goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    goals = res.get("goals") or ()
+    if not goals:
+        print("no goals")
+    else:
+        print("\n\n".join(str(g) for g in goals))
+    return 0
+
+
+def _cmd_work_build(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    on_log = None if (args.json or args.no_wait) else (lambda chunk: sys.stderr.write(chunk))
+    res = wc.build(
+        args.targets,
+        old=not args.no_old,
+        supersede=not args.no_supersede,
+        timeout_s=args.timeout,
+        wait=not args.no_wait,
+        poll_interval_s=args.poll_interval,
+        on_log=on_log,
+        auto_sync=not args.no_sync,
+    )
+    if args.json:
+        _print_json(res)
+        if args.no_wait:
+            return 0
+        return 0 if res.get("state") == "succeeded" else 1
+    if args.no_wait:
+        print(f"queued build {res.get('build_id')} ({wc.context.workspace_id})")
+        return 0
+    state = str(res.get("state", "unknown"))
+    elapsed = float(res.get("elapsed_s", 0.0))
+    targets_txt = " ".join(res.get("targets") or ()) or "(default)"
+    if state == "succeeded":
+        print(f"OK: built {targets_txt} ({elapsed:.2f}s)")
+        return 0
+    print(f"FAILED ({state}, exit={res.get('exit_code')}): {targets_txt} ({elapsed:.2f}s)", file=sys.stderr)
+    return 1
+
+
+def _cmd_work_analyze(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    res = wc.analyze(args.files or None, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(
+        f"analyze {wc.context.workspace_id}: ready={res.get('ready_count')} "
+        f"missing_local={res.get('missing_local_count')} "
+        f"missing_upstream={res.get('missing_upstream_count')} "
+        f"unknown={len(res.get('unknown_imports') or ())} "
+        f"cold_local_closure={res.get('cold_local_closure')} ({float(res.get('elapsed_s', 0.0)):.2f}s)"
+    )
+    if res.get("recommended_build_targets"):
+        print(f"recommended targets: {' '.join(res['recommended_build_targets'])}")
+    return 0
+
+
+def _cmd_work_materialize(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        res = _make_client(args).materialize(args.workspace, modules=args.modules or None, timeout_s=args.timeout)
+    else:
+        wc = _make_work_client(args)
+        res = wc.client.materialize(wc.context.workspace_id, modules=args.modules or None, timeout_s=args.timeout)
+    _print_json(res)
+    return 0
+
+
+def _cmd_work_promote_layer(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        res = _make_client(args).promote_layer(args.workspace, name=args.name)
+    else:
+        res = _make_work_client(args).promote_layer(name=args.name)
+    if args.json:
+        _print_json(res)
+        return 0
+    layer = res.get("layer") or {}
+    print(f"promoted layer {layer.get('name')} ({layer.get('toolchain')}) in {float(res.get('elapsed_s', 0.0)):.2f}s")
+    return 0
+
+
+def _cmd_work_ensure_env(args: argparse.Namespace) -> int:
+    packages: list[dict[str, str]] = []
+    if args.manifest is not None:
+        raw = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        for entry in raw.get("packages") or ():
+            if isinstance(entry, dict) and entry.get("url") and entry.get("rev") and entry.get("name"):
+                packages.append(
+                    {
+                        "name": str(entry["name"]).strip().strip("«»"),
+                        "url": str(entry["url"]).strip(),
+                        "rev": str(entry["rev"]).strip(),
+                    }
+                )
+    for raw_pkg in args.package or ():
+        parts = raw_pkg.split("@", 2)
+        if len(parts) != 3:
+            raise ValidationError(f"--package must be NAME@URL@REV, got {raw_pkg!r}")
+        packages.append({"name": parts[0].strip(), "url": parts[1].strip(), "rev": parts[2].strip()})
+    res = _make_client(args).ensure_environment(
+        toolchain=args.toolchain,
+        packages=packages,
+        name=args.name,
+        force=args.force,
+        fetch_mathlib_cache=not args.no_mathlib_cache,
+        timeout_s=args.timeout,
+    )
+    _print_json(res)
+    return 0
+
+
+def _cmd_work_clean(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        try:
+            res = _make_client(args).delete_workspace(args.workspace)
+        except ClientApiError as exc:
+            if exc.status == 404 and exc.code == "workspace_not_found":
+                res = {"ok": True, "deleted": args.workspace, "already_absent": True}
+            else:
+                raise
+    else:
+        res = _make_work_client(args).clean()
+    if args.json:
+        _print_json(res)
+        return 0
+    suffix = " (already absent)" if res.get("already_absent") else ""
+    print(f"deleted workspace {res.get('deleted')}{suffix}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lean-klone",
+        description="Fast, safe, reusable Lean 4 infrastructure for UW Math AI Lab workloads on Klone.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # config
+    p_cfg = sub.add_parser("config", help="Inspect resolved lean-klone configuration.")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+    p_cfg_show = cfg_sub.add_parser("show", help="Print resolved configuration as JSON.")
+    p_cfg_show.add_argument("--config", type=Path)
+    p_cfg_show.set_defaults(func=_cmd_config_show)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Check host tools, login-node guard, container, and paths.")
+    p_doc.add_argument("--config", type=Path)
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    # hash
+    p_hash = sub.add_parser("hash", help="Compute a cross-host deterministic content hash of a tree.")
+    p_hash.add_argument("path", type=Path)
+    p_hash.add_argument("--exclude", action="append")
+    p_hash.add_argument("--extra", action="append")
+    p_hash.add_argument("--length", type=int, default=12)
+    p_hash.set_defaults(func=_cmd_hash)
+
+    # pack
+    p_pack = sub.add_parser("pack", help="Verify and list immutable Lean repo/toolchain packs.")
+    pack_sub = p_pack.add_subparsers(dest="pack_cmd", required=True)
+    p_pv = pack_sub.add_parser("verify", help="Verify pack tar structure (.trace, .lake/packages/*/.git) & receipt.")
+    p_pv.add_argument("archive", type=Path)
+    p_pv.add_argument("--repos-file", type=Path)
+    p_pv.add_argument("--repo")
+    p_pv.add_argument("--no-receipt", action="store_true")
+    p_pv.add_argument("--check-sha256", action="store_true")
+    p_pv.add_argument("--allow-missing-artifacts", action="store_true", help="Downgrade trace-without-.olean errors to warnings.")
+    ml_group = p_pv.add_mutually_exclusive_group()
+    ml_group.add_argument("--require-mathlib", dest="require_mathlib", action="store_true", default=None)
+    ml_group.add_argument("--no-require-mathlib", dest="require_mathlib", action="store_false")
+    p_pv.set_defaults(func=_cmd_pack_verify)
+
+    p_pl = pack_sub.add_parser("list", help="List available toolchain and repo packs in your asset root.")
+    p_pl.add_argument("--config", type=Path)
+    p_pl.set_defaults(func=_cmd_pack_list)
+
+    # layer
+    p_layer = sub.add_parser("layer", help="Verify shared base dependency layers and compose layered workspaces.")
+    layer_sub = p_layer.add_subparsers(dest="layer_cmd", required=True)
+    p_lv = layer_sub.add_parser("verify", help="Verify an immutable base dependency layer tarball and receipt.")
+    p_lv.add_argument("archive", type=Path)
+    p_lv.add_argument("--no-receipt", action="store_true")
+    p_lv.add_argument("--check-sha256", action="store_true")
+    p_lv.add_argument("--allow-missing-artifacts", action="store_true", help="Downgrade trace-without-.olean errors to warnings.")
+    p_lv.set_defaults(func=_cmd_layer_verify)
+
+    p_lc2 = layer_sub.add_parser("compose", help="Compose a shared base layer with a thin project checkout on /scr.")
+    p_lc2.add_argument("base_dir", type=Path)
+    p_lc2.add_argument("project_dir", type=Path)
+    p_lc2.add_argument("destination", type=Path)
+    p_lc2.add_argument("--allow-extra-deps", action="store_true")
+    p_lc2.add_argument("--private-lake", action="store_true")
+    p_lc2.add_argument("--exclude", action="append", metavar="REL", help="Project-relative path to skip when copying (repeatable).")
+    p_lc2.set_defaults(func=_cmd_layer_compose)
+
+    # job
+    p_job = sub.add_parser("job", help="Render standardized Slurm job scripts.")
+    job_sub = p_job.add_subparsers(dest="job_cmd", required=True)
+    p_jr = job_sub.add_parser("render", help="Render a Slurm job script to stdout or --out.")
+    p_jr.add_argument("kind", choices=JOB_KINDS)
+    p_jr.add_argument("--config", type=Path)
+    p_jr.add_argument("--profile")
+    p_jr.add_argument("--repo")
+    p_jr.add_argument("--toolchain")
+    p_jr.add_argument("--pack-name")
+    p_jr.add_argument("--base-layer")
+    p_jr.add_argument("--shell-dir", type=Path)
+    p_jr.add_argument("--ckpt", action="store_true")
+    p_jr.add_argument("--out", type=Path)
+    p_jr.set_defaults(func=_cmd_job_render)
+
+    def _add_conn_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--socket", type=Path, help="Compute-node Unix domain socket path.")
+        sp.add_argument("--url", help="Forwarded HTTP URL (e.g. http://127.0.0.1:8740).")
+
+    # server
+    p_srv = sub.add_parser("server", help="Compute-node Lean 4 compile & incremental LSP server over Unix socket.")
+    srv_sub = p_srv.add_subparsers(dest="server_cmd", required=True)
+    p_srun = srv_sub.add_parser("run", help="Run the compile server inside a Klone Slurm allocation.")
+    p_srun.add_argument("--work-root", type=Path, required=True)
+    p_srun.add_argument("--socket", type=Path, required=True)
+    p_srun.add_argument("--toolchain", action="append", required=True, help="TAG=/path/to/lean_home (repeatable).")
+    p_srun.add_argument("--layer", action="append", required=True, help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
+    p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
+    p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
+    p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
+    p_srun.add_argument("--job-id", default="local")
+    p_srun.add_argument("--walltime-s", type=int)
+    p_srun.add_argument("--mem-gb", type=int)
+    p_srun.add_argument("--lsp-cpus", type=int)
+    p_srun.add_argument("--build-slots", type=int, default=1)
+    p_srun.add_argument("--build-cpus-per-slot", type=int)
+    p_srun.add_argument("--max-lsp-sessions", type=int, default=2)
+    p_srun.add_argument("--max-open-files", type=int, default=12)
+    p_srun.add_argument("--max-queued-builds", type=int, default=128)
+    p_srun.add_argument("--build-timeout", type=float, default=900.0)
+    p_srun.add_argument("--memory-soft-limit-pct", type=int, default=80)
+    p_srun.add_argument("--max-lsp-session-mem-pct", type=int, default=35, help="Per-LSP-session PSS ceiling as pct of --mem-gb.")
+    p_srun.add_argument("--min-scratch-free-gb", type=float, default=0.0, help="Reject new workspaces/builds below this free scratch floor (GiB).")
+    p_srun.add_argument("--idle-timeout", type=float, default=0.0)
+    p_srun.add_argument("--workspace-ttl", type=float, default=1800.0)
+    p_srun.add_argument("--auto-materialize-imports", action="store_true", help="Automatically materialize missing upstream package `.olean`s on sync.")
+    p_srun.add_argument("--materialize-timeout", type=float, default=600.0)
+    p_srun.add_argument("--lake-config-file", type=Path, help="Optional LAKE_CONFIG file passed to trusted upstream fetches.")
+    p_srun.add_argument("--trace-jsonl", type=Path, help="Optional JSONL path to record all requests and completed builds.")
+    p_srun.add_argument("--trace-blob-dir", type=Path, help="Optional content-addressed directory to archive synced blobs for trace replay.")
+    p_srun.add_argument("--toolchain-packs-dir", type=Path, help="Optional directory containing toolchain-<tag>.tar packs for dynamic ensure.")
+    p_srun.add_argument("--max-ensure-mem-pct", type=int, default=75, help="Emit 409 capacity_advisory above this RAM pct on ensure.")
+    p_srun.add_argument("--min-ensure-scratch-free-gb", type=float, default=0.0, help="Emit 409 capacity_advisory below this free /scr floor (GiB) on ensure.")
+    p_srun.set_defaults(func=_cmd_server_run)
+
+    p_sadv = srv_sub.add_parser("advise", help="Inspect current server headroom and live Klone Slurm partitions before scaling out.")
+    _add_conn_args(p_sadv)
+    p_sadv.add_argument("--project", type=Path, help="Optional project directory to check layer compatibility.")
+    p_sadv.add_argument("--toolchain", help="Optional target Lean toolchain tag.")
+    p_sadv.add_argument("--account", default="amath", help="Slurm account to check for labmate contention.")
+    p_sadv.add_argument("--min-scratch-gb", type=float, default=25.0)
+    p_sadv.add_argument("--max-mem-pct", type=float, default=75.0)
+    p_sadv.add_argument("--json", action="store_true")
+    p_sadv.set_defaults(func=_cmd_server_advise)
+
+    for sname, sfn, shelp in (
+        ("drain", _cmd_server_drain, "Put the compile server into draining mode."),
+        ("shutdown", _cmd_server_shutdown, "Gracefully shut down the compile server."),
+    ):
+        sp = srv_sub.add_parser(sname, help=shelp)
+        _add_conn_args(sp)
+        sp.set_defaults(func=sfn)
+
+    # work (unified ergonomic compile-server CLI)
+    p_work = sub.add_parser(
+        "work",
+        help="Ergonomic Lean 4 compile-server CLI (auto-detects project, toolchain, layer, workspace, and LEAN_KLONE_SOCKET/URL).",
+    )
+    work_sub = p_work.add_subparsers(dest="work_cmd", required=True)
+
+    def _add_work_args(sp: argparse.ArgumentParser) -> None:
+        _add_conn_args(sp)
+        sp.add_argument("--project", type=Path, help="Project checkout root (defaults to enclosing Lean 4 project from CWD).")
+        sp.add_argument("--workspace", help="Logical workspace ID (defaults to LEAN_KLONE_WORKSPACE or deterministic path hash).")
+        sp.add_argument("--toolchain", help="Lean toolchain tag (defaults to lean-toolchain in project root).")
+        sp.add_argument("--layer", help="Registered base layer name (defaults to LEAN_KLONE_LAYER or auto-matched from server).")
+        sp.add_argument("--exclude", action="append", default=[], help="Extra relative paths to skip when syncing.")
+        sp.add_argument("--json", action="store_true", help="Emit structured JSON instead of compact Lean-style output.")
+
+    for wname, wfn, whelp in (
+        ("health", _cmd_work_health, "Query compile-server health and capacity counters."),
+        ("layers", _cmd_work_layers, "List registered base layers on the compile server."),
+        ("workspaces", _cmd_work_workspaces, "List active workspaces on the compile server."),
+    ):
+        sp = work_sub.add_parser(wname, help=whelp)
+        _add_conn_args(sp)
+        sp.set_defaults(func=wfn)
+
+    p_wstat = work_sub.add_parser("status", help="Show resolved project, workspace, layer, and compile-server status.")
+    _add_work_args(p_wstat)
+    p_wstat.set_defaults(func=_cmd_work_status)
+
+    p_wsync = work_sub.add_parser("sync", help="Sync current Lean 4 project tree to the compile server.")
+    _add_work_args(p_wsync)
+    p_wsync.add_argument("--cancel-active-builds", action="store_true")
+    p_wsync.set_defaults(func=_cmd_work_sync)
+
+    p_wchk = work_sub.add_parser("check", help="Auto-sync and run incremental LSP check on one or more `.lean` files.")
+    _add_work_args(p_wchk)
+    p_wchk.add_argument("files", nargs="+")
+    p_wchk.add_argument("--no-sync", action="store_true", help="Skip automatic sync before checking.")
+    p_wchk.add_argument("--timeout", type=float, default=120.0)
+    p_wchk.set_defaults(func=_cmd_work_check)
+
+    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE:COL (or FILE LINE COL).")
+    _add_work_args(p_wgoal)
+    p_wgoal.add_argument("file")
+    p_wgoal.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_wgoal.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_wgoal.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying goal.")
+    p_wgoal.add_argument("--timeout", type=float, default=30.0)
+    p_wgoal.set_defaults(func=_cmd_work_goal)
+
+    p_wbld = work_sub.add_parser("build", help="Auto-sync and run isolated Lake build for targets or `.lean` file paths.")
+    _add_work_args(p_wbld)
+    p_wbld.add_argument("targets", nargs="*", help="Lake target names (`Foo.Bar`) or `.lean` file paths (`Foo/Bar.lean`).")
+    p_wbld.add_argument("--no-sync", action="store_true", help="Skip automatic sync before building.")
+    p_wbld.add_argument("--no-old", action="store_true", help="Run `lake build` instead of `lake --old build`.")
+    p_wbld.add_argument("--no-supersede", action="store_true", help="Queue behind older builds instead of superseding them.")
+    p_wbld.add_argument("--timeout", type=float)
+    p_wbld.add_argument("--no-wait", action="store_true")
+    p_wbld.add_argument("--poll-interval", type=float, default=0.3)
+    p_wbld.set_defaults(func=_cmd_work_build)
+
+    p_wana = work_sub.add_parser("analyze", help="Auto-sync and inspect transitive `.olean` readiness for target files.")
+    _add_work_args(p_wana)
+    p_wana.add_argument("files", nargs="*")
+    p_wana.add_argument("--no-sync", action="store_true")
+    p_wana.set_defaults(func=_cmd_work_analyze)
+
+    p_wmat = work_sub.add_parser("materialize", help="Materialize missing upstream package `.olean`s for a workspace.")
+    _add_work_args(p_wmat)
+    p_wmat.add_argument("modules", nargs="*", help="Optional explicit upstream module names.")
+    p_wmat.add_argument("--timeout", type=float, default=600.0)
+    p_wmat.set_defaults(func=_cmd_work_materialize)
+
+    p_wprom = work_sub.add_parser("promote-layer", help="Promote a warm workspace into a live read-only layer on the server.")
+    _add_work_args(p_wprom)
+    p_wprom.add_argument("--name", help="Optional registered layer name.")
+    p_wprom.set_defaults(func=_cmd_work_promote_layer)
+
+    p_wens = work_sub.add_parser("ensure-env", help="Ensure a dependency base layer exists for a toolchain + manifest packages.")
+    _add_conn_args(p_wens)
+    p_wens.add_argument("--toolchain", required=True)
+    p_wens.add_argument("--manifest", type=Path, help="Optional lake-manifest.json path to extract pinned packages.")
+    p_wens.add_argument("--package", action="append", help="Explicit NAME@HTTPS_URL@REV package spec (repeatable).")
+    p_wens.add_argument("--name", help="Optional registered layer name.")
+    p_wens.add_argument("--force", action="store_true", help="Proceed even if capacity_advisory reports tight headroom.")
+    p_wens.add_argument("--no-mathlib-cache", action="store_true")
+    p_wens.add_argument("--timeout", type=float, default=1800.0)
+    p_wens.set_defaults(func=_cmd_work_ensure_env)
+
+    p_wclean = work_sub.add_parser("clean", help="Delete this project's (or --workspace's) remote workspace on the server.")
+    _add_work_args(p_wclean)
+    p_wclean.set_defaults(func=_cmd_work_clean)
+
+    return parser
+
+
+_USER_ERRORS = (
+    ValidationError,
+    ClientApiError,
+    FileNotFoundError,
+    FileExistsError,
+    IsADirectoryError,
+    TimeoutError,
+    OSError,
+    json.JSONDecodeError,
+    tomllib.TOMLDecodeError,
+    ValueError,
+    RuntimeError,
+)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except _USER_ERRORS as exc:
+        print(f"lean-klone: error: {exc}", file=sys.stderr)
+        return 2
