@@ -113,36 +113,33 @@ class ApiError(Exception):
 
 
 def detect_layer_artifact_mode(layer_path: Path, *, max_sample: int = 200) -> ArtifactMode:
-    """Detect whether upstream packages in `layer_path` ship `.olean.private` or public-only `.olean`s.
+    """Detect whether any upstream package in `layer_path` ships public-only `.olean`s (lacking `.olean.private`).
 
-    Bounded scan (<20 ms even on 477k-job corpora): inspects up to `max_sample` `.olean` files
-    under `.lake/packages/*/.lake/build/lib/lean/`. If `.olean`s exist with zero matching
-    `.olean.private` companions (typical of Lean 4 `module`-only caches), returns `"public_only"`.
+    Bounded per-package scan (<20 ms even on 477k-job corpora): inspects up to `max_sample`
+    `.olean` files (in deterministic sorted order) per package under `.lake/packages/*/.lake/build/lib/lean/`.
+    If ANY sampled `.olean` lacks its matching `.olean.private` companion (whether across packages
+    or within a mixed package), returns `"public_only"`.
     """
     pkgs_dir = layer_path / ".lake" / "packages"
     if not pkgs_dir.is_dir():
         return "full"
-    seen_olean = 0
-    seen_private = 0
     for pkg in sorted(pkgs_dir.iterdir()):
         lib_dir = pkg / ".lake" / "build" / "lib" / "lean"
         if not lib_dir.is_dir():
             continue
-        for dirpath, _, filenames in os.walk(lib_dir):
-            for fname in filenames:
-                if fname.endswith(".olean.private"):
-                    seen_private += 1
-                    return "full"
+        pkg_olean = 0
+        for dirpath, dirnames, filenames in os.walk(lib_dir):
+            dirnames.sort()
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
                 if fname.endswith(".olean"):
-                    seen_olean += 1
-                    if seen_olean >= max_sample:
+                    pkg_olean += 1
+                    if not (cur / f"{fname}.private").is_file():
+                        return "public_only"
+                    if pkg_olean >= max_sample:
                         break
-            if seen_olean >= max_sample:
+            if pkg_olean >= max_sample:
                 break
-        if seen_olean >= max_sample:
-            break
-    if seen_olean > 0 and seen_private == 0:
-        return "public_only"
     return "full"
 
 

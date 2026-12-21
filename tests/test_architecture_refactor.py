@@ -31,12 +31,14 @@ from lean_klone.validation import ValidationError
 
 from tests.test_server import FAKE_SERVER_LSP
 
+
 def _make_fake_toolchain(root: Path, toolchain: str = "v4.36.0") -> Path:
     tc = root / toolchain
     (tc / "bin").mkdir(parents=True, exist_ok=True)
     (tc / "bin" / "lean").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     os.chmod(tc / "bin" / "lean", 0o755)
     return tc
+
 
 def _make_layer(layer_dir: Path, toolchain: str = "v4.36.0", *, public_only: bool = False) -> Path:
     pkg_lib = layer_dir / ".lake" / "packages" / "dep" / ".lake" / "build" / "lib" / "lean"
@@ -53,6 +55,7 @@ def _make_layer(layer_dir: Path, toolchain: str = "v4.36.0", *, public_only: boo
         encoding="utf-8",
     )
     return layer_dir
+
 
 class TestTypedLayersAndLexicalHygiene(unittest.TestCase):
     def test_layer_hierarchy_is_abstract_and_statically_typed(self) -> None:
@@ -148,6 +151,7 @@ class TestTypedLayersAndLexicalHygiene(unittest.TestCase):
             self.assertIsNone(by_name["b-v4.36.0"])  # overlay synthetic env must NOT inherit global lake_config
             self.assertEqual(by_name["c-v4.36.0"], cfg_global)
 
+
 class TestHermeticClosureAndInterfaceWarnings(unittest.TestCase):
     def test_validate_hermetic_project_closure_flags_parent_escapes(self) -> None:
         good_toml = b'name = "Good"\n[[require]]\nname = "sub"\npath = "sub/pkg"\n'
@@ -169,6 +173,12 @@ class TestHermeticClosureAndInterfaceWarnings(unittest.TestCase):
             full_dir = _make_layer(root / "full", public_only=False)
             self.assertEqual(detect_layer_artifact_mode(pub_dir), "public_only")
             self.assertEqual(detect_layer_artifact_mode(full_dir), "full")
+            # Mixed layer (e.g., CFSG: small dep has .olean.private, main dep is public_only) -> public_only.
+            mixed_dir = _make_layer(root / "mixed", public_only=False)
+            pub_pkg = mixed_dir / ".lake" / "packages" / "z_main" / ".lake" / "build" / "lib" / "lean"
+            pub_pkg.mkdir(parents=True, exist_ok=True)
+            (pub_pkg / "Main.olean").write_bytes(b"olean-pub")
+            self.assertEqual(detect_layer_artifact_mode(mixed_dir), "public_only")
 
     def test_server_sync_rejects_escaping_path_dep_and_analyze_warns_public_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -238,6 +248,7 @@ class TestHermeticClosureAndInterfaceWarnings(unittest.TestCase):
             finally:
                 srv.close()
                 t.join(timeout=5.0)
+
 
 class TestBlameCustodianAndInboxThreads(unittest.TestCase):
     def test_api_error_blame_classification(self) -> None:
@@ -355,6 +366,7 @@ class TestBlameCustodianAndInboxThreads(unittest.TestCase):
             )
             self.assertIn("LEAN_NUM_THREADS=4", res_override.stdout.splitlines())
             self.assertNotIn("LEAN_NUM_THREADS=16", res_override.stdout.splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()
