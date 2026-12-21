@@ -32,7 +32,7 @@ from .packs import (
 )
 from .server import ServerConfig
 from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
-from .store import LayerSpec
+from .store import TrustedBaseLayer
 from .validation import ValidationError, is_login_node, require_compute_node
 
 
@@ -198,12 +198,12 @@ def _parse_toolchain_binding(raw: str) -> tuple[str, Path]:
     return tag.strip(), Path(path_str.strip())
 
 
-def _parse_layer_binding(raw: str) -> LayerSpec:
+def _parse_layer_binding(raw: str) -> TrustedBaseLayer:
     if "=" not in raw or ":" not in raw.split("=", 1)[0]:
         raise ValidationError(f"--layer must be NAME:TOOLCHAIN=/path/to/layer, got {raw!r}")
     left, path_str = raw.split("=", 1)
     name, toolchain = left.split(":", 1)
-    return LayerSpec(name=name.strip(), toolchain=toolchain.strip(), path=Path(path_str.strip()))
+    return TrustedBaseLayer(name=name.strip(), toolchain=toolchain.strip(), path=Path(path_str.strip()))
 
 
 def _cmd_server_run(args: argparse.Namespace) -> int:

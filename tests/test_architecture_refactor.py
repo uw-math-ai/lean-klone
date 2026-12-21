@@ -55,26 +55,33 @@ def _make_layer(layer_dir: Path, toolchain: str = "v4.36.0", *, public_only: boo
     return layer_dir
 
 class TestTypedLayersAndLexicalHygiene(unittest.TestCase):
-    def test_layer_spec_dispatches_to_typed_subclasses_and_rejects_contradictions(self) -> None:
+    def test_layer_hierarchy_is_abstract_and_statically_typed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base_dir = _make_layer(root / "base", public_only=False)
             pub_dir = _make_layer(root / "pub", public_only=True)
 
-            t_layer = LayerSpec(name="base", toolchain="v4.36.0", path=base_dir, trusted_for_materialize=True)
-            self.assertIsInstance(t_layer, TrustedBaseLayer)
+            # LayerSpec is abstract and cannot be instantiated directly.
+            with self.assertRaises(TypeError):
+                LayerSpec(name="base", toolchain="v4.36.0", path=base_dir)
+
+            t_layer = TrustedBaseLayer(name="base", toolchain="v4.36.0", path=base_dir)
+            self.assertTrue(t_layer.trusted_for_materialize)
             self.assertEqual(t_layer.artifact_mode, "full")
             self.assertEqual(t_layer.to_dict()["layer_kind"], "trusted_base")
 
-            u_layer = LayerSpec(name="derived", toolchain="v4.36.0", path=pub_dir, trusted_for_materialize=False)
-            self.assertIsInstance(u_layer, UntrustedDerivedLayer)
+            u_layer = UntrustedDerivedLayer(name="derived", toolchain="v4.36.0", path=pub_dir)
+            self.assertFalse(u_layer.trusted_for_materialize)
             self.assertEqual(u_layer.artifact_mode, "public_only")
             self.assertEqual(u_layer.to_dict()["layer_kind"], "untrusted_derived")
 
-            with self.assertRaises(ValidationError):
-                TrustedBaseLayer(name="bad1", toolchain="v4.36.0", path=base_dir, trusted_for_materialize=False)
-            with self.assertRaises(ValidationError):
-                UntrustedDerivedLayer(name="bad2", toolchain="v4.36.0", path=base_dir, trusted_for_materialize=True)
+            # Boolean trust overrides and cross-variant fields are statically unrepresentable.
+            with self.assertRaises(TypeError):
+                TrustedBaseLayer(name="bad1", toolchain="v4.36.0", path=base_dir, trusted_for_materialize=False)  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                UntrustedDerivedLayer(name="bad2", toolchain="v4.36.0", path=base_dir, trusted_for_materialize=True)  # type: ignore[call-arg]
+            with self.assertRaises(TypeError):
+                UntrustedDerivedLayer(name="bad3", toolchain="v4.36.0", path=base_dir, lake_config_file=root / "x.toml")  # type: ignore[call-arg]
 
             # UpstreamMaterializer refuses UntrustedDerivedLayer directly with layer_contract blame.
             tc = _make_fake_toolchain(root / "tc")

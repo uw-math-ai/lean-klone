@@ -41,7 +41,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from lean_klone.client import ClientApiError, CompileServerClient
 from lean_klone.http_api import CompileHttpServer
 from lean_klone.server import ServerConfig
-from lean_klone.store import LayerSpec
+from lean_klone.store import TrustedBaseLayer
 
 # ---------------------------------------------------------------------------
 # Simulated Lean/LSP shims with configurable latency & realistic behavior
@@ -318,9 +318,9 @@ def _init_checkout(root: Path, fixture: RepoFixture, checkout_dir: Path) -> None
         p.write_text(content, encoding="utf-8")
 
 
-def _build_layers(root: Path, fixtures: Sequence[RepoFixture]) -> tuple[dict[str, Path], tuple[LayerSpec, ...]]:
+def _build_layers(root: Path, fixtures: Sequence[RepoFixture]) -> tuple[dict[str, Path], tuple[TrustedBaseLayer, ...]]:
     toolchains: dict[str, Path] = {}
-    layers: list[LayerSpec] = []
+    layers: list[TrustedBaseLayer] = []
     for fx in fixtures:
         if fx.toolchain not in toolchains:
             tc_dir = root / "toolchains" / fx.toolchain
@@ -331,7 +331,7 @@ def _build_layers(root: Path, fixtures: Sequence[RepoFixture]) -> tuple[dict[str
         (layer_dir / ".lake" / "build" / "lib" / "lean").mkdir(parents=True, exist_ok=True)
         (layer_dir / ".lake" / "build" / "ir").mkdir(parents=True, exist_ok=True)
         _init_checkout(root, fx, layer_dir)
-        layers.append(LayerSpec(name=fx.layer_name, toolchain=fx.toolchain, path=layer_dir, sha256=f"sim-{fx.layer_name}"))
+        layers.append(TrustedBaseLayer(name=fx.layer_name, toolchain=fx.toolchain, path=layer_dir, sha256=f"sim-{fx.layer_name}"))
     return toolchains, tuple(layers)
 
 

@@ -244,12 +244,10 @@ def validate_hermetic_project_closure(
 
 @dataclass(frozen=True)
 class LayerSpec:
-    """Base immutable snapshot specification (dispatches to `TrustedBaseLayer` or `UntrustedDerivedLayer`).
+    """Abstract base for immutable snapshot layers (`TrustedBaseLayer` | `UntrustedDerivedLayer`).
 
-    See `Note [Typed Trust Boundary]`: prefer constructing `TrustedBaseLayer` or
-    `UntrustedDerivedLayer` directly so trust boundaries are statically typed. Passing
-    `LayerSpec(..., trusted_for_materialize=True/False)` constructs the matching subtype
-    for backward compatibility.
+    See `Note [Typed Trust Boundary]`: instantiate `TrustedBaseLayer` or `UntrustedDerivedLayer`
+    directly so trust boundaries and lexical config fields are statically separated by type.
     """
 
     name: str
@@ -258,20 +256,18 @@ class LayerSpec:
     sha256: str = ""
     packages: Mapping[str, str] = field(default_factory=dict)
     allow_metadata_overlay: bool = False
-    trusted_for_materialize: bool = True
-    parent_layer: tuple[str, str] | None = None
-    source_workspace: str | None = None
-    lake_config_file: Path | None = None
     artifact_mode: ArtifactMode | None = None
 
     def __new__(cls, *args: Any, **kwargs: Any) -> LayerSpec:
         if cls is LayerSpec:
-            trusted = kwargs.get("trusted_for_materialize", True)
-            if len(args) >= 7:
-                trusted = bool(args[6])
-            target_cls: type[LayerSpec] = TrustedBaseLayer if trusted else UntrustedDerivedLayer
-            return object.__new__(target_cls)
+            raise TypeError(
+                "LayerSpec is abstract; instantiate TrustedBaseLayer or UntrustedDerivedLayer directly"
+            )
         return object.__new__(cls)
+
+    @property
+    def trusted_for_materialize(self) -> bool:
+        return isinstance(self, TrustedBaseLayer)
 
     def __post_init__(self) -> None:
         validate_identifier(self.name, "layer.name")
@@ -286,6 +282,9 @@ class LayerSpec:
             object.__setattr__(self, "artifact_mode", detect_layer_artifact_mode(self.path))
 
     def to_dict(self) -> dict[str, Any]:
+        lake_cfg = self.lake_config_file if isinstance(self, TrustedBaseLayer) else None
+        parent = self.parent_layer if isinstance(self, UntrustedDerivedLayer) else None
+        source_ws = self.source_workspace if isinstance(self, UntrustedDerivedLayer) else None
         return {
             "name": self.name,
             "toolchain": self.toolchain,
@@ -296,9 +295,9 @@ class LayerSpec:
             "trusted_for_materialize": self.trusted_for_materialize,
             "layer_kind": "trusted_base" if isinstance(self, TrustedBaseLayer) else "untrusted_derived",
             "artifact_mode": self.artifact_mode or "full",
-            "lake_config_file": str(self.lake_config_file) if self.lake_config_file is not None else None,
-            "parent_layer": list(self.parent_layer) if self.parent_layer is not None else None,
-            "source_workspace": self.source_workspace,
+            "lake_config_file": str(lake_cfg) if lake_cfg is not None else None,
+            "parent_layer": list(parent) if parent is not None else None,
+            "source_workspace": source_ws,
         }
 
 
@@ -310,12 +309,7 @@ class TrustedBaseLayer(LayerSpec):
     unrelated repositories (`Note [Lexical Layer Hygiene]`).
     """
 
-    trusted_for_materialize: bool = True
-
-    def __post_init__(self) -> None:
-        if not self.trusted_for_materialize:
-            raise ValidationError("TrustedBaseLayer cannot set trusted_for_materialize=False")
-        super().__post_init__()
+    lake_config_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -328,12 +322,8 @@ class UntrustedDerivedLayer(LayerSpec):
     """
 
     allow_metadata_overlay: bool = True
-    trusted_for_materialize: bool = False
-
-    def __post_init__(self) -> None:
-        if self.trusted_for_materialize:
-            raise ValidationError("UntrustedDerivedLayer cannot set trusted_for_materialize=True")
-        super().__post_init__()
+    parent_layer: tuple[str, str] | None = None
+    source_workspace: str | None = None
 
 
 class BlobStore:
@@ -763,7 +753,7 @@ class UpstreamMaterializer:
             visited.add(key)
             if isinstance(cur, TrustedBaseLayer):
                 return cur
-            if cur.parent_layer is None:
+            if not isinstance(cur, UntrustedDerivedLayer) or cur.parent_layer is None:
                 return None
             cur = self._layer_resolver(cur.parent_layer)
         return None
