@@ -111,6 +111,62 @@ def _save_stat_cache(cache_path: Path | None, entries: Mapping[str, list[Any]]) 
         pass
 
 
+def _delta_state_path(
+    stat_cache_path: Path,
+    endpoint_key: str,
+    workspace_id: str,
+    toolchain: str,
+    base_layer: str,
+) -> Path:
+    key = hashlib.sha256(
+        f"{endpoint_key}\0{workspace_id}\0{toolchain}\0{base_layer}".encode("utf-8")
+    ).hexdigest()[:16]
+    return stat_cache_path.parent / f"{stat_cache_path.stem}.delta-{key}.json"
+
+
+def _load_delta_state(path: Path | None) -> tuple[str, dict[str, str]] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        sha = data.get("manifest_sha256")
+        mf = data.get("manifest")
+        if isinstance(sha, str) and sha and isinstance(mf, dict):
+            if all(isinstance(k, str) and isinstance(v, str) for k, v in mf.items()):
+                return sha, mf
+    except Exception:
+        pass
+    return None
+
+
+def _save_delta_state(path: Path | None, manifest_sha256: str, manifest: Mapping[str, str]) -> None:
+    if path is None or not manifest_sha256:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        payload = json.dumps(
+            {"manifest_sha256": manifest_sha256, "manifest": dict(manifest)},
+            separators=(",", ":"),
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _clear_delta_state(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def scan_workspace_manifest(
     project_dir: Path | str,
     *,
@@ -235,6 +291,11 @@ class CompileServerClient:
         self._sync_state_lock = threading.Lock()
         self._last_synced: dict[tuple[str, str, str], tuple[str, dict[str, str]]] = {}
 
+    def _endpoint_key(self) -> str:
+        if self.socket_path is not None:
+            return f"unix:{self.socket_path.resolve()}"
+        return f"http:{self.url}"
+
     def _open_conn(self, timeout: float | None = None) -> http.client.HTTPConnection:
         eff_timeout = self.timeout if timeout is None else timeout
         if self.socket_path is not None:
@@ -356,6 +417,7 @@ class CompileServerClient:
         previous_manifest: Mapping[str, str] | None = None,
         previous_manifest_sha256: str | None = None,
         use_delta: bool = True,
+        delta_state_path: Path | None = None,
     ) -> dict[str, Any]:
         """Two-step manifest-addressed sync with automatic delta fast-path and bounded chunking."""
         sync_key = (workspace_id, toolchain, base_layer)
@@ -375,6 +437,8 @@ class CompileServerClient:
         elif use_delta:
             with self._sync_state_lock:
                 prev_state = self._last_synced.get(sync_key)
+            if prev_state is None and delta_state_path is not None:
+                prev_state = _load_delta_state(delta_state_path)
 
         if prev_state is not None:
             prev_sha, prev_manifest = prev_state
@@ -399,13 +463,16 @@ class CompileServerClient:
                             chunk_bytes=chunk_bytes,
                         )
                         if res.get("applied") and res.get("manifest_sha256"):
+                            new_sha = str(res["manifest_sha256"])
                             with self._sync_state_lock:
-                                self._last_synced[sync_key] = (str(res["manifest_sha256"]), dict(manifest))
+                                self._last_synced[sync_key] = (new_sha, dict(manifest))
+                            _save_delta_state(delta_state_path, new_sha, manifest)
                         return res
                     except ClientApiError as exc:
                         if exc.status == 409 and exc.code == "manifest_base_mismatch":
                             with self._sync_state_lock:
                                 self._last_synced.pop(sync_key, None)
+                            _clear_delta_state(delta_state_path)
                         else:
                             raise
 
@@ -421,8 +488,10 @@ class CompileServerClient:
             chunk_bytes=chunk_bytes,
         )
         if res.get("applied") and res.get("manifest_sha256"):
+            new_sha = str(res["manifest_sha256"])
             with self._sync_state_lock:
-                self._last_synced[sync_key] = (str(res["manifest_sha256"]), dict(manifest))
+                self._last_synced[sync_key] = (new_sha, dict(manifest))
+            _save_delta_state(delta_state_path, new_sha, manifest)
         return res
 
     def sync(
@@ -441,11 +510,22 @@ class CompileServerClient:
         use_delta: bool = True,
     ) -> dict[str, Any]:
         """Two-step manifest-addressed sync uploading only missing file blobs (delta/chunked when large)."""
+        root = Path(project_dir).resolve()
+        eff_cache_path = (
+            Path(stat_cache_path)
+            if stat_cache_path is not None
+            else (_default_stat_cache_path(root) if use_stat_cache else None)
+        )
+        delta_path = (
+            _delta_state_path(eff_cache_path, self._endpoint_key(), workspace_id, toolchain, base_layer)
+            if (use_delta and eff_cache_path is not None)
+            else None
+        )
         manifest, blobs_by_sha, keep_dirs = scan_workspace_manifest(
-            project_dir,
+            root,
             exclude=exclude,
             use_stat_cache=use_stat_cache,
-            stat_cache_path=stat_cache_path,
+            stat_cache_path=eff_cache_path,
         )
 
         def _load(sha: str) -> bytes:
@@ -465,6 +545,7 @@ class CompileServerClient:
             cancel_active_builds=cancel_active_builds,
             allow_metadata_overlay=allow_metadata_overlay,
             use_delta=use_delta,
+            delta_state_path=delta_path,
         )
 
     def analyze(

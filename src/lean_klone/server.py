@@ -1603,7 +1603,10 @@ class CompileServerEngine:
                 )
         if (env_dir / ".lake" / "packages" / "proofwidgets").is_dir():
             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                _run_trusted(["lake", "--old", "build", "proofwidgets:widgetPackageLock"])
+                rc_pw = _run_trusted(["lake", "--old", "build", "proofwidgets/widgetPackageLock"])
+                if rc_pw != 0:
+                    with log_path.open("a", encoding="utf-8") as lf:
+                        lf.write(f"warning: proofwidgets/widgetPackageLock pre-close exited {rc_pw}\n")
         refresh_packages_git_index(env_dir / ".lake" / "packages")
 
     def ensure_environment(
@@ -1657,6 +1660,7 @@ class CompileServerEngine:
                     "mem_gb": self.config.mem_gb,
                     "active_workspaces": health.workspaces,
                     "warm_lsp_sessions": health.warm_lsp_sessions,
+                    "busy_lsp_sessions": health.busy_lsp_sessions,
                     "active_builds": health.active_builds,
                     "registered_layers": len(existing_layers),
                     "options": [

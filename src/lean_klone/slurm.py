@@ -512,9 +512,14 @@ def advise_cluster_capacity(
             if pct >= max_mem_pct:
                 tight_reasons.append(f"working-set memory ~{pct:.1f}% >= {max_mem_pct:.1f}%")
         warm_lsp = int(server_health.get("warm_lsp_sessions", 0))
+        busy_lsp = int(server_health.get("busy_lsp_sessions", 0))
         max_lsp = int(server_health.get("max_lsp_sessions", 1))
-        if warm_lsp >= max_lsp and int(server_health.get("active_builds", 0)) > 0:
-            tight_reasons.append(f"LSP pool full ({warm_lsp}/{max_lsp}) with active builds")
+        active_builds = int(server_health.get("active_builds", 0))
+        effective_lsp = max(warm_lsp, busy_lsp)
+        if busy_lsp >= max_lsp:
+            tight_reasons.append(f"LSP pool saturated ({busy_lsp}/{max_lsp} busy, {warm_lsp}/{max_lsp} warm)")
+        elif effective_lsp >= max_lsp and active_builds > 0:
+            tight_reasons.append(f"LSP pool full ({effective_lsp}/{max_lsp}) with active builds")
 
     ckpt_idle = next((p["cpus_idle"] for p in part_rows if p["partition"] == "ckpt-all"), 0)
     labmate_busy = int(acct_stats.get("labmate_pending_jobs", 0)) > 0 or int(acct_stats.get("labmate_running_cpus", 0)) >= 64

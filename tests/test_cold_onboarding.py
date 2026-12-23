@@ -520,6 +520,85 @@ class TestColdOnboardingSecurityAndScale(unittest.TestCase):
         self.assertTrue(adv3.slurm_available)
         self.assertEqual(adv3.account_jobs["labmate_running_cpus"], 96)
 
+        # 4. Oversubscribed LSP churn: busy_lsp == max_lsp even while warm_lsp transiently dips (< max_lsp) and active_builds == 0.
+        adv4 = advise_cluster_capacity(
+            server_health={
+                "scratch_free_bytes": 900 * 1024**3,
+                "memory_used_bytes": 18 * 1024**3,
+                "memory_soft_limit_bytes": 102 * 1024**3,
+                "warm_lsp_sessions": 4,
+                "busy_lsp_sessions": 6,
+                "max_lsp_sessions": 6,
+                "active_builds": 0,
+            },
+            server_layers=[],
+            requested_toolchain="v4.37.0",
+            sinfo_output=sinfo_sample,
+            squeue_output=squeue_busy,
+            current_user="me",
+        )
+        self.assertEqual(adv4.recommendation, "launch_overflow_node_on_ckpt_all")
+        self.assertIn("LSP pool saturated", adv4.reason)
+
+        # 5. Idle warm sessions (warm == max, busy == 0, active_builds == 0) should NOT trigger false overflow.
+        adv5 = advise_cluster_capacity(
+            server_health={
+                "scratch_free_bytes": 900 * 1024**3,
+                "memory_used_bytes": 18 * 1024**3,
+                "memory_soft_limit_bytes": 102 * 1024**3,
+                "warm_lsp_sessions": 6,
+                "busy_lsp_sessions": 0,
+                "max_lsp_sessions": 6,
+                "active_builds": 0,
+            },
+            server_layers=[],
+            requested_toolchain="v4.37.0",
+            sinfo_output=sinfo_sample,
+            squeue_output=squeue_busy,
+            current_user="me",
+        )
+        self.assertEqual(adv5.recommendation, "ensure_on_current_node")
+
+    def test_synthetic_env_precloses_proofwidgets_with_slash_target(self) -> None:
+        """Regression test for v2 stress catch: Lake package target uses `/` not `:`."""
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc = _make_fake_toolchain(root / "tc", "v4.37.0")
+            layer_dir = _make_fake_layer(root / "layers" / "base", "v4.37.0")
+            fake_lsp = _write_fake_lsp_server(root / "fake_lsp.py")
+            srv, t, _cli = self._start_server(
+                root,
+                layers=(TrustedBaseLayer(name="base", toolchain="v4.37.0", path=layer_dir),),
+                toolchains={"v4.37.0": tc},
+                fake_lsp=fake_lsp,
+            )
+            recorded_cmds: list[list[str]] = []
+
+            def fake_run_trusted(cwd, log_path, cmd, **kwargs):
+                recorded_cmds.append(list(cmd))
+                if list(cmd) == ["lake", "update"]:
+                    (Path(cwd) / ".lake" / "packages" / "proofwidgets").mkdir(parents=True, exist_ok=True)
+                return 0
+
+            try:
+                env_dir = root / "synthetic-env"
+                env_dir.mkdir()
+                with mock.patch("lean_klone.server.run_trusted_command", side_effect=fake_run_trusted):
+                    srv.engine._default_build_synthetic_env(
+                        env_dir,
+                        "v4.37.0",
+                        [{"name": "mathlib", "url": "https://github.com/leanprover-community/mathlib4.git", "rev": "a" * 40}],
+                        tc,
+                        True,
+                    )
+                self.assertIn(["lake", "--old", "build", "proofwidgets/widgetPackageLock"], recorded_cmds)
+                self.assertNotIn(["lake", "--old", "build", "proofwidgets:widgetPackageLock"], recorded_cmds)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
     def test_deleted_module_closes_open_lsp_files_preventing_ghost_olean(self) -> None:
         """Regression test for live Phase C catch: purging deleted .olean closes open LSP FileWorkers."""
         with tempfile.TemporaryDirectory() as td:

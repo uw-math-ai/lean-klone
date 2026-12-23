@@ -402,6 +402,31 @@ class TestManifestDeltaSyncFastPath(unittest.TestCase):
                 self.assertTrue(w2["delta_applied"])
                 chk = work.check(["A.lean"], auto_sync=False)
                 self.assertTrue(chk["ok"])
+
+                # 6. Cross-process short-lived CLI clients persist delta state via stat cache!
+                stat_cache = root / "cli-stat-cache.json"
+                cli_proc1 = CompileServerClient(socket_path=sock)
+                p1 = cli_proc1.sync("ws-cli-delta", proj, toolchain="v4.36.0", base_layer="base", stat_cache_path=stat_cache)
+                self.assertFalse(p1["delta_applied"])
+
+                (proj / "A.lean").write_text("def a := 888\n", encoding="utf-8")
+                cli_proc2 = CompileServerClient(socket_path=sock)
+                p2 = cli_proc2.sync("ws-cli-delta", proj, toolchain="v4.36.0", base_layer="base", stat_cache_path=stat_cache)
+                self.assertTrue(p2["delta_applied"])
+                self.assertEqual(p2["written"], ["A.lean"])
+
+                # Delete workspace on server -> fresh CLI client transparently recovers from 409 mismatch!
+                cli_proc2.delete_workspace("ws-cli-delta")
+                (proj / "A.lean").write_text("def a := 999\n", encoding="utf-8")
+                cli_proc3 = CompileServerClient(socket_path=sock)
+                p3 = cli_proc3.sync("ws-cli-delta", proj, toolchain="v4.36.0", base_layer="base", stat_cache_path=stat_cache)
+                self.assertFalse(p3["delta_applied"])
+
+                (proj / "A.lean").write_text("def a := 1000\n", encoding="utf-8")
+                cli_proc4 = CompileServerClient(socket_path=sock)
+                p4 = cli_proc4.sync("ws-cli-delta", proj, toolchain="v4.36.0", base_layer="base", stat_cache_path=stat_cache)
+                self.assertTrue(p4["delta_applied"])
+                self.assertEqual(p4["written"], ["A.lean"])
             finally:
                 srv.close()
                 t.join(timeout=5.0)
