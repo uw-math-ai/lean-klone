@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+import errno
 import http.client
 import http.server
+import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -53,10 +56,11 @@ class PointerTarget:
     socket_path: str
     started_utc: str = ""
     walltime_s: int | None = None
+    instance_id: str = ""
 
     @property
-    def key(self) -> tuple[str, str, str]:
-        return (self.host, self.socket_path, self.job_id)
+    def key(self) -> tuple[str, str, str, str]:
+        return (self.host, self.socket_path, self.job_id, self.instance_id)
 
     @property
     def is_ready(self) -> bool:
@@ -67,6 +71,7 @@ class PointerTarget:
             "schema": self.schema,
             "state": self.state,
             "job_id": self.job_id,
+            "instance_id": self.instance_id,
             "host": self.host,
             "socket_path": self.socket_path,
             "started_utc": self.started_utc,
@@ -94,6 +99,7 @@ class PointerTarget:
             raise ValueError("pointer field 'socket_path' must be a non-empty string")
         started_utc = data.get("started_utc")
         walltime_s = data.get("walltime_s")
+        instance_id = data.get("instance_id")
         return cls(
             schema=schema_raw,
             state=state,
@@ -102,6 +108,7 @@ class PointerTarget:
             socket_path=socket_path,
             started_utc=started_utc if isinstance(started_utc, str) else "",
             walltime_s=walltime_s if isinstance(walltime_s, int) and not isinstance(walltime_s, bool) else None,
+            instance_id=instance_id if isinstance(instance_id, str) else "",
         )
 
 
@@ -149,6 +156,10 @@ def build_ssh_tunnel_command(
         ssh_binary,
         "-N",
         "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
         "ExitOnForwardFailure=yes",
         "-o",
         "ServerAliveInterval=15",
@@ -190,12 +201,135 @@ def _terminate_process_group(proc: Any, *, grace_s: float = 2.0) -> None:
                 proc.wait(timeout=1.0)
 
 
+class _ClientDisconnectedError(Exception):
+    """Raised internally when the upstream proxy client drops mid-request."""
+
+
+def _client_socket_disconnected(sock: socket.socket | None) -> bool:
+    """Return True iff the client socket has disconnected (non-blocking `select` + `MSG_PEEK`)."""
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return True
+        ready, _, _ = select.select([sock], [], [], 0.0)
+        if not ready:
+            return False
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        peeked = sock.recv(1, flags)
+        return peeked == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return False
+        return True
+
+
+class _ClientWatchingSocketIO(io.RawIOBase):
+    """Raw stream wrapper that aborts immediately if the proxy client disconnects."""
+
+    def __init__(
+        self,
+        backend_raw: Any,
+        client_sock: socket.socket | None,
+        deadline: float,
+    ) -> None:
+        self._backend_raw = backend_raw
+        self._client = client_sock
+        self._deadline = deadline
+        self._watch_client_in_select = client_sock is not None
+
+    def readable(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        try:
+            self._backend_raw.close()
+        finally:
+            super().close()
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        while True:
+            if _client_socket_disconnected(self._client):
+                raise _ClientDisconnectedError("proxy client disconnected")
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("timed out waiting for backend response")
+            backend_fd = self._backend_raw.fileno()
+            if backend_fd < 0:
+                return 0
+            watch_list: list[Any] = [backend_fd]
+            if self._watch_client_in_select and self._client is not None:
+                watch_list.append(self._client)
+            poll_s = min(remaining, 0.25)
+            try:
+                ready, _, _ = select.select(watch_list, [], [], poll_s)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError) as exc:
+                if _client_socket_disconnected(self._client):
+                    raise _ClientDisconnectedError("proxy client disconnected") from exc
+                raise
+            if self._client is not None and self._client in ready:
+                if _client_socket_disconnected(self._client):
+                    raise _ClientDisconnectedError("proxy client disconnected")
+                self._watch_client_in_select = False
+            if backend_fd in ready:
+                n = self._backend_raw.readinto(b)
+                return 0 if n is None else int(n)
+
+
+class _ClientWatchingHTTPResponse(http.client.HTTPResponse):
+    """`HTTPResponse` subclass whose reads monitor both backend and client sockets."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        client_sock: socket.socket | None = None,
+        deadline: float,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+        # Detach the SocketIO raw stream so `sock._io_refs` remains 1 across `HTTPConnection.close()`.
+        raw_io = self.fp.detach()
+        self.fp = io.BufferedReader(_ClientWatchingSocketIO(raw_io, client_sock, deadline))
+
+
 class _UnixBackendConnection(http.client.HTTPConnection):
     """`http.client.HTTPConnection` over a local `AF_UNIX` socket."""
 
-    def __init__(self, socket_path: Path | str, timeout: float = 300.0) -> None:
+    def __init__(
+        self,
+        socket_path: Path | str,
+        timeout: float = 300.0,
+        *,
+        client_sock: socket.socket | None = None,
+    ) -> None:
         super().__init__("localhost", timeout=timeout)
         self._socket_path = str(socket_path)
+        self._client_sock = client_sock
+        self._response_deadline = 0.0
+
+    def response_class(  # type: ignore[override]
+        self,
+        sock: socket.socket,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+    ) -> http.client.HTTPResponse:
+        deadline = self._response_deadline or (time.monotonic() + (self.timeout or 300.0))
+        return _ClientWatchingHTTPResponse(
+            sock,
+            client_sock=self._client_sock,
+            deadline=deadline,
+            debuglevel=debuglevel,
+            method=method,
+            url=url,
+        )
 
     def connect(self) -> None:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -319,25 +453,44 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
 
-        conn = _UnixBackendConnection(backend_sock, timeout=proxy.backend_timeout_s)
+        if _client_socket_disconnected(self.connection):
+            self.close_connection = True
+            return
+
+        conn = _UnixBackendConnection(
+            backend_sock,
+            timeout=proxy.backend_timeout_s,
+            client_sock=self.connection,
+        )
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(method, self.path, body=body, headers=fwd_headers)
+            conn._response_deadline = time.monotonic() + proxy.backend_timeout_s
             resp = conn.getresponse()
             resp_body = resp.read()
             resp_status = resp.status
             resp_reason = resp.reason
             resp_headers = resp.getheaders()
+        except _ClientDisconnectedError:
+            # Propagate client disconnect by closing the backend socket in `finally`
+            # without marking the healthy backend unavailable for other callers.
+            self.close_connection = True
+            return
         except (OSError, http.client.HTTPException) as exc:
             proxy.notify_backend_failure(backend_sock)
             details = {"backend_error": f"{type(exc).__name__}: {exc}"}
             if target is not None:
                 details["job_id"] = target.job_id
-            self._send_json(
-                503,
-                _rollover_error_payload(f"backend connection failed during rollover: {exc}", details),
-            )
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self._send_json(
+                    503,
+                    _rollover_error_payload(f"backend connection failed during rollover: {exc}", details),
+                )
             return
         finally:
+            if resp is not None:
+                with contextlib.suppress(Exception):
+                    resp.close()
             with contextlib.suppress(Exception):
                 conn.close()
 
@@ -345,15 +498,18 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         for k, v in resp_headers:
             if k.lower() == "connection":
                 resp_drop |= {tok.strip().lower() for tok in v.split(",") if tok.strip()}
-        self.send_response(resp_status, resp_reason)
-        for k, v in resp_headers:
-            if k.lower() not in resp_drop:
-                self.send_header(k, v)
-        self.send_header("Content-Length", str(len(resp_body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if method != "HEAD" and resp_body:
-            self.wfile.write(resp_body)
+        try:
+            self.send_response(resp_status, resp_reason)
+            for k, v in resp_headers:
+                if k.lower() not in resp_drop:
+                    self.send_header(k, v)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if method != "HEAD" and resp_body:
+                self.wfile.write(resp_body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def do_GET(self) -> None:
         self._forward("GET")
@@ -444,6 +600,7 @@ class RolloverProxyServer:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._closed = False
+        self._serving = False
 
         self._last_stat: tuple[int, int, int] | None = None
         self._active_target: PointerTarget | None = None
@@ -455,7 +612,8 @@ class RolloverProxyServer:
         self._tunnel_seq = 0
         self._tunnel_proc: Any = None
         self._tunnel_sock: Path | None = None
-        self._tunnel_target_key: tuple[str, str, str] | None = None
+        self._tunnel_stderr: Any = None
+        self._tunnel_target_key: tuple[str, str, str, str] | None = None
 
         self._httpd: _ThreadingUnixProxyServer | _ThreadingTcpProxyServer | None
         if self.listen_socket is not None:
@@ -501,16 +659,37 @@ class RolloverProxyServer:
         with self._state_lock:
             proc = self._tunnel_proc
             sock = self._tunnel_sock
+            stderr_fh = self._tunnel_stderr
             self._tunnel_proc = None
             self._tunnel_sock = None
+            self._tunnel_stderr = None
             self._tunnel_target_key = None
             if self._transport_mode == "ssh_tunnel":
                 self._active_socket = None
                 self._transport_mode = "none"
         if proc is not None:
             _terminate_process_group(proc)
+        if stderr_fh is not None:
+            with contextlib.suppress(Exception):
+                stderr_fh.close()
         if sock is not None:
             sock.unlink(missing_ok=True)
+
+    @staticmethod
+    def _read_tunnel_stderr_snippet(stderr_fh: Any, proc: Any, *, limit: int = 2048) -> str:
+        try:
+            if stderr_fh is not None:
+                stderr_fh.flush()
+                stderr_fh.seek(0, os.SEEK_END)
+                size = stderr_fh.tell()
+                stderr_fh.seek(max(0, size - limit))
+                return stderr_fh.read(limit).decode("utf-8", errors="replace").strip()
+            proc_stderr = getattr(proc, "stderr", None)
+            if proc_stderr is not None and proc.poll() is not None:
+                return proc_stderr.read(limit).decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        return ""
 
     def _start_tunnel_locked(self, target: PointerTarget) -> tuple[Path | None, str | None]:
         """Start a managed SSH tunnel for `target`. Must be called under `_reconcile_lock`."""
@@ -529,39 +708,55 @@ class RolloverProxyServer:
         except ValidationError as exc:
             return None, str(exc)
 
+        stderr_fh: Any = None
         try:
             if self._tunnel_launcher is not None:
                 proc = self._tunnel_launcher(cmd)
             else:
+                stderr_fh = tempfile.TemporaryFile(mode="w+b")
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=stderr_fh,
                     start_new_session=True,
                 )
         except OSError as exc:
+            if stderr_fh is not None:
+                with contextlib.suppress(Exception):
+                    stderr_fh.close()
             return None, f"failed to launch SSH tunnel: {exc}"
 
         deadline = time.monotonic() + self.tunnel_connect_timeout_s
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             if proc.poll() is not None:
                 rc = proc.returncode
+                snippet = self._read_tunnel_stderr_snippet(stderr_fh, proc)
+                if stderr_fh is not None:
+                    with contextlib.suppress(Exception):
+                        stderr_fh.close()
                 local_sock.unlink(missing_ok=True)
-                return None, f"SSH tunnel exited early (code={rc}) for job {target.job_id}"
+                detail = f": {snippet}" if snippet else ""
+                return None, f"SSH tunnel exited early (code={rc}) for job {target.job_id}{detail}"
             if local_sock.exists():
                 with self._state_lock:
                     self._tunnel_proc = proc
                     self._tunnel_sock = local_sock
+                    self._tunnel_stderr = stderr_fh
                     self._tunnel_target_key = target.key
                 return local_sock, None
             self._stop_event.wait(0.02)
 
         _terminate_process_group(proc)
+        snippet = self._read_tunnel_stderr_snippet(stderr_fh, proc)
+        if stderr_fh is not None:
+            with contextlib.suppress(Exception):
+                stderr_fh.close()
         local_sock.unlink(missing_ok=True)
         if self._stop_event.is_set():
             return None, "rollover proxy is shutting down"
-        return None, f"timed out waiting for SSH tunnel to {target.host}:{target.socket_path}"
+        detail = f": {snippet}" if snippet else ""
+        return None, f"timed out waiting for SSH tunnel to {target.host}:{target.socket_path}{detail}"
 
     def _reconcile_once(self, *, allow_tunnel_spawn: bool = True) -> PointerTarget | None:
         with self._reconcile_lock:
@@ -737,7 +932,7 @@ class RolloverProxyServer:
         self._stop_event.set()
         self._wake_event.set()
         httpd = self._httpd
-        if httpd is not None:
+        if httpd is not None and self._serving:
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     def serve_forever(self) -> None:
@@ -747,9 +942,11 @@ class RolloverProxyServer:
         if threading.current_thread() is threading.main_thread():
             prev_term = signal.signal(signal.SIGTERM, lambda *_: self._request_shutdown())
             prev_int = signal.signal(signal.SIGINT, lambda *_: self._request_shutdown())
+        self._serving = True
         try:
             self._httpd.serve_forever(poll_interval=0.2)
         finally:
+            self._serving = False
             if prev_term is not None:
                 signal.signal(signal.SIGTERM, prev_term)
             if prev_int is not None:
@@ -764,12 +961,14 @@ class RolloverProxyServer:
         self._wake_event.set()
         if self._watcher_thread.is_alive() and threading.current_thread() is not self._watcher_thread:
             self._watcher_thread.join(timeout=5.0)
-        if self._httpd is not None:
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            if self._serving:
+                with contextlib.suppress(Exception):
+                    httpd.shutdown()
             with contextlib.suppress(Exception):
-                self._httpd.shutdown()
-            with contextlib.suppress(Exception):
-                self._httpd.server_close()
-            self._httpd = None
+                httpd.server_close()
         with self._reconcile_lock:
             self._teardown_tunnel_locked()
         if self._tunnel_dir is not None:

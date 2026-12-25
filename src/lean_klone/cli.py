@@ -389,6 +389,12 @@ def _cmd_server_shutdown(args: argparse.Namespace) -> int:
 
 
 def _cmd_server_proxy(args: argparse.Namespace) -> int:
+    if args.listen_port is not None and is_login_node() and not args.allow_login_tcp:
+        raise ValidationError(
+            "refusing unauthenticated loopback TCP (--listen-port) on a shared login node: "
+            "use --listen-socket <path> (0600 inside a 0700 directory) instead, "
+            "or pass --allow-login-tcp explicitly for debugging"
+        )
     proxy = RolloverProxyServer(
         pointer_file=args.pointer_file,
         listen_socket=args.listen_socket,
@@ -882,6 +888,11 @@ def build_parser() -> argparse.ArgumentParser:
     listen_grp.add_argument("--listen-socket", type=Path, help="Local Unix domain socket path to listen on.")
     listen_grp.add_argument("--listen-port", type=int, help="Local loopback TCP port to listen on.")
     p_sproxy.add_argument("--listen-host", default="127.0.0.1", help="TCP bind host when using --listen-port (default: 127.0.0.1).")
+    p_sproxy.add_argument(
+        "--allow-login-tcp",
+        action="store_true",
+        help="Allow --listen-port loopback TCP binding on a shared login node (debugging only; prefer --listen-socket).",
+    )
     p_sproxy.add_argument("--ssh-target", help="Optional SSH destination (e.g. 'klone' or 'auto') for managed SSH Unix-socket forwarding.")
     p_sproxy.add_argument("--poll-interval", type=float, default=1.0, help="Pointer file poll interval in seconds (default: 1.0).")
     p_sproxy.set_defaults(func=_cmd_server_proxy)

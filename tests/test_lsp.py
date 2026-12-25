@@ -630,6 +630,222 @@ while True:
             cancels = [e for e in events if e["op"] == "cancel"]
             self.assertEqual(len(cancels), 2)
 
+    def test_did_close_on_cancel_and_timeout_without_retry_doubling(self) -> None:
+        hang_lsp = r"""
+import json, pathlib, sys
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "$/cancelRequest":
+        log({"op": "cancel", "id": msg["params"]["id"]})
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], td["text"])
+        log({"op": "open", "uri": td["uri"]})
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        log({"op": "wait", "uri": uri})
+        if "HANG" in text:
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "HangTimeout.lean").write_text("-- HANG\n", encoding="utf-8")
+            (proj / "HangCancel.lean").write_text("-- HANG\n", encoding="utf-8")
+            (proj / "HangGoal.lean").write_text("-- HANG\n", encoding="utf-8")
+            (proj / "Fast.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+            ev_log = root / "events.jsonl"
+            srv = root / "hang_lsp.py"
+            srv.write_text(hang_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(ev_log)]) as sess:
+                # 1. TimeoutError with retry_on_crash=True MUST NOT retry/double timeout and MUST send didClose.
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    sess.check("HangTimeout.lean", timeout=0.2, retry_on_crash=True)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 0.35, f"TimeoutError retried and doubled timeout ({elapsed:.2f}s)")
+                self.assertNotIn("HangTimeout.lean", sess.open_files)
+
+                # 2. LspCancelledError sends both $/cancelRequest and textDocument/didClose.
+                cancelled = threading.Event()
+                timer = threading.Timer(0.05, cancelled.set)
+                timer.start()
+                try:
+                    with self.assertRaises(LspCancelledError):
+                        sess.check("HangCancel.lean", timeout=5.0, cancel_check=cancelled.is_set)
+                finally:
+                    timer.cancel()
+                self.assertNotIn("HangCancel.lean", sess.open_files)
+
+                # 3. goal() triggering check() on unopened hanging file also sends didClose on TimeoutError.
+                with self.assertRaises(TimeoutError):
+                    sess.goal("HangGoal.lean", 1, 1, timeout=0.2)
+                self.assertNotIn("HangGoal.lean", sess.open_files)
+
+                # Session remains healthy for subsequent checks.
+                self.assertTrue(sess.check("Fast.lean", timeout=5.0).ok)
+
+            events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+            wait_timeout = [e for e in events if e["op"] == "wait" and e["uri"].endswith("/HangTimeout.lean")]
+            self.assertEqual(len(wait_timeout), 1, "TimeoutError must never retry waitForDiagnostics")
+            for fname in ("HangTimeout.lean", "HangCancel.lean", "HangGoal.lean"):
+                self.assertTrue(
+                    any(e["op"] == "close" and e["uri"].endswith(f"/{fname}") for e in events),
+                    f"expected textDocument/didClose for {fname}",
+                )
+
+    def test_lsp_pool_evicts_dead_or_needs_recycle_session_on_timeout(self) -> None:
+        from lean_klone.custodian import WorkspaceCustodian, _LspPool
+        from lean_klone.store import TrustedBaseLayer
+
+        class _FakeSession:
+            def __init__(self, *, alive: bool, needs_recycle: bool) -> None:
+                self._alive = alive
+                self.needs_recycle = needs_recycle
+                self.closed = False
+
+            def is_alive(self) -> bool:
+                return self._alive and not self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            layer = TrustedBaseLayer(name="base", toolchain="v4.36.0", path=root)
+            rec = WorkspaceCustodian(workspace_id="ws1", layer=layer, path=root)
+
+            # 1. Alive healthy session stays warm on TimeoutError.
+            s_ok = _FakeSession(alive=True, needs_recycle=False)
+            pool = _LspPool(2, lambda _r: s_ok)  # type: ignore[arg-type]
+            with self.assertRaises(TimeoutError):
+                with pool.acquire(rec, timeout_s=1.0):
+                    raise TimeoutError("slow file")
+            self.assertIn("ws1", pool.warm_workspace_ids())
+            self.assertFalse(s_ok.closed)
+
+            # 2. Session whose didClose failed (needs_recycle=True) is evicted on TimeoutError.
+            s_ok.needs_recycle = True
+            with self.assertRaises(TimeoutError):
+                with pool.acquire(rec, timeout_s=1.0):
+                    raise TimeoutError("wedged pipe")
+            self.assertNotIn("ws1", pool.warm_workspace_ids())
+            self.assertTrue(s_ok.closed)
+
+            # 3. Dead session (is_alive=False) is evicted on TimeoutError.
+            s_dead = _FakeSession(alive=True, needs_recycle=False)
+            pool2 = _LspPool(2, lambda _r: s_dead)  # type: ignore[arg-type]
+            with self.assertRaises(TimeoutError):
+                with pool2.acquire(rec, timeout_s=1.0):
+                    s_dead._alive = False
+                    raise TimeoutError("died during wait")
+            self.assertNotIn("ws1", pool2.warm_workspace_ids())
+            self.assertTrue(s_dead.closed)
+
+    def test_lsp_stderr_file_capped_on_check(self) -> None:
+        import lean_klone.lsp as lsp_mod
+
+        noisy_lsp = r"""
+import json, sys
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["version"]
+    elif m == "textDocument/waitForDiagnostics":
+        sys.stderr.write("X" * 8192 + "\n")
+        sys.stderr.flush()
+        uri = msg["params"]["uri"]
+        ver = docs[uri]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "Noisy.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+            srv = root / "noisy_lsp.py"
+            srv.write_text(noisy_lsp, encoding="utf-8")
+
+            with mock.patch.object(lsp_mod, "MAX_LSP_STDERR_BYTES", 1024):
+                with LeanLspSession(proj, server_argv=[sys.executable, str(srv)]) as sess:
+                    self.assertTrue(sess.check("Noisy.lean").ok)
+                    size = os.fstat(sess._stderr_file.fileno()).st_size
+                    self.assertLessEqual(size, 1024)
+
 
 if __name__ == "__main__":
     unittest.main()
