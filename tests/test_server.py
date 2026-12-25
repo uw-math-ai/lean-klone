@@ -127,11 +127,78 @@ while True:
             diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 11}}, "severity": 2, "message": "unused variable"})
         if "USE_SORRY" in text:
             diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 9}}, "severity": 2, "message": "declaration uses 'sorry'"})
+        if "MULTI_DIAGS" in text:
+            diags.extend([
+                {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}, "severity": 1, "message": "err on line 2"},
+                {"range": {"start": {"line": 2, "character": 2}, "end": {"line": 2, "character": 8}}, "severity": 2, "message": "warn on line 3"},
+                {"range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 6}}, "severity": 3, "message": "Try this: exact trivial", "data": {"fix": "exact trivial"}},
+            ])
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif m == "$/lean/plainGoal":
         pos = msg["params"]["position"]
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"goals": [f"⊢ True @ {pos['line']}:{pos['character']}"]}})
+    elif m == "$/lean/plainTermGoal":
+        pos = msg["params"]["position"]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"goal": f"⊢ TermGoal @ {pos['line']}:{pos['character']}"}})
+    elif m == "textDocument/hover":
+        pos = msg["params"]["position"]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "markdown", "value": f"hover @ {pos['line']}:{pos['character']}"}}})
+    elif m == "textDocument/documentSymbol":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [
+                {
+                    "name": "w",
+                    "kind": 12,
+                    "detail": "True",
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 25}},
+                    "selectionRange": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 9}},
+                    "children": [],
+                }
+            ],
+        })
+    elif m == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        base_uri = uri.rsplit("/", 1)[0]
+        send({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [
+                {
+                    "uri": f"{base_uri}/Base.lean",
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 16}},
+                }
+            ],
+        })
+    elif m == "textDocument/codeAction":
+        uri = msg["params"]["textDocument"]["uri"]
+        ctx_diags = msg["params"]["context"]["diagnostics"]
+        if ctx_diags:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": [
+                    {
+                        "title": "Try this: exact trivial",
+                        "kind": "quickfix",
+                        "isPreferred": True,
+                        "edit": {
+                            "changes": {
+                                uri: [
+                                    {
+                                        "range": {"start": {"line": 3, "character": 0}, "end": {"line": 3, "character": 6}},
+                                        "newText": "exact trivial",
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                ],
+            })
+        else:
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": []})
 """
 
 
@@ -2365,6 +2432,172 @@ while True:
             finally:
                 srv_full.close()
                 t_full.join(timeout=5.0)
+
+    def test_lsp_read_rpcs_http_client_and_cli_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons" / "Work.lean").write_text(
+                    "module\n-- MULTI_DIAGS\ntheorem w : True := by\n  exact?\n",
+                    encoding="utf-8",
+                )
+
+                cli.sync("ws-rpc", co, toolchain="v4.36.0", base_layer="uwc-base")
+
+                # 1. Check with body filters and query-string filters.
+                chk_all = cli.check("ws-rpc", ["UWCommons/Work.lean"])
+                self.assertFalse(chk_all["ok"])
+                self.assertEqual(len(chk_all["diagnostics"]), 3)
+                self.assertNotIn("filtered", chk_all)
+
+                chk_filt = cli.check(
+                    "ws-rpc",
+                    ["UWCommons/Work.lean"],
+                    start_line=3,
+                    end_line=4,
+                    severities=["warning", "info"],
+                )
+                self.assertFalse(chk_filt["ok"])
+                self.assertEqual(chk_filt["error_count"], 1)
+                self.assertTrue(chk_filt["filtered"])
+                self.assertEqual(chk_filt["total_diagnostics"], 3)
+                self.assertEqual([d["severity"] for d in chk_filt["diagnostics"]], ["warning", "info"])
+
+                chk_qs = cli._request(
+                    "POST",
+                    "/v1/workspaces/ws-rpc/check?start_line=2&end_line=2&severities=error",
+                    {"files": ["UWCommons/Work.lean"]},
+                )
+                self.assertTrue(chk_qs["filtered"])
+                self.assertEqual(len(chk_qs["diagnostics"]), 1)
+                self.assertEqual(chk_qs["diagnostics"][0]["line"], 2)
+
+                with self.assertRaises(ClientApiError) as bad_filt:
+                    cli.check("ws-rpc", ["UWCommons/Work.lean"], severities=["unknown"])
+                self.assertEqual(bad_filt.exception.status, 400)
+
+                # 2. Goal with col (backwards compatible) and without col (line-only).
+                g_col = cli.goal("ws-rpc", "UWCommons/Work.lean", 3, 5)
+                self.assertEqual(g_col["col"], 5)
+                self.assertEqual(g_col["goals"], ["⊢ True @ 2:4"])
+                self.assertEqual(g_col["goal_count"], 1)
+
+                g_line = cli.goal("ws-rpc", "UWCommons/Work.lean", 3)
+                self.assertNotIn("col", g_line)
+                self.assertEqual(g_line["line"], 3)
+                self.assertEqual(g_line["goals_before"], ["⊢ True @ 2:0"])
+                self.assertEqual(g_line["goals_after"], [f"⊢ True @ 2:{len('theorem w : True := by')}"])
+
+                # 3. term-goal, hover, outline, definition, code-actions via HTTP client.
+                tg = cli.term_goal("ws-rpc", "UWCommons/Work.lean", 3, 10)
+                self.assertTrue(tg["ok"])
+                self.assertEqual(tg["goal"], "⊢ TermGoal @ 2:9")
+
+                hov = cli.hover("ws-rpc", "UWCommons/Work.lean", 3, 9)
+                self.assertTrue(hov["ok"])
+                self.assertEqual(hov["contents"], "hover @ 2:8")
+
+                out = cli.outline("ws-rpc", "UWCommons/Work.lean")
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["symbol_count"], 1)
+                self.assertEqual(out["symbols"][0]["name"], "w")
+                self.assertEqual(out["symbols"][0]["kind"], "function")
+
+                defn = cli.definition("ws-rpc", "UWCommons/Work.lean", 3, 13)
+                self.assertTrue(defn["ok"])
+                self.assertEqual(len(defn["locations"]), 1)
+                self.assertEqual(defn["locations"][0]["file"], "UWCommons/Base.lean")
+                self.assertEqual(defn["locations"][0]["line"], 2)
+
+                ca = cli.code_actions("ws-rpc", "UWCommons/Work.lean", 4, 1, end_line=4, end_col=7)
+                self.assertTrue(ca["ok"])
+                self.assertEqual(len(ca["actions"]), 1)
+                self.assertEqual(ca["actions"][0]["title"], "Try this: exact trivial")
+                self.assertEqual(ca["actions"][0]["edits"][0]["file"], "UWCommons/Work.lean")
+                self.assertEqual(ca["actions"][0]["edits"][0]["line"], 4)
+
+                # 4. CLI `lean-klone work` commands (both JSON and compact text outputs).
+                def _run_work(extra_args: list[str]) -> tuple[int, str]:
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = cli_main(
+                            [
+                                "work",
+                                *extra_args,
+                                "--socket",
+                                str(sock),
+                                "--project",
+                                str(co),
+                                "--workspace",
+                                "ws-rpc",
+                            ]
+                        )
+                    return rc, buf.getvalue()
+
+                rc_chk, out_chk = _run_work(
+                    ["check", "UWCommons/Work.lean", "--start-line", "3", "--end-line", "3", "--severity", "warning", "--json"]
+                )
+                self.assertEqual(rc_chk, 1)  # file still has ok=False due to error on line 2
+                parsed_chk = json.loads(out_chk)
+                self.assertTrue(parsed_chk["filtered"])
+                self.assertEqual(len(parsed_chk["diagnostics"]), 1)
+                self.assertEqual(parsed_chk["diagnostics"][0]["severity"], "warning")
+
+                rc_gl, out_gl = _run_work(["goal", "UWCommons/Work.lean", "3", "--json"])
+                self.assertEqual(rc_gl, 0)
+                self.assertIn("goals_before", json.loads(out_gl))
+
+                rc_gl_txt, out_gl_txt = _run_work(["goal", "UWCommons/Work.lean", "3"])
+                self.assertEqual(rc_gl_txt, 0)
+                self.assertIn("-- before --", out_gl_txt)
+                self.assertIn("-- after --", out_gl_txt)
+
+                rc_tg, out_tg = _run_work(["term-goal", "UWCommons/Work.lean", "3:10", "--json"])
+                self.assertEqual(rc_tg, 0)
+                self.assertEqual(json.loads(out_tg)["goal"], "⊢ TermGoal @ 2:9")
+
+                rc_hv, out_hv = _run_work(["hover", "UWCommons/Work.lean", "3:9"])
+                self.assertEqual(rc_hv, 0)
+                self.assertIn("hover @ 2:8", out_hv)
+
+                rc_ol, out_ol = _run_work(["outline", "UWCommons/Work.lean"])
+                self.assertEqual(rc_ol, 0)
+                self.assertIn("function w : True (L2-L2)", out_ol)
+
+                rc_df, out_df = _run_work(["definition", "UWCommons/Work.lean", "3:13"])
+                self.assertEqual(rc_df, 0)
+                self.assertIn("UWCommons/Base.lean:2:1", out_df)
+
+                rc_ca, out_ca = _run_work(["code-actions", "UWCommons/Work.lean", "4:1", "--end-line", "4", "--end-col", "7", "--json"])
+                self.assertEqual(rc_ca, 0)
+                self.assertEqual(json.loads(out_ca)["actions"][0]["title"], "Try this: exact trivial")
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
 
 
 if __name__ == "__main__":

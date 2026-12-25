@@ -2178,22 +2178,19 @@ class CompileServerEngine:
                 rec.touch()
                 return results
 
-    def query_goal(
+    def _run_workspace_lsp_read(
         self,
         workspace_id: str,
         file_path: str,
-        line: int,
-        col: int,
+        op_label: str,
+        call: Callable[[LeanLspSession, str, float], Any],
         *,
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
-        cancel_check: Callable[[], bool] | None = None,
-    ) -> list[str]:
+    ) -> Any:
         self._require_not_draining()
         self._touch_activity()
         rel = validate_workspace_relpath(file_path)
-        if line < 1 or col < 1:
-            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
         rec = self._require_workspace(workspace_id)
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -2206,14 +2203,185 @@ class CompileServerEngine:
                 rem_acquire = max(0.1, deadline - time.monotonic())
                 with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
                     rem_call = max(0.1, deadline - time.monotonic())
-                    goals = self._run_lsp_call(
+                    result = self._run_lsp_call(
                         rec,
-                        "goal",
+                        op_label,
                         rel,
-                        lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check),
+                        lambda: call(sess, rel, rem_call),
                     )
                 rec.touch()
-                return goals
+                return result
+
+    def query_goal(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[str]:
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "goal",
+            lambda sess, rel, rem: sess.goal(rel, line, col, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_goal_for_line(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, list[str]]:
+        if isinstance(line, bool) or line < 1:
+            raise ApiError(400, "invalid_request", f"line must be >= 1, got {line}")
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "goal",
+            lambda sess, rel, rem: sess.goal_for_line(rel, line, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_term_goal(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> str | None:
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "term-goal",
+            lambda sess, rel, rem: sess.term_goal(rel, line, col, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_hover(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> str | None:
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "hover",
+            lambda sess, rel, rem: sess.hover(rel, line, col, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_outline(
+        self,
+        workspace_id: str,
+        file_path: str,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "outline",
+            lambda sess, rel, rem: sess.document_symbols(rel, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_definition(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "definition",
+            lambda sess, rel, rem: sess.definition(rel, line, col, timeout=rem, cancel_check=cancel_check),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
+
+    def query_code_actions(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        end_line: int | None = None,
+        end_col: int | None = None,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        eff_end_line = line if end_line is None else end_line
+        if isinstance(eff_end_line, bool) or eff_end_line < 1:
+            raise ApiError(400, "invalid_request", f"end_line must be >= 1, got {end_line}")
+        eff_end_col = (col if eff_end_line == line else 1) if end_col is None else end_col
+        if isinstance(eff_end_col, bool) or eff_end_col < 1:
+            raise ApiError(400, "invalid_request", f"end_col must be >= 1, got {end_col}")
+        if (eff_end_line, eff_end_col) < (line, col):
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"end position ({eff_end_line}, {eff_end_col}) must be >= start position ({line}, {col})",
+            )
+        return self._run_workspace_lsp_read(
+            workspace_id,
+            file_path,
+            "code-actions",
+            lambda sess, rel, rem: sess.code_actions(
+                rel,
+                line,
+                col,
+                end_line=end_line,
+                end_col=end_col,
+                timeout=rem,
+                cancel_check=cancel_check,
+            ),
+            timeout_s=timeout_s,
+            busy_wait_s=busy_wait_s,
+        )
 
     def _resolve_layer_for_ephemeral(self, base_layer: str, toolchain: str | None = None) -> LayerSpec:
         validate_identifier(base_layer, "base_layer")

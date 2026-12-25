@@ -18,6 +18,7 @@ from .client import (
     WorkClient,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_connection_args,
 )
@@ -469,6 +470,7 @@ def _cmd_work_sync(args: argparse.Namespace) -> int:
 
 def _cmd_work_check(args: argparse.Namespace) -> int:
     ephemeral_layer = args.base_layer or (args.layer if args.stdin else None)
+    severities = args.severities or None
     if args.stdin or args.base_layer is not None:
         if not ephemeral_layer:
             raise ValidationError("--stdin requires --base-layer (or --layer)")
@@ -491,12 +493,22 @@ def _cmd_work_check(args: argparse.Namespace) -> int:
             toolchain=args.toolchain,
             file_name=file_name,
             timeout_s=args.timeout,
+            start_line=args.start_line,
+            end_line=args.end_line,
+            severities=severities,
         )
     else:
         if not args.files:
             raise ValidationError("work check requires at least one file (or --base-layer with --stdin)")
         wc = _make_work_client(args)
-        res = wc.check(args.files, timeout_s=args.timeout, auto_sync=not args.no_sync)
+        res = wc.check(
+            args.files,
+            timeout_s=args.timeout,
+            auto_sync=not args.no_sync,
+            start_line=args.start_line,
+            end_line=args.end_line,
+            severities=severities,
+        )
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
@@ -541,18 +553,116 @@ def _cmd_work_goal(args: argparse.Namespace) -> int:
         )
     else:
         if args.pos is None:
-            raise ValidationError("work goal requires FILE LINE:COL (or FILE LINE COL)")
+            raise ValidationError("work goal requires FILE LINE[:COL] (or FILE LINE COL)")
         wc = _make_work_client(args)
-        line, col = parse_line_col(args.pos, args.col)
-        res = wc.goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+        line, opt_col = parse_line_or_line_col(args.pos, args.col)
+        res = wc.goal(args.file, line, opt_col, timeout_s=args.timeout, auto_sync=not args.no_sync)
     if args.json:
         _print_json(res)
+        return 0
+    if "goals_before" in res or "goals_after" in res:
+        before = res.get("goals_before") or ()
+        after = res.get("goals_after") or ()
+        print("-- before --")
+        print("\n\n".join(str(g) for g in before) if before else "no goals")
+        print("-- after --")
+        print("\n\n".join(str(g) for g in after) if after else "no goals")
         return 0
     goals = res.get("goals") or ()
     if not goals:
         print("no goals")
     else:
         print("\n\n".join(str(g) for g in goals))
+    return 0
+
+
+def _cmd_work_term_goal(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    line, col = parse_line_col(args.pos, args.col)
+    res = wc.term_goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    goal_str = res.get("goal")
+    print(goal_str if goal_str else "no term goal")
+    return 0
+
+
+def _cmd_work_hover(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    line, col = parse_line_col(args.pos, args.col)
+    res = wc.hover(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    contents = res.get("contents")
+    print(contents if contents else "no hover info")
+    return 0
+
+
+def _print_outline_tree(symbols: Sequence[dict[str, Any]], depth: int = 0) -> None:
+    indent = "  " * depth
+    for sym in symbols:
+        detail = f" : {sym['detail']}" if sym.get("detail") else ""
+        print(f"{indent}{sym.get('kind')} {sym.get('name')}{detail} (L{sym.get('line')}-L{sym.get('end_line')})")
+        children = sym.get("children") or ()
+        if children:
+            _print_outline_tree(children, depth + 1)
+
+
+def _cmd_work_outline(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    res = wc.outline(args.file, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    symbols = res.get("symbols") or ()
+    if not symbols:
+        print("no symbols")
+    else:
+        _print_outline_tree(symbols)
+    return 0
+
+
+def _cmd_work_definition(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    line, col = parse_line_col(args.pos, args.col)
+    res = wc.definition(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    if args.json:
+        _print_json(res)
+        return 0
+    locs = res.get("locations") or ()
+    if not locs:
+        print("no definition found")
+    else:
+        for loc in locs:
+            print(f"{loc.get('file')}:{loc.get('line')}:{loc.get('col')}")
+    return 0
+
+
+def _cmd_work_code_actions(args: argparse.Namespace) -> int:
+    wc = _make_work_client(args)
+    line, col = parse_line_col(args.pos, args.col)
+    res = wc.code_actions(
+        args.file,
+        line,
+        col,
+        end_line=args.end_line,
+        end_col=args.end_col,
+        timeout_s=args.timeout,
+        auto_sync=not args.no_sync,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    actions = res.get("actions") or ()
+    if not actions:
+        print("no code actions")
+    else:
+        for act in actions:
+            kind = f" [{act['kind']}]" if act.get("kind") else ""
+            edits = act.get("edits") or ()
+            print(f"{act.get('title')}{kind} ({len(edits)} edits)")
     return 0
 
 
@@ -926,14 +1036,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_wchk.add_argument("--base-layer", help="Stateless single-file check against a warm registered base layer (no workspace sync).")
     p_wchk.add_argument("--stdin", action="store_true", help="Read Lean file content from stdin (requires --base-layer).")
     p_wchk.add_argument("--file-name", default="Scratch.lean", help="Virtual filename inside the ephemeral scratch workspace (default: Scratch.lean).")
+    p_wchk.add_argument("--start-line", type=int, help="Filter returned diagnostics to lines >= START_LINE (1-indexed).")
+    p_wchk.add_argument("--end-line", type=int, help="Filter returned diagnostics to lines <= END_LINE (1-indexed).")
+    p_wchk.add_argument(
+        "--severity",
+        action="append",
+        dest="severities",
+        choices=("error", "warning", "info", "hint"),
+        help="Filter returned diagnostics by severity (repeatable).",
+    )
     p_wchk.add_argument("--no-sync", action="store_true", help="Skip automatic sync before checking.")
     p_wchk.add_argument("--timeout", type=float, default=120.0)
     p_wchk.set_defaults(func=_cmd_work_check)
 
-    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE:COL (or --base-layer --stdin LINE:COL).")
+    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE[:COL] (or --base-layer --stdin LINE:COL).")
     _add_work_args(p_wgoal)
     p_wgoal.add_argument("file", help="Target `.lean` file (or LINE:COL / LINE when --stdin is set).")
-    p_wgoal.add_argument("pos", nargs="?", help="1-indexed LINE:COL or LINE (or COL when --stdin LINE COL is used).")
+    p_wgoal.add_argument("pos", nargs="?", help="1-indexed LINE:COL or LINE (omitting :COL returns goals before and after the line).")
     p_wgoal.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
     p_wgoal.add_argument("--base-layer", help="Stateless single-file goal query against a warm registered base layer (no workspace sync).")
     p_wgoal.add_argument("--stdin", action="store_true", help="Read Lean file content from stdin (requires --base-layer).")
@@ -941,6 +1060,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_wgoal.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying goal.")
     p_wgoal.add_argument("--timeout", type=float, default=30.0)
     p_wgoal.set_defaults(func=_cmd_work_goal)
+
+    p_wtgoal = work_sub.add_parser("term-goal", help="Auto-sync and query expected term type (`$/lean/plainTermGoal`) at 1-indexed FILE LINE:COL.")
+    _add_work_args(p_wtgoal)
+    p_wtgoal.add_argument("file", help="Target `.lean` file.")
+    p_wtgoal.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_wtgoal.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_wtgoal.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying term goal.")
+    p_wtgoal.add_argument("--timeout", type=float, default=30.0)
+    p_wtgoal.set_defaults(func=_cmd_work_term_goal)
+
+    p_whov = work_sub.add_parser("hover", help="Auto-sync and query LSP hover info at 1-indexed FILE LINE:COL.")
+    _add_work_args(p_whov)
+    p_whov.add_argument("file", help="Target `.lean` file.")
+    p_whov.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_whov.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_whov.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying hover.")
+    p_whov.add_argument("--timeout", type=float, default=30.0)
+    p_whov.set_defaults(func=_cmd_work_hover)
+
+    p_wout = work_sub.add_parser("outline", help="Auto-sync and list document symbols for a `.lean` file.")
+    _add_work_args(p_wout)
+    p_wout.add_argument("file", help="Target `.lean` file.")
+    p_wout.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying outline.")
+    p_wout.add_argument("--timeout", type=float, default=30.0)
+    p_wout.set_defaults(func=_cmd_work_outline)
+
+    p_wdef = work_sub.add_parser("definition", help="Auto-sync and query symbol definition locations at 1-indexed FILE LINE:COL.")
+    _add_work_args(p_wdef)
+    p_wdef.add_argument("file", help="Target `.lean` file.")
+    p_wdef.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_wdef.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_wdef.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying definition.")
+    p_wdef.add_argument("--timeout", type=float, default=30.0)
+    p_wdef.set_defaults(func=_cmd_work_definition)
+
+    p_wca = work_sub.add_parser("code-actions", help="Auto-sync and query LSP code actions / quick fixes at 1-indexed FILE LINE:COL.")
+    _add_work_args(p_wca)
+    p_wca.add_argument("file", help="Target `.lean` file.")
+    p_wca.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_wca.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_wca.add_argument("--end-line", type=int, help="Optional 1-indexed end line for range selection.")
+    p_wca.add_argument("--end-col", type=int, help="Optional 1-indexed end column for range selection.")
+    p_wca.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying code actions.")
+    p_wca.add_argument("--timeout", type=float, default=30.0)
+    p_wca.set_defaults(func=_cmd_work_code_actions)
 
     p_wbld = work_sub.add_parser("build", help="Auto-sync and run isolated Lake build for targets or `.lean` file paths.")
     _add_work_args(p_wbld)

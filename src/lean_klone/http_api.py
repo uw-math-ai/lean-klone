@@ -23,12 +23,56 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
-from .lsp import LeanLspSession, LspCancelledError, summarize_check_results
+from .lsp import (
+    LeanLspSession,
+    LspCancelledError,
+    summarize_check_results,
+    validate_diagnostic_filters,
+)
 from .runtime import HostResourceLimits
 from .scratch import atomic_publish_file
 from .server import TRACE_INLINE_MANIFEST_MAX_FILES, CompileServerEngine, ServerConfig
 from .store import ApiError, sha256_bytes
 from .validation import ValidationError
+
+
+def _parse_int_arg(value: Any, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ApiError(400, "invalid_request", f"{field_name} must be an integer, got boolean")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(400, "invalid_request", f"invalid integer for {field_name}: {value!r}") from exc
+
+
+def _parse_check_filters(
+    body: Mapping[str, Any],
+    qs: Mapping[str, list[str]],
+) -> tuple[int | None, int | None, list[str] | None]:
+    raw_start = body.get("start_line")
+    if raw_start is None and "start_line" in qs:
+        raw_start = qs["start_line"][0]
+    start_line = _parse_int_arg(raw_start, "start_line") if raw_start is not None else None
+
+    raw_end = body.get("end_line")
+    if raw_end is None and "end_line" in qs:
+        raw_end = qs["end_line"][0]
+    end_line = _parse_int_arg(raw_end, "end_line") if raw_end is not None else None
+
+    raw_sevs = body.get("severities")
+    severities: list[str] | None
+    if raw_sevs is not None:
+        if isinstance(raw_sevs, (str, bytes)) or not isinstance(raw_sevs, Sequence):
+            raise ApiError(400, "invalid_request", "severities must be a list of severity names")
+        severities = list(raw_sevs)
+    elif "severities" in qs or "severity" in qs:
+        qs_vals = [*(qs.get("severities") or ()), *(qs.get("severity") or ())]
+        severities = [part.strip() for item in qs_vals for part in item.split(",") if part.strip()]
+    else:
+        severities = None
+
+    validate_diagnostic_filters(start_line=start_line, end_line=end_line, severities=severities)
+    return start_line, end_line, severities
 
 
 def _client_disconnected(sock: socket.socket | None) -> bool:
@@ -193,6 +237,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 for req_key in ("base_layer", "content"):
                     if req_key not in body:
                         raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                start_line, end_line, severities = _parse_check_filters(body, qs)
                 req_layer = str(body["base_layer"])
                 req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
                 req_file = str(body.get("file") or "Scratch.lean")
@@ -209,7 +254,13 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 trace_meta["toolchain"] = layer.toolchain
                 trace_meta["recovered"] = res.recovered
-                payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
+                payload = summarize_check_results(
+                    [res],
+                    elapsed_s=time.monotonic() - t_check,
+                    start_line=start_line,
+                    end_line=end_line,
+                    severities=severities,
+                )
                 payload["base_layer"] = layer.name
                 payload["toolchain"] = layer.toolchain
                 payload["file"] = res.file
@@ -377,6 +428,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     _reply(200, res_mat)
                     return
                 if method == "POST" and action == "check":
+                    start_line, end_line, severities = _parse_check_filters(body, qs)
                     req_files = list(body.get("files") or ())
                     trace_meta = {"files": req_files}
                     t_check = time.monotonic()
@@ -391,15 +443,48 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
                     # is summed per-file LSP time. Top-level `diagnostics` duplicates
                     # `results[].diagnostics` as a flat convenience view.
-                    _reply(200, summarize_check_results(results, elapsed_s=time.monotonic() - t_check))
+                    _reply(
+                        200,
+                        summarize_check_results(
+                            results,
+                            elapsed_s=time.monotonic() - t_check,
+                            start_line=start_line,
+                            end_line=end_line,
+                            severities=severities,
+                        ),
+                    )
                     return
                 if method == "POST" and action == "goal":
-                    for req_key in ("file", "line", "col"):
+                    for req_key in ("file", "line"):
                         if req_key not in body:
                             raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
                     req_file = str(body["file"])
-                    req_line = int(body["line"])
-                    req_col = int(body["col"])
+                    req_line = _parse_int_arg(body["line"], "line")
+                    raw_col = body.get("col")
+                    if raw_col is None:
+                        trace_meta = {"file": req_file, "line": req_line}
+                        t_goal = time.monotonic()
+                        line_goals = engine.query_goal_for_line(
+                            ws_id,
+                            req_file,
+                            req_line,
+                            timeout_s=float(body.get("timeout_s", 30.0)),
+                            busy_wait_s=body.get("busy_wait_s"),
+                            cancel_check=cancel_check,
+                        )
+                        _reply(
+                            200,
+                            {
+                                "ok": True,
+                                "file": req_file,
+                                "line": req_line,
+                                "goals_before": line_goals["before"],
+                                "goals_after": line_goals["after"],
+                                "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
+                            },
+                        )
+                        return
+                    req_col = _parse_int_arg(raw_col, "col")
                     trace_meta = {"file": req_file, "line": req_line, "col": req_col}
                     t_goal = time.monotonic()
                     goals = engine.query_goal(
@@ -421,6 +506,154 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                             "goals": goals,
                             "goal_count": len(goals),
                             "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
+                        },
+                    )
+                    return
+                if method == "POST" and action == "term-goal":
+                    for req_key in ("file", "line", "col"):
+                        if req_key not in body:
+                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                    req_file = str(body["file"])
+                    req_line = _parse_int_arg(body["line"], "line")
+                    req_col = _parse_int_arg(body["col"], "col")
+                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+                    t_op = time.monotonic()
+                    goal_str = engine.query_term_goal(
+                        ws_id,
+                        req_file,
+                        req_line,
+                        req_col,
+                        timeout_s=float(body.get("timeout_s", 30.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
+                    )
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "line": req_line,
+                            "col": req_col,
+                            "goal": goal_str,
+                            "elapsed_ms": round((time.monotonic() - t_op) * 1000.0, 2),
+                        },
+                    )
+                    return
+                if method == "POST" and action == "hover":
+                    for req_key in ("file", "line", "col"):
+                        if req_key not in body:
+                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                    req_file = str(body["file"])
+                    req_line = _parse_int_arg(body["line"], "line")
+                    req_col = _parse_int_arg(body["col"], "col")
+                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+                    t_op = time.monotonic()
+                    contents = engine.query_hover(
+                        ws_id,
+                        req_file,
+                        req_line,
+                        req_col,
+                        timeout_s=float(body.get("timeout_s", 30.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
+                    )
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "line": req_line,
+                            "col": req_col,
+                            "contents": contents,
+                            "elapsed_ms": round((time.monotonic() - t_op) * 1000.0, 2),
+                        },
+                    )
+                    return
+                if method == "POST" and action == "outline":
+                    if "file" not in body:
+                        raise ApiError(400, "invalid_request", "missing required field 'file'")
+                    req_file = str(body["file"])
+                    trace_meta = {"file": req_file}
+                    t_op = time.monotonic()
+                    symbols = engine.query_outline(
+                        ws_id,
+                        req_file,
+                        timeout_s=float(body.get("timeout_s", 30.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
+                    )
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "symbols": symbols,
+                            "symbol_count": len(symbols),
+                            "elapsed_ms": round((time.monotonic() - t_op) * 1000.0, 2),
+                        },
+                    )
+                    return
+                if method == "POST" and action == "definition":
+                    for req_key in ("file", "line", "col"):
+                        if req_key not in body:
+                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                    req_file = str(body["file"])
+                    req_line = _parse_int_arg(body["line"], "line")
+                    req_col = _parse_int_arg(body["col"], "col")
+                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+                    t_op = time.monotonic()
+                    locations = engine.query_definition(
+                        ws_id,
+                        req_file,
+                        req_line,
+                        req_col,
+                        timeout_s=float(body.get("timeout_s", 30.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
+                    )
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "line": req_line,
+                            "col": req_col,
+                            "locations": locations,
+                            "elapsed_ms": round((time.monotonic() - t_op) * 1000.0, 2),
+                        },
+                    )
+                    return
+                if method == "POST" and action == "code-actions":
+                    for req_key in ("file", "line", "col"):
+                        if req_key not in body:
+                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                    req_file = str(body["file"])
+                    req_line = _parse_int_arg(body["line"], "line")
+                    req_col = _parse_int_arg(body["col"], "col")
+                    req_end_line = _parse_int_arg(body["end_line"], "end_line") if body.get("end_line") is not None else None
+                    req_end_col = _parse_int_arg(body["end_col"], "end_col") if body.get("end_col") is not None else None
+                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+                    t_op = time.monotonic()
+                    actions = engine.query_code_actions(
+                        ws_id,
+                        req_file,
+                        req_line,
+                        req_col,
+                        end_line=req_end_line,
+                        end_col=req_end_col,
+                        timeout_s=float(body.get("timeout_s", 30.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
+                    )
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "line": req_line,
+                            "col": req_col,
+                            "actions": actions,
+                            "elapsed_ms": round((time.monotonic() - t_op) * 1000.0, 2),
                         },
                     )
                     return

@@ -557,6 +557,9 @@ class CompileServerClient:
         file_name: str = "Scratch.lean",
         timeout_s: float = 120.0,
         busy_wait_s: float | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        severities: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Statelessly check raw Lean file content against a warm base layer without workspace sync."""
         payload: dict[str, Any] = {
@@ -569,6 +572,12 @@ class CompileServerClient:
             payload["toolchain"] = toolchain
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
+        if start_line is not None:
+            payload["start_line"] = start_line
+        if end_line is not None:
+            payload["end_line"] = end_line
+        if severities is not None:
+            payload["severities"] = list(severities)
         return self._request("POST", "/v1/ephemeral/check", payload, timeout=timeout_s + 30.0)
 
     def ephemeral_goal(
@@ -679,10 +688,19 @@ class CompileServerClient:
         *,
         timeout_s: float = 120.0,
         busy_wait_s: float | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        severities: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"files": list(files), "timeout_s": timeout_s}
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
+        if start_line is not None:
+            payload["start_line"] = start_line
+        if end_line is not None:
+            payload["end_line"] = end_line
+        if severities is not None:
+            payload["severities"] = list(severities)
         return self._request(
             "POST",
             f"/v1/workspaces/{workspace_id}/check",
@@ -691,6 +709,28 @@ class CompileServerClient:
         )
 
     def goal(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int | None = None,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "line": line, "timeout_s": timeout_s}
+        if col is not None:
+            payload["col"] = col
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/goal",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def term_goal(
         self,
         workspace_id: str,
         file_path: str,
@@ -705,7 +745,91 @@ class CompileServerClient:
             payload["busy_wait_s"] = busy_wait_s
         return self._request(
             "POST",
-            f"/v1/workspaces/{workspace_id}/goal",
+            f"/v1/workspaces/{workspace_id}/term-goal",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def hover(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/hover",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def outline(
+        self,
+        workspace_id: str,
+        file_path: str,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "timeout_s": timeout_s}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/outline",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def definition(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/definition",
+            payload,
+            timeout=timeout_s + 15.0,
+        )
+
+    def code_actions(
+        self,
+        workspace_id: str,
+        file_path: str,
+        line: int,
+        col: int,
+        *,
+        end_line: int | None = None,
+        end_col: int | None = None,
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        if end_line is not None:
+            payload["end_line"] = end_line
+        if end_col is not None:
+            payload["end_col"] = end_col
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/code-actions",
             payload,
             timeout=timeout_s + 15.0,
         )
@@ -1008,6 +1132,19 @@ def parse_line_col(pos: str, col: int | None = None) -> tuple[int, int]:
     return line_num, col_num
 
 
+def parse_line_or_line_col(pos: str, col: int | None = None) -> tuple[int, int | None]:
+    """Parse `LINE:COL`, `LINE COL`, or `LINE` alone (returning `(line, None)`)."""
+    if ":" in pos or col is not None:
+        return parse_line_col(pos, col)
+    try:
+        line_num = int(pos)
+    except ValueError as exc:
+        raise ValidationError(f"invalid line position: {pos!r}") from exc
+    if line_num < 1:
+        raise ValidationError(f"line must be >= 1, got {line_num}")
+    return line_num, None
+
+
 @dataclass(frozen=True)
 class WorkContext:
     """Resolved project + workspace + layer context for ergonomic `lean-klone work` commands."""
@@ -1139,16 +1276,43 @@ class WorkClient:
         *,
         timeout_s: float = 120.0,
         auto_sync: bool = True,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        severities: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         rel_files = [resolve_project_file(self.context.project_dir, f) for f in files]
         if auto_sync:
             self.sync()
         return self._call_with_retry(
-            lambda: self.client.check(self.context.workspace_id, rel_files, timeout_s=timeout_s),
+            lambda: self.client.check(
+                self.context.workspace_id,
+                rel_files,
+                timeout_s=timeout_s,
+                start_line=start_line,
+                end_line=end_line,
+                severities=severities,
+            ),
             allow_resync=True,
         )
 
     def goal(
+        self,
+        file_path: str | Path,
+        line: int,
+        col: int | None = None,
+        *,
+        timeout_s: float = 30.0,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel = resolve_project_file(self.context.project_dir, file_path)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.goal(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
+            allow_resync=True,
+        )
+
+    def term_goal(
         self,
         file_path: str | Path,
         line: int,
@@ -1161,7 +1325,83 @@ class WorkClient:
         if auto_sync:
             self.sync()
         return self._call_with_retry(
-            lambda: self.client.goal(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
+            lambda: self.client.term_goal(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
+            allow_resync=True,
+        )
+
+    def hover(
+        self,
+        file_path: str | Path,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel = resolve_project_file(self.context.project_dir, file_path)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.hover(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
+            allow_resync=True,
+        )
+
+    def outline(
+        self,
+        file_path: str | Path,
+        *,
+        timeout_s: float = 30.0,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel = resolve_project_file(self.context.project_dir, file_path)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.outline(self.context.workspace_id, rel, timeout_s=timeout_s),
+            allow_resync=True,
+        )
+
+    def definition(
+        self,
+        file_path: str | Path,
+        line: int,
+        col: int,
+        *,
+        timeout_s: float = 30.0,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel = resolve_project_file(self.context.project_dir, file_path)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.definition(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
+            allow_resync=True,
+        )
+
+    def code_actions(
+        self,
+        file_path: str | Path,
+        line: int,
+        col: int,
+        *,
+        end_line: int | None = None,
+        end_col: int | None = None,
+        timeout_s: float = 30.0,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel = resolve_project_file(self.context.project_dir, file_path)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.code_actions(
+                self.context.workspace_id,
+                rel,
+                line,
+                col,
+                end_line=end_line,
+                end_col=end_col,
+                timeout_s=timeout_s,
+            ),
             allow_resync=True,
         )
 

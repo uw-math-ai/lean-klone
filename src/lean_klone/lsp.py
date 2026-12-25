@@ -25,6 +25,35 @@ from .runtime import read_process_tree_pss_bytes, scrub_container_env
 from .validation import ValidationError, validate_positive_int
 
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+_VALID_SEVERITIES = frozenset(_SEVERITY_NAMES.values())
+_SYMBOL_KIND_NAMES = {
+    1: "file",
+    2: "module",
+    3: "namespace",
+    4: "package",
+    5: "class",
+    6: "method",
+    7: "property",
+    8: "field",
+    9: "constructor",
+    10: "enum",
+    11: "interface",
+    12: "function",
+    13: "variable",
+    14: "constant",
+    15: "string",
+    16: "number",
+    17: "boolean",
+    18: "array",
+    19: "object",
+    20: "key",
+    21: "null",
+    22: "enum_member",
+    23: "struct",
+    24: "event",
+    25: "operator",
+    26: "type_parameter",
+}
 WATCHED_FILE_CREATED = 1
 WATCHED_FILE_CHANGED = 2
 WATCHED_FILE_DELETED = 3
@@ -100,10 +129,60 @@ class LspCheckResult:
         return out
 
 
+def validate_diagnostic_filters(
+    *,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    severities: Sequence[str] | None = None,
+) -> tuple[int | None, int | None, frozenset[str] | None]:
+    """Validate optional diagnostic line-range and severity filters."""
+    if start_line is not None:
+        if isinstance(start_line, bool) or not isinstance(start_line, int) or start_line < 1:
+            raise ValidationError(f"start_line must be an integer >= 1, got {start_line!r}")
+    if end_line is not None:
+        if isinstance(end_line, bool) or not isinstance(end_line, int) or end_line < 1:
+            raise ValidationError(f"end_line must be an integer >= 1, got {end_line!r}")
+    if start_line is not None and end_line is not None and end_line < start_line:
+        raise ValidationError(f"end_line ({end_line}) must be >= start_line ({start_line})")
+    norm_severities: frozenset[str] | None = None
+    if severities is not None:
+        if isinstance(severities, (str, bytes)):
+            raise ValidationError("severities must be a sequence of severity names, not a string")
+        parsed: set[str] = set()
+        for item in severities:
+            if not isinstance(item, str):
+                raise ValidationError(f"invalid severity {item!r}; expected one of {sorted(_VALID_SEVERITIES)}")
+            name = item.strip().lower()
+            if name not in _VALID_SEVERITIES:
+                raise ValidationError(f"invalid severity {item!r}; expected one of {sorted(_VALID_SEVERITIES)}")
+            parsed.add(name)
+        if parsed:
+            norm_severities = frozenset(parsed)
+    return start_line, end_line, norm_severities
+
+
+def _diagnostic_matches_filters(
+    diag: LspDiagnostic,
+    start_line: int | None,
+    end_line: int | None,
+    severities: frozenset[str] | None,
+) -> bool:
+    if start_line is not None and diag.end_line < start_line:
+        return False
+    if end_line is not None and diag.line > end_line:
+        return False
+    if severities is not None and diag.severity not in severities:
+        return False
+    return True
+
+
 def summarize_check_results(
     results: Sequence[LspCheckResult],
     *,
     elapsed_s: float | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    severities: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build a structured JSON summary across one or more `LspCheckResult`s.
 
@@ -115,6 +194,13 @@ def summarize_check_results(
       entry already carries `"file"`). This avoids unpacking `results[0]` for
       single-file callers, at the cost of ~2x diagnostic payload size on verbose
       outputs; callers must not double-count by reading both fields.
+    - When any optional filter (`start_line`, `end_line`, `severities`) is
+      provided, `diagnostics` and each `results[].diagnostics` list contain only
+      matching entries, while `ok`, `error_count`, and `warning_count` still
+      reflect the full unfiltered check results so callers are never misled
+      about file validity. Filtered responses also emit `"filtered": True` and
+      `"total_diagnostics"` (the unfiltered diagnostic count). When all filters
+      are omitted, the output shape is identical to the unfiltered default.
     - Timing fields are kept distinct: `lsp_elapsed_ms` sums per-file LSP
       `check()` durations (excluding workspace lock/busy-wait and LSP startup),
       whereas `elapsed_ms` (emitted only when the caller passes wall-clock
@@ -124,7 +210,23 @@ def summarize_check_results(
       detection belongs in kernel axiom checks (`sorryAx`), not LSP diagnostic
       string matching.
     """
-    serialized_results = [r.to_dict() for r in results]
+    eff_start, eff_end, eff_sevs = validate_diagnostic_filters(
+        start_line=start_line,
+        end_line=end_line,
+        severities=severities,
+    )
+    is_filtered = eff_start is not None or eff_end is not None or eff_sevs is not None
+    serialized_results: list[dict[str, Any]] = []
+    for r in results:
+        item = r.to_dict()
+        if is_filtered:
+            item["diagnostics"] = [
+                d.to_dict()
+                for d in r.diagnostics
+                if _diagnostic_matches_filters(d, eff_start, eff_end, eff_sevs)
+            ]
+        serialized_results.append(item)
+
     summary: dict[str, Any] = {
         "ok": all(r.ok for r in results),
         "error_count": sum(r.error_count for r in results),
@@ -134,6 +236,9 @@ def summarize_check_results(
         "diagnostics": [diag for item in serialized_results for diag in item["diagnostics"]],
         "results": serialized_results,
     }
+    if is_filtered:
+        summary["filtered"] = True
+        summary["total_diagnostics"] = sum(len(r.diagnostics) for r in results)
     if elapsed_s is not None:
         summary["elapsed_ms"] = round(elapsed_s * 1000.0, 2)
     return summary
@@ -153,6 +258,91 @@ def _kill_pg(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _parse_plain_goal_result(res: Any) -> list[str]:
+    if not isinstance(res, Mapping):
+        return []
+    goals = res.get("goals")
+    if isinstance(goals, list):
+        return [str(g) for g in goals]
+    rendered = res.get("rendered")
+    return [str(rendered)] if rendered else []
+
+
+def _extract_hover_contents(res: Any) -> str | None:
+    if not isinstance(res, Mapping):
+        return None
+    contents = res.get("contents")
+    if isinstance(contents, str):
+        return contents if contents else None
+    if isinstance(contents, Mapping):
+        val = contents.get("value")
+        if not isinstance(val, str) or not val:
+            return None
+        if "kind" not in contents and isinstance(contents.get("language"), str) and contents["language"]:
+            return f"```{contents['language']}\n{val}\n```"
+        return val
+    if isinstance(contents, list):
+        parts: list[str] = []
+        for item in contents:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, Mapping):
+                val = item.get("value")
+                if isinstance(val, str) and val:
+                    lang = item.get("language")
+                    if "kind" not in item and isinstance(lang, str) and lang:
+                        parts.append(f"```{lang}\n{val}\n```")
+                    else:
+                        parts.append(val)
+        return "\n\n".join(parts) if parts else None
+    return None
+
+
+def _symbol_kind_name(kind: Any) -> str:
+    if isinstance(kind, int) and not isinstance(kind, bool):
+        return _SYMBOL_KIND_NAMES.get(kind, str(kind))
+    if isinstance(kind, str) and kind:
+        return kind
+    return "unknown"
+
+
+def _normalize_document_symbol(item: Mapping[str, Any]) -> dict[str, Any]:
+    loc = item.get("location")
+    if isinstance(loc, Mapping):
+        rng = loc.get("range") or {}
+        detail = item.get("containerName")
+        raw_children: Sequence[Any] = ()
+    else:
+        rng = item.get("range") or item.get("selectionRange") or {}
+        detail = item.get("detail")
+        raw_children = item.get("children") or ()
+    start = rng.get("start") or {}
+    end = rng.get("end") or {}
+    children = [_normalize_document_symbol(c) for c in raw_children if isinstance(c, Mapping)]
+    return {
+        "name": str(item.get("name", "")),
+        "kind": _symbol_kind_name(item.get("kind")),
+        "line": int(start.get("line", 0)) + 1,
+        "col": int(start.get("character", 0)) + 1,
+        "end_line": int(end.get("line", 0)) + 1,
+        "end_col": int(end.get("character", 0)) + 1,
+        "detail": str(detail) if detail is not None else None,
+        "children": children,
+    }
+
+
+def _lsp_ranges_overlap(r1: Mapping[str, Any], r2: Mapping[str, Any]) -> bool:
+    s1 = r1.get("start") or {}
+    e1 = r1.get("end") or {}
+    s2 = r2.get("start") or {}
+    e2 = r2.get("end") or {}
+    a_start = (int(s1.get("line", 0)), int(s1.get("character", 0)))
+    a_end = (int(e1.get("line", 0)), int(e1.get("character", 0)))
+    b_start = (int(s2.get("line", 0)), int(s2.get("character", 0)))
+    b_end = (int(e2.get("line", 0)), int(e2.get("character", 0)))
+    return a_start <= b_end and b_start <= a_end
 
 
 def _parse_diagnostics(rel_file: str, raw: Sequence[Mapping[str, Any]]) -> tuple[LspDiagnostic, ...]:
@@ -248,6 +438,7 @@ class LeanLspSession:
         self._texts: dict[str, str] = {}
         self._from_disk: dict[str, bool] = {}
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
+        self._raw_diagnostics: dict[str, tuple[dict[str, Any], ...]] = {}
         self._setup_failed_uris: set[str] = set()
         self._fatal_progress_uris: set[str] = set()
         self._closed = False
@@ -377,7 +568,9 @@ class LeanLspSession:
             if version is not None and uri in self._versions and int(version) != self._versions[uri]:
                 return
             rel = self._rel_from_uri(uri)
-            self._diagnostics[uri] = _parse_diagnostics(rel, params.get("diagnostics") or ())
+            raw_diags = params.get("diagnostics") or ()
+            self._diagnostics[uri] = _parse_diagnostics(rel, raw_diags)
+            self._raw_diagnostics[uri] = tuple(dict(d) for d in raw_diags if isinstance(d, Mapping))
         elif method == "$/lean/fileProgress":
             params = msg.get("params") or {}
             td = params.get("textDocument") or {}
@@ -423,6 +616,7 @@ class LeanLspSession:
             self._texts.pop(oldest_uri, None)
             self._from_disk.pop(oldest_uri, None)
             self._diagnostics.pop(oldest_uri, None)
+            self._raw_diagnostics.pop(oldest_uri, None)
             self._setup_failed_uris.discard(oldest_uri)
 
     def _sync_file(self, file_path: Path | str, content: str | None = None) -> tuple[str, str]:
@@ -433,6 +627,7 @@ class LeanLspSession:
             self._evict_lru_if_needed(uri)
             self._versions[uri] = 1
             self._diagnostics[uri] = ()
+            self._raw_diagnostics[uri] = ()
             self._send(
                 {
                     "jsonrpc": "2.0",
@@ -447,6 +642,7 @@ class LeanLspSession:
             self._versions[uri] = ver
             self._versions.move_to_end(uri)
             self._diagnostics[uri] = ()
+            self._raw_diagnostics[uri] = ()
             self._send(
                 {
                     "jsonrpc": "2.0",
@@ -481,6 +677,7 @@ class LeanLspSession:
             self._texts.pop(uri, None)
             self._from_disk.pop(uri, None)
             self._diagnostics.pop(uri, None)
+            self._raw_diagnostics.pop(uri, None)
             self._setup_failed_uris.discard(uri)
             self._fatal_progress_uris.discard(uri)
 
@@ -571,20 +768,15 @@ class LeanLspSession:
             recovered=recovered,
         )
 
-    def goal(
+    def _ensure_open(
         self,
         file_path: Path | str,
-        line: int,
-        col: int,
         *,
         content: str | None = None,
         timeout: float = 30.0,
         cancel_check: Callable[[], bool] | None = None,
-    ) -> list[str]:
-        """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
-        if line < 1 or col < 1:
-            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        full, _, uri = self._resolve_file(file_path)
+    ) -> tuple[Path, str, str]:
+        full, rel, uri = self._resolve_file(file_path)
         if content is not None:
             if uri not in self._versions or content != self._texts.get(uri):
                 self.check(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
@@ -598,19 +790,288 @@ class LeanLspSession:
                 self.check(file_path, timeout=timeout, cancel_check=cancel_check)
         else:
             self._versions.move_to_end(uri)
+        return full, rel, uri
+
+    def goal(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[str]:
+        """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
             timeout=timeout,
             cancel_check=cancel_check,
         )
+        return _parse_plain_goal_result(res)
+
+    def goal_for_line(
+        self,
+        file_path: Path | str,
+        line: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, list[str]]:
+        """Query `$/lean/plainGoal` at the start and end of 1-indexed `line`."""
+        if isinstance(line, bool) or line < 1:
+            raise ValidationError(f"line must be >= 1, got {line}")
+        deadline = time.monotonic() + max(0.0, timeout)
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        lines = self._texts.get(uri, "").splitlines()
+        line_text = lines[line - 1] if 1 <= line <= len(lines) else ""
+        rem_before = max(0.1, deadline - time.monotonic())
+        res_before = self._request(
+            "$/lean/plainGoal",
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": 0}},
+            timeout=rem_before,
+            cancel_check=cancel_check,
+        )
+        rem_after = max(0.1, deadline - time.monotonic())
+        res_after = self._request(
+            "$/lean/plainGoal",
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": len(line_text)}},
+            timeout=rem_after,
+            cancel_check=cancel_check,
+        )
+        return {
+            "before": _parse_plain_goal_result(res_before),
+            "after": _parse_plain_goal_result(res_after),
+        }
+
+    def term_goal(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """Query Lean's `$/lean/plainTermGoal` at 1-indexed `(line, col)`."""
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        res = self._request(
+            "$/lean/plainTermGoal",
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
         if not isinstance(res, Mapping):
+            return None
+        for key in ("goal", "rendered"):
+            val = res.get(key)
+            if isinstance(val, str) and val:
+                return val
+        return None
+
+    def hover(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """Query `textDocument/hover` at 1-indexed `(line, col)`."""
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        res = self._request(
+            "textDocument/hover",
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        return _extract_hover_contents(res)
+
+    def document_symbols(
+        self,
+        file_path: Path | str,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query `textDocument/documentSymbol` and normalize entries to 1-indexed dicts."""
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        res = self._request(
+            "textDocument/documentSymbol",
+            {"textDocument": {"uri": uri}},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        if not isinstance(res, list):
             return []
-        goals = res.get("goals")
-        if isinstance(goals, list):
-            return [str(g) for g in goals]
-        rendered = res.get("rendered")
-        return [str(rendered)] if rendered else []
+        return [_normalize_document_symbol(item) for item in res if isinstance(item, Mapping)]
+
+    def definition(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query `textDocument/definition` and normalize `Location`/`LocationLink` entries."""
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        res = self._request(
+            "textDocument/definition",
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        if res is None:
+            return []
+        items = [res] if isinstance(res, Mapping) else (res if isinstance(res, list) else [])
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if "targetUri" in item:
+                loc_uri = str(item.get("targetUri", ""))
+                rng = item.get("targetSelectionRange") or item.get("targetRange") or {}
+            else:
+                loc_uri = str(item.get("uri", ""))
+                rng = item.get("range") or {}
+            if not loc_uri:
+                continue
+            start = rng.get("start") or {}
+            end = rng.get("end") or {}
+            out.append(
+                {
+                    "file": self._rel_from_uri(loc_uri),
+                    "uri": loc_uri,
+                    "line": int(start.get("line", 0)) + 1,
+                    "col": int(start.get("character", 0)) + 1,
+                    "end_line": int(end.get("line", 0)) + 1,
+                    "end_col": int(end.get("character", 0)) + 1,
+                }
+            )
+        return out
+
+    def _normalize_workspace_edit(self, edit: Any) -> list[dict[str, Any]]:
+        if not isinstance(edit, Mapping):
+            return []
+        out: list[dict[str, Any]] = []
+
+        def _append_text_edits(edit_uri: str, text_edits: Any) -> None:
+            if not edit_uri or not isinstance(text_edits, list):
+                return
+            rel_file = self._rel_from_uri(edit_uri)
+            for te in text_edits:
+                if not isinstance(te, Mapping):
+                    continue
+                rng = te.get("range") or {}
+                start = rng.get("start") or {}
+                end = rng.get("end") or {}
+                out.append(
+                    {
+                        "file": rel_file,
+                        "uri": edit_uri,
+                        "line": int(start.get("line", 0)) + 1,
+                        "col": int(start.get("character", 0)) + 1,
+                        "end_line": int(end.get("line", 0)) + 1,
+                        "end_col": int(end.get("character", 0)) + 1,
+                        "new_text": str(te.get("newText", "")),
+                    }
+                )
+
+        changes = edit.get("changes")
+        if isinstance(changes, Mapping):
+            for edit_uri, text_edits in changes.items():
+                _append_text_edits(str(edit_uri), text_edits)
+
+        doc_changes = edit.get("documentChanges")
+        if isinstance(doc_changes, list):
+            for entry in doc_changes:
+                if not isinstance(entry, Mapping):
+                    continue
+                td = entry.get("textDocument")
+                if isinstance(td, Mapping) and "uri" in td:
+                    _append_text_edits(str(td["uri"]), entry.get("edits"))
+        return out
+
+    def code_actions(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        end_line: int | None = None,
+        end_col: int | None = None,
+        content: str | None = None,
+        timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query `textDocument/codeAction` passing overlapping diagnostics for the range."""
+        if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
+            raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
+        eff_end_line = line if end_line is None else end_line
+        if isinstance(eff_end_line, bool) or eff_end_line < 1:
+            raise ValidationError(f"end_line must be >= 1, got {end_line}")
+        eff_end_col = (col if eff_end_line == line else 1) if end_col is None else end_col
+        if isinstance(eff_end_col, bool) or eff_end_col < 1:
+            raise ValidationError(f"end_col must be >= 1, got {end_col}")
+        if (eff_end_line, eff_end_col) < (line, col):
+            raise ValidationError(
+                f"end position ({eff_end_line}, {eff_end_col}) must be >= start position ({line}, {col})"
+            )
+
+        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        req_range = {
+            "start": {"line": line - 1, "character": col - 1},
+            "end": {"line": eff_end_line - 1, "character": eff_end_col - 1},
+        }
+        relevant_diags = [
+            d
+            for d in self._raw_diagnostics.get(uri, ())
+            if isinstance(d.get("range"), Mapping) and _lsp_ranges_overlap(d["range"], req_range)
+        ]
+        res = self._request(
+            "textDocument/codeAction",
+            {
+                "textDocument": {"uri": uri},
+                "range": req_range,
+                "context": {"diagnostics": relevant_diags},
+            },
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
+        if not isinstance(res, list):
+            return []
+        actions: list[dict[str, Any]] = []
+        for item in res:
+            if not isinstance(item, Mapping):
+                continue
+            kind = item.get("kind")
+            actions.append(
+                {
+                    "title": str(item.get("title", "")),
+                    "kind": str(kind) if kind is not None else None,
+                    "is_preferred": bool(item.get("isPreferred", False)),
+                    "edits": self._normalize_workspace_edit(item.get("edit")),
+                }
+            )
+        return actions
 
     def close_file(self, file_path: Path | str) -> None:
         _, _, uri = self._resolve_file(file_path)
