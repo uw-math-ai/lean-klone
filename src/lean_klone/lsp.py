@@ -8,6 +8,7 @@ per edit instead of ~10-16s for cold `lake build` + container startup).
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 import json
 import os
 import select
@@ -185,6 +186,7 @@ class LeanLspSession:
         self._from_disk: dict[str, bool] = {}
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
         self._setup_failed_uris: set[str] = set()
+        self._fatal_progress_uris: set[str] = set()
         self._closed = False
         try:
             self._initialize(timeout=init_timeout)
@@ -266,19 +268,25 @@ class LeanLspSession:
         self._next_id += 1
         self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         deadline = time.monotonic() + timeout
-        while True:
-            msg = self._read_message(deadline)
-            if "method" not in msg and msg.get("id") == req_id:
-                if "error" in msg:
-                    raise RuntimeError(f"LSP {method} failed: {msg['error']}")
-                return msg.get("result")
-            self._handle_notification(msg)
+        try:
+            while True:
+                msg = self._read_message(deadline)
+                if "method" not in msg and msg.get("id") == req_id:
+                    if "error" in msg:
+                        raise RuntimeError(f"LSP {method} failed: {msg['error']}")
+                    return msg.get("result")
+                self._handle_notification(msg)
+        except TimeoutError:
+            with contextlib.suppress(Exception):
+                self._send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": req_id}})
+            raise
 
     def _handle_notification(self, msg: Mapping[str, Any]) -> None:
         if "id" in msg and "method" in msg:
             self._send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
             return
-        if msg.get("method") == "textDocument/publishDiagnostics":
+        method = msg.get("method")
+        if method == "textDocument/publishDiagnostics":
             params = msg.get("params") or {}
             uri = str(params.get("uri", ""))
             version = params.get("version")
@@ -286,6 +294,17 @@ class LeanLspSession:
                 return
             rel = self._rel_from_uri(uri)
             self._diagnostics[uri] = _parse_diagnostics(rel, params.get("diagnostics") or ())
+        elif method == "$/lean/fileProgress":
+            params = msg.get("params") or {}
+            td = params.get("textDocument") or {}
+            uri = str(td.get("uri", ""))
+            version = td.get("version")
+            if version is not None and uri in self._versions and int(version) != self._versions[uri]:
+                return
+            processing = params.get("processing") or ()
+            if any(isinstance(item, Mapping) and item.get("kind") == 2 for item in processing):
+                self._fatal_progress_uris.add(uri)
+                self._setup_failed_uris.add(uri)
 
     def _resolve_file(self, file_path: Path | str) -> tuple[Path, str, str]:
         p = Path(file_path)
@@ -379,6 +398,7 @@ class LeanLspSession:
             self._from_disk.pop(uri, None)
             self._diagnostics.pop(uri, None)
             self._setup_failed_uris.discard(uri)
+            self._fatal_progress_uris.discard(uri)
 
     def close_all_files(self) -> int:
         """Close all open documents (`textDocument/didClose`) while keeping `lake serve` warm.
@@ -429,6 +449,7 @@ class LeanLspSession:
         _, _, pre_uri = self._resolve_file(file_path)
         if pre_uri in self._setup_failed_uris:
             self._close_uri(pre_uri)
+        self._fatal_progress_uris.discard(pre_uri)
         rel, uri = self._sync_file(file_path, content)
         recovered = False
         try:
@@ -450,7 +471,7 @@ class LeanLspSession:
             )
             recovered = True
         diags = self._diagnostics.get(uri, ())
-        if self._has_setup_file_error(diags):
+        if uri in self._fatal_progress_uris or self._has_setup_file_error(diags):
             self._setup_failed_uris.add(uri)
         else:
             self._setup_failed_uris.discard(uri)
