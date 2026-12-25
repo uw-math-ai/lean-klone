@@ -99,6 +99,13 @@ while True:
         uri, ver = td["uri"], td["version"]
         text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
         docs[uri] = (ver, text)
+        if m == "textDocument/didOpen":
+            log({
+                "op": "open",
+                "uri": uri,
+                "has_dep_mode": "dependencyBuildMode" in msg["params"],
+                "dependencyBuildMode": msg["params"].get("dependencyBuildMode"),
+            })
     elif m == "textDocument/didClose":
         uri = msg["params"]["textDocument"]["uri"]
         docs.pop(uri, None)
@@ -2402,6 +2409,8 @@ while True:
                     "8192",
                     "--lsp-max-heartbeats",
                     "400000",
+                    "--lsp-dependency-build-mode",
+                    "once",
                     "--max-pending-checks-per-workspace",
                     "3",
                     "--ephemeral-cache-size",
@@ -2411,6 +2420,7 @@ while True:
             self.assertEqual(args.file_idle_ttl, 45.5)
             self.assertEqual(args.lsp_max_memory_mb, 8192)
             self.assertEqual(args.lsp_max_heartbeats, 400000)
+            self.assertEqual(args.lsp_dependency_build_mode, "once")
             self.assertEqual(args.max_pending_checks_per_workspace, 3)
             self.assertEqual(args.ephemeral_cache_size, 128)
 
@@ -2426,13 +2436,17 @@ while True:
                 {"file_idle_ttl_s": -1.0},
                 {"lsp_max_memory_mb": 0},
                 {"lsp_max_heartbeats": 0},
+                {"lsp_dependency_build_mode": "bogus"},
+                {"lsp_dependency_build_mode": 123},
                 {"max_pending_checks_per_workspace": 0},
                 {"ephemeral_cache_size": -1},
             ):
                 with self.assertRaises(ValidationError, msg=f"expected ValidationError for {bad}"):
                     ServerConfig(**{**base_kwargs, **bad})
 
-            # _spawn_lsp_session forwards lsp_max_memory_mb and lsp_max_heartbeats via lake serve -- ...
+            # _spawn_lsp_session forwards weak.* flags, memory/heartbeat caps, and dependencyBuildMode:
+            # ephemeral slots ALWAYS force dependencyBuildMode="never", while regular workspaces use config.
+            lsp_log = root / "lsp.jsonl"
             cfg = ServerConfig(
                 work_root=root / "srv-fwd",
                 socket_path=root / "srv-fwd" / "api.sock",
@@ -2442,17 +2456,91 @@ while True:
                 isolated=True,
                 lsp_max_memory_mb=6144,
                 lsp_max_heartbeats=300000,
+                lsp_dependency_build_mode="once",
                 cpus=(0, 1),
             )
             engine = CompileServerEngine(cfg)
             try:
                 _, res = engine.check_ephemeral("uwc-base", "theorem t : True := trivial\n")
                 self.assertTrue(res.ok)
+                # Regular workspace receives configured lsp_dependency_build_mode="once".
+                from lean_klone.store import sha256_bytes
+                file_bytes = b"module\ntheorem reg : True := trivial\n"
+                file_sha = sha256_bytes(file_bytes)
+                import base64
+                engine.sync_workspace(
+                    "ws-reg",
+                    toolchain="v4.36.0",
+                    base_layer="uwc-base",
+                    manifest={"UWCommons/Reg.lean": file_sha},
+                    blobs={file_sha: base64.b64encode(file_bytes).decode("ascii")},
+                )
+                reg_res = engine.check_files("ws-reg", ["UWCommons/Reg.lean"])
+                self.assertTrue(reg_res[0].ok)
+
                 lines = argv_log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual(len(lines), 1)
-                self.assertIn("-Dserver.reportDelayMs=0 -M 6144 -DmaxHeartbeats=300000", lines[0])
+                self.assertEqual(len(lines), 2)
+                self.assertIn("-Dweak.server.reportDelayMs=0 -M 6144 -Dweak.maxHeartbeats=300000", lines[0])
+
+                open_evs = [
+                    json.loads(ln)
+                    for ln in lsp_log.read_text(encoding="utf-8").splitlines()
+                    if json.loads(ln).get("op") == "open"
+                ]
+                eph_open = next(e for e in open_evs if e["uri"].endswith("/Scratch.lean"))
+                reg_open = next(e for e in open_evs if e["uri"].endswith("/UWCommons/Reg.lean"))
+                self.assertTrue(eph_open["has_dep_mode"])
+                self.assertEqual(eph_open["dependencyBuildMode"], "never")
+                self.assertTrue(reg_open["has_dep_mode"])
+                self.assertEqual(reg_open["dependencyBuildMode"], "once")
             finally:
                 engine.shutdown()
+
+            # Default lsp_dependency_build_mode=None: ephemeral still sends "never", regular omits it.
+            lsp_log2 = root / "lsp2.jsonl"
+            fake_inbox2 = root / "lsp-inbox2"
+            fake_inbox2.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"exec {sys.executable} {fake_lsp} {lsp_log2}\n",
+                encoding="utf-8",
+            )
+            fake_inbox2.chmod(0o755)
+            cfg2 = ServerConfig(
+                work_root=root / "srv-fwd2",
+                socket_path=root / "srv-fwd2" / "api.sock",
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox2,
+                isolated=True,
+                cpus=(0, 1),
+            )
+            engine2 = CompileServerEngine(cfg2)
+            try:
+                _, res = engine2.check_ephemeral("uwc-base", "theorem t2 : True := trivial\n")
+                self.assertTrue(res.ok)
+                from lean_klone.store import sha256_bytes
+                import base64
+                file_bytes = b"module\ntheorem reg2 : True := trivial\n"
+                file_sha = sha256_bytes(file_bytes)
+                engine2.sync_workspace(
+                    "ws-reg2",
+                    toolchain="v4.36.0",
+                    base_layer="uwc-base",
+                    manifest={"UWCommons/Reg2.lean": file_sha},
+                    blobs={file_sha: base64.b64encode(file_bytes).decode("ascii")},
+                )
+                self.assertTrue(engine2.check_files("ws-reg2", ["UWCommons/Reg2.lean"])[0].ok)
+                open_evs2 = [
+                    json.loads(ln)
+                    for ln in lsp_log2.read_text(encoding="utf-8").splitlines()
+                    if json.loads(ln).get("op") == "open"
+                ]
+                eph_open2 = next(e for e in open_evs2 if e["uri"].endswith("/Scratch.lean"))
+                reg_open2 = next(e for e in open_evs2 if e["uri"].endswith("/UWCommons/Reg2.lean"))
+                self.assertEqual(eph_open2["dependencyBuildMode"], "never")
+                self.assertFalse(reg_open2["has_dep_mode"])
+            finally:
+                engine2.shutdown()
 
     def test_file_idle_ttl_watchdog_closes_only_idle_files_and_keeps_session_warm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -2810,6 +2898,104 @@ while True:
             finally:
                 srv3.close()
                 t3.join(timeout=5.0)
+
+    def test_ephemeral_base_module_shadowing_rejected_and_custom_files_cleaned_up(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            # Prebuilt base-layer .oleans under both lib/lean/ and lib/.
+            sylow_olean = layer_dir / ".lake/build/lib/lean/CFSG/Sylow.olean"
+            sylow_olean.parent.mkdir(parents=True, exist_ok=True)
+            sylow_olean.write_bytes(b"prebuilt-sylow-olean")
+            legacy_olean = layer_dir / ".lake/build/lib/LegacyMod.olean"
+            legacy_olean.parent.mkdir(parents=True, exist_ok=True)
+            legacy_olean.write_bytes(b"prebuilt-legacy-olean")
+
+            fake_inbox = _make_fake_inbox(root)
+            ev_log = root / "ephemeral_guard.jsonl"
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                cpus=(0, 1),
+                max_lsp_sessions=1,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+
+                # 1. Warm the ephemeral slot with default Scratch.lean; it stays warm in LSP & on disk.
+                r_scratch = cli.ephemeral_check("uwc-base", "theorem s : True := trivial\n")
+                self.assertTrue(r_scratch["ok"])
+                ws_id = "ephemeral-uwc-base-v4_36_0-0"
+                eph_rec = srv.engine._workspaces[ws_id]
+                eph_sess = srv.engine._lsp_pool._entries[ws_id].session
+                self.assertTrue((eph_rec.path / "Scratch.lean").is_file())
+                self.assertEqual(eph_sess.open_files, ("Scratch.lean",))
+                # Ephemeral slot inherited prebuilt base-layer .oleans.
+                slot_sylow_olean = eph_rec.path / ".lake/build/lib/lean/CFSG/Sylow.olean"
+                slot_legacy_olean = eph_rec.path / ".lake/build/lib/LegacyMod.olean"
+                self.assertTrue(slot_sylow_olean.is_file())
+                self.assertTrue(slot_legacy_olean.is_file())
+
+                # 2. Ephemeral check/goal shadowing a prebuilt base-layer .olean MUST be rejected (400)
+                #    without deleting or corrupting the slot's prebuilt .olean!
+                for shadow_name in ("CFSG/Sylow.lean", "LegacyMod.lean"):
+                    with self.assertRaises(ClientApiError) as chk_ctx:
+                        cli.ephemeral_check("uwc-base", "theorem hijack : True := trivial\n", file_name=shadow_name)
+                    self.assertEqual(chk_ctx.exception.status, 400)
+                    self.assertEqual(chk_ctx.exception.code, "invalid_request")
+                    self.assertIn("shadow a prebuilt base-layer module", str(chk_ctx.exception))
+
+                    with self.assertRaises(ClientApiError) as goal_ctx:
+                        cli.ephemeral_goal("uwc-base", "theorem hijack : True := trivial\n", 1, 1, file_name=shadow_name)
+                    self.assertEqual(goal_ctx.exception.status, 400)
+                    self.assertEqual(goal_ctx.exception.code, "invalid_request")
+                    self.assertIn("shadow a prebuilt base-layer module", str(goal_ctx.exception))
+
+                self.assertTrue(slot_sylow_olean.is_file())
+                self.assertTrue(slot_legacy_olean.is_file())
+                self.assertFalse((eph_rec.path / "CFSG/Sylow.lean").exists())
+                self.assertFalse((eph_rec.path / "LegacyMod.lean").exists())
+
+                # 3. Non-default custom scratch file in check_ephemeral & query_goal_ephemeral is closed
+                #    in LSP and removed from disk in finally: while Scratch.lean stays warm.
+                r_custom = cli.ephemeral_check("uwc-base", "theorem c1 : True := trivial\n", file_name="CustomCheck.lean")
+                self.assertTrue(r_custom["ok"])
+                self.assertFalse((eph_rec.path / "CustomCheck.lean").exists())
+                self.assertNotIn("CustomCheck.lean", eph_sess.open_files)
+                self.assertEqual(eph_sess.open_files, ("Scratch.lean",))
+
+                g_custom = cli.ephemeral_goal(
+                    "uwc-base",
+                    "theorem c2 : True := by trivial\n",
+                    1,
+                    10,
+                    file_name="Sub/CustomGoal.lean",
+                )
+                self.assertTrue(g_custom["ok"])
+                self.assertFalse((eph_rec.path / "Sub/CustomGoal.lean").exists())
+                self.assertNotIn("Sub/CustomGoal.lean", eph_sess.open_files)
+                self.assertEqual(eph_sess.open_files, ("Scratch.lean",))
+
+                events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+                closed_uris = [e["uri"] for e in events if e.get("op") == "close"]
+                self.assertTrue(any(u.endswith("/CustomCheck.lean") for u in closed_uris))
+                self.assertTrue(any(u.endswith("/Sub/CustomGoal.lean") for u in closed_uris))
+                self.assertFalse(any(u.endswith("/Scratch.lean") for u in closed_uris))
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
 
 
 if __name__ == "__main__":

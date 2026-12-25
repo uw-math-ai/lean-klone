@@ -302,6 +302,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         file_idle_ttl_s=args.file_idle_ttl,
         lsp_max_memory_mb=args.lsp_max_memory_mb,
         lsp_max_heartbeats=args.lsp_max_heartbeats,
+        lsp_dependency_build_mode=args.lsp_dependency_build_mode,
         max_pending_checks_per_workspace=args.max_pending_checks_per_workspace,
         ephemeral_cache_size=args.ephemeral_cache_size,
         auto_materialize_imports=args.auto_materialize_imports,
@@ -864,7 +865,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument(
         "--lsp-max-heartbeats",
         type=int,
-        help="Optional Lean LSP maxHeartbeats cap passed via lake serve -- -DmaxHeartbeats=<N>.",
+        help="Optional Lean LSP maxHeartbeats cap passed via lake serve -- -Dweak.maxHeartbeats=<N>.",
+    )
+    p_srun.add_argument(
+        "--lsp-dependency-build-mode",
+        choices=("always", "once", "never"),
+        default=None,
+        help="Optional Lake dependencyBuildMode passed on textDocument/didOpen for regular workspaces (ephemeral slots always use 'never').",
     )
     p_srun.add_argument(
         "--max-pending-checks-per-workspace",

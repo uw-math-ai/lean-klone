@@ -165,6 +165,7 @@ class ServerConfig:
     file_idle_ttl_s: float = 0.0
     lsp_max_memory_mb: int | None = None
     lsp_max_heartbeats: int | None = None
+    lsp_dependency_build_mode: str | None = None
     max_pending_checks_per_workspace: int | None = None
     ephemeral_cache_size: int = 256
     lsp_init_timeout_s: float = 180.0
@@ -201,6 +202,13 @@ class ServerConfig:
             validate_positive_int(self.lsp_max_memory_mb, "lsp_max_memory_mb")
         if self.lsp_max_heartbeats is not None:
             validate_positive_int(self.lsp_max_heartbeats, "lsp_max_heartbeats")
+        if self.lsp_dependency_build_mode is not None and (
+            not isinstance(self.lsp_dependency_build_mode, str)
+            or self.lsp_dependency_build_mode not in ("always", "once", "never")
+        ):
+            raise ValidationError(
+                f"lsp_dependency_build_mode must be one of ['always', 'never', 'once'], got {self.lsp_dependency_build_mode!r}"
+            )
         if self.max_pending_checks_per_workspace is not None:
             validate_positive_int(self.max_pending_checks_per_workspace, "max_pending_checks_per_workspace")
         validate_non_negative_int(self.ephemeral_cache_size, "ephemeral_cache_size")
@@ -732,6 +740,11 @@ class CompileServerEngine:
     def _spawn_lsp_session(self, rec: WorkspaceCustodian) -> LeanLspSession:
         lean_home = self.get_toolchain_path(rec.layer.toolchain)
         extra_env = {"LEAN_HOME": str(lean_home), "TZ": "UTC"}
+        dep_build_mode = (
+            "never"
+            if rec.workspace_id.startswith("ephemeral-")
+            else self.config.lsp_dependency_build_mode
+        )
         return LeanLspSession(
             rec.path,
             inbox=None if self.config.lsp_server_argv else self.config.inbox,
@@ -745,6 +758,7 @@ class CompileServerEngine:
             max_open_files=self.config.max_open_files,
             max_memory_mb=self.config.lsp_max_memory_mb,
             max_heartbeats=self.config.lsp_max_heartbeats,
+            dependency_build_mode=dep_build_mode,
         )
 
     def _current_memory_bytes(self) -> int:
@@ -2326,8 +2340,29 @@ class CompileServerEngine:
         except OSError:
             return str(layer.path)
 
+    @staticmethod
+    def _check_ephemeral_shadows_base_module(layer: LayerSpec, rel: str) -> None:
+        stems: list[str] = []
+        mod = lean_file_to_module(layer.path, rel)
+        if mod:
+            stems.append(mod.replace(".", "/"))
+        raw_stem = rel[:-5]
+        if raw_stem not in stems:
+            stems.append(raw_stem)
+        build_dir = layer.path / ".lake" / "build"
+        for stem in stems:
+            for sub in ("lib/lean", "lib"):
+                cand = build_dir / sub / f"{stem}.olean"
+                if cand.is_file() or cand.is_symlink():
+                    raise ApiError(
+                        400,
+                        "invalid_request",
+                        f"ephemeral file {rel!r} would shadow a prebuilt base-layer module; use a workspace instead",
+                    )
+
     def _prepare_ephemeral_file(self, rec: WorkspaceCustodian, file_name: str, content: str) -> str:
         rel = self._validate_ephemeral_relpath(file_name)
+        self._check_ephemeral_shadows_base_module(rec.layer, rel)
         target = rec.path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -2399,6 +2434,7 @@ class CompileServerEngine:
         self._touch_activity()
         rel = self._validate_ephemeral_relpath(file_name)
         layer = self._resolve_layer_for_ephemeral(base_layer, toolchain)
+        self._check_ephemeral_shadows_base_module(layer, rel)
         cache_cap = self.config.ephemeral_cache_size
         content_sha: str | None = None
         if cache_cap > 0:
@@ -2431,26 +2467,36 @@ class CompileServerEngine:
             with self._acquire_ephemeral_slot(layer, timeout_s=rem_slot) as rec:
                 with rec.fs_lock, self._scheduler.acquire_non_build_access(rec.workspace_id, wait_s=eff_wait):
                     rel = self._prepare_ephemeral_file(rec, file_name, content)
-                    rem_acquire = max(0.1, deadline - time.monotonic())
-                    with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
-                        rem_call = max(0.1, deadline - time.monotonic())
-                        res = self._run_lsp_call(
-                            rec,
-                            "ephemeral-check",
-                            rel,
-                            lambda: sess.check(
-                                rel,
-                                content=content,
-                                timeout=rem_call,
-                                retry_on_crash=True,
-                                cancel_check=cancel_check,
-                            ),
-                        )
-                        if res.recovered:
-                            with rec.meta_lock:
-                                rec.lsp_recoveries += 1
-                            with self._guard:
-                                self._lsp_recoveries_total += 1
+                    try:
+                        rem_acquire = max(0.1, deadline - time.monotonic())
+                        with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                            try:
+                                rem_call = max(0.1, deadline - time.monotonic())
+                                res = self._run_lsp_call(
+                                    rec,
+                                    "ephemeral-check",
+                                    rel,
+                                    lambda: sess.check(
+                                        rel,
+                                        content=content,
+                                        timeout=rem_call,
+                                        retry_on_crash=True,
+                                        cancel_check=cancel_check,
+                                    ),
+                                )
+                                if res.recovered:
+                                    with rec.meta_lock:
+                                        rec.lsp_recoveries += 1
+                                    with self._guard:
+                                        self._lsp_recoveries_total += 1
+                            finally:
+                                if rel != "Scratch.lean" and sess.is_alive():
+                                    with contextlib.suppress(Exception):
+                                        sess.close_file(rel)
+                    finally:
+                        if rel != "Scratch.lean":
+                            (rec.path / rel).unlink(missing_ok=True)
+                            purge_module_artifacts(rec.path, rel)
                     rec.touch()
                     if content_sha is not None and cache_cap > 0 and not res.recovered:
                         store_key = (
@@ -2485,7 +2531,9 @@ class CompileServerEngine:
         self._touch_activity()
         if line < 1 or col < 1:
             raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        rel = self._validate_ephemeral_relpath(file_name)
         layer = self._resolve_layer_for_ephemeral(base_layer, toolchain)
+        self._check_ephemeral_shadows_base_module(layer, rel)
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
 
@@ -2494,22 +2542,32 @@ class CompileServerEngine:
             with self._acquire_ephemeral_slot(layer, timeout_s=rem_slot) as rec:
                 with rec.fs_lock, self._scheduler.acquire_non_build_access(rec.workspace_id, wait_s=eff_wait):
                     rel = self._prepare_ephemeral_file(rec, file_name, content)
-                    rem_acquire = max(0.1, deadline - time.monotonic())
-                    with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
-                        rem_call = max(0.1, deadline - time.monotonic())
-                        goals = self._run_lsp_call(
-                            rec,
-                            "ephemeral-goal",
-                            rel,
-                            lambda: sess.goal(
-                                rel,
-                                line,
-                                col,
-                                content=content,
-                                timeout=rem_call,
-                                cancel_check=cancel_check,
-                            ),
-                        )
+                    try:
+                        rem_acquire = max(0.1, deadline - time.monotonic())
+                        with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                            try:
+                                rem_call = max(0.1, deadline - time.monotonic())
+                                goals = self._run_lsp_call(
+                                    rec,
+                                    "ephemeral-goal",
+                                    rel,
+                                    lambda: sess.goal(
+                                        rel,
+                                        line,
+                                        col,
+                                        content=content,
+                                        timeout=rem_call,
+                                        cancel_check=cancel_check,
+                                    ),
+                                )
+                            finally:
+                                if rel != "Scratch.lean" and sess.is_alive():
+                                    with contextlib.suppress(Exception):
+                                        sess.close_file(rel)
+                    finally:
+                        if rel != "Scratch.lean":
+                            (rec.path / rel).unlink(missing_ok=True)
+                            purge_module_artifacts(rec.path, rel)
                     rec.touch()
                     return layer, goals
 

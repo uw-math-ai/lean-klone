@@ -166,6 +166,7 @@ inbox() (
       --bind "$dir:$dir:ro"
       --env "PATH=${LEAN_HOME}/bin:/usr/bin:/bin"
       --env "LAKE_NO_CACHE=1"
+      --env "LAKE_ARTIFACT_CACHE=false"
     )
     local eff_threads="${LEAN_NUM_THREADS:-${SLURM_CPUS_PER_TASK:-}}"
     if [[ -n "$eff_threads" ]]; then

@@ -19,7 +19,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NoReturn, Sequence
 
 from .runtime import read_process_tree_pss_bytes, scrub_container_env
 from .validation import ValidationError, validate_non_negative_int, validate_positive_int
@@ -36,6 +36,14 @@ class LspCancelledError(Exception):
 
     Inherits directly from `Exception` (not `RuntimeError`) so pool managers keep the
     warm LSP session alive rather than marking it crashed.
+    """
+
+
+class LspProtocolError(RuntimeError):
+    """Raised when the LSP framing stream is corrupted or exceeds safety limits.
+
+    Inherits from `RuntimeError` so pool managers mark the session broken and
+    recycle it, while `check()` never retries against the corrupted stream.
     """
 
 
@@ -231,11 +239,11 @@ class LeanLspSession:
         lake_cmd = ["lake", "--old", "serve"] if old else ["lake", "serve"]
         extra_server_args: list[str] = []
         if report_delay_ms is not None:
-            extra_server_args.append(f"-Dserver.reportDelayMs={report_delay_ms}")
+            extra_server_args.append(f"-Dweak.server.reportDelayMs={report_delay_ms}")
         if max_memory_mb is not None:
             extra_server_args.extend(["-M", str(max_memory_mb)])
         if max_heartbeats is not None:
-            extra_server_args.append(f"-DmaxHeartbeats={max_heartbeats}")
+            extra_server_args.append(f"-Dweak.maxHeartbeats={max_heartbeats}")
         if extra_server_args:
             lake_cmd = [*lake_cmd, "--", *extra_server_args]
         if server_argv is not None:
@@ -286,6 +294,7 @@ class LeanLspSession:
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
         self._setup_failed_uris: set[str] = set()
         self._fatal_progress_uris: set[str] = set()
+        self._protocol_broken = False
         self._closed = False
         try:
             self._initialize(timeout=init_timeout)
@@ -315,7 +324,22 @@ class LeanLspSession:
     def __exit__(self, *_: object) -> None:
         self.close()
 
+    def _abort_protocol(self, message: str) -> NoReturn:
+        """Tear down a protocol-corrupted LSP process immediately without graceful shutdown."""
+        self._protocol_broken = True
+        self._closed = True
+        self._buf.clear()
+        if self._proc.poll() is None:
+            _kill_pg(self._proc)
+        for stream in (self._proc.stdin, self._proc.stdout, self._stderr_file):
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.close()
+        raise LspProtocolError(message)
+
     def _send(self, msg: Mapping[str, Any]) -> None:
+        if self._protocol_broken:
+            raise LspProtocolError("Lean LSP session protocol stream is broken")
         assert self._proc.stdin is not None
         self._proc.stdin.write(_encode_lsp(msg))
         self._proc.stdin.flush()
@@ -334,14 +358,17 @@ class LeanLspSession:
                 length: int | None = None
                 for line in self._buf[:hdr_end].decode("ascii", errors="replace").split("\r\n"):
                     if line.lower().startswith("content-length:"):
-                        length = int(line.split(":", 1)[1].strip())
+                        try:
+                            length = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            self._abort_protocol(f"LSP frame has invalid Content-Length header: {line!r}")
                         break
                 if length is None:
-                    raise RuntimeError("LSP frame missing Content-Length header")
+                    self._abort_protocol("LSP frame missing Content-Length header")
                 if length < 0:
-                    raise RuntimeError(f"LSP frame has negative Content-Length: {length}")
+                    self._abort_protocol(f"LSP frame has negative Content-Length: {length}")
                 if length > self._max_frame_bytes:
-                    raise RuntimeError(f"LSP frame size {length} exceeds limit {self._max_frame_bytes}")
+                    self._abort_protocol(f"LSP frame size {length} exceeds limit {self._max_frame_bytes}")
                 total = hdr_end + 4 + length
                 if len(self._buf) >= total:
                     payload = bytes(self._buf[hdr_end + 4 : total])
@@ -601,8 +628,10 @@ class LeanLspSession:
                 timeout=timeout,
                 cancel_check=cancel_check,
             )
+        except LspProtocolError:
+            raise
         except (TimeoutError, RuntimeError):
-            if not retry_on_crash or self._proc.poll() is not None:
+            if self._protocol_broken or not retry_on_crash or self._proc.poll() is not None:
                 raise
             # Single recovery attempt: close and reopen only the affected file worker.
             self._close_uri(uri)

@@ -959,7 +959,7 @@ class _LspPool:
             with self._cond:
                 entry.in_use -= 1
                 entry.last_used_mono = time.monotonic()
-                if broken:
+                if broken or not entry.session.is_alive():
                     entry.evicted = True
                 if entry.evicted and entry.in_use == 0:
                     if self._entries.get(ws_id) is entry:

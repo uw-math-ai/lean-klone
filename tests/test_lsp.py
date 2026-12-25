@@ -17,6 +17,7 @@ from lean_klone.lsp import (
     WATCHED_FILE_DELETED,
     LeanLspSession,
     LspCancelledError,
+    LspProtocolError,
 )
 from lean_klone.validation import ValidationError
 
@@ -438,13 +439,13 @@ while True:
 
             lines = argv_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 4)
-            self.assertTrue(lines[0].endswith(" lake --old serve -- -Dserver.reportDelayMs=0"), lines[0])
-            self.assertTrue(lines[1].endswith(" lake serve -- -Dserver.reportDelayMs=0"), lines[1])
+            self.assertTrue(lines[0].endswith(" lake --old serve -- -Dweak.server.reportDelayMs=0"), lines[0])
+            self.assertTrue(lines[1].endswith(" lake serve -- -Dweak.server.reportDelayMs=0"), lines[1])
             self.assertNotIn("--old", lines[1])
             self.assertTrue(lines[2].endswith(" lake --old serve"), lines[2])
             self.assertTrue(
                 lines[3].endswith(
-                    " lake --old serve -- -Dserver.reportDelayMs=25 -M 4096 -DmaxHeartbeats=250000"
+                    " lake --old serve -- -Dweak.server.reportDelayMs=25 -M 4096 -Dweak.maxHeartbeats=250000"
                 ),
                 lines[3],
             )
@@ -591,16 +592,24 @@ while True:
             self.assertEqual(opens2[0]["dependencyBuildMode"], "never")
             self.assertFalse(opens2[1]["has_dep_mode"])
 
-            # 3. Oversized frame rejection raises RuntimeError without allocating huge buffer.
+            # 3. Oversized frame rejection raises LspProtocolError (subclass of RuntimeError),
+            # kills the corrupted process immediately, and MUST NOT retry against stale buffer bytes
+            # even when retry_on_crash=True.
             ev3 = root / "ev3.jsonl"
             with LeanLspSession(
                 proj,
                 server_argv=[sys.executable, str(srv), str(ev3)],
                 max_frame_bytes=1024,
             ) as sess_big:
-                with self.assertRaises(RuntimeError) as ctx:
-                    sess_big.check("Big.lean", retry_on_crash=False, timeout=5.0)
+                with self.assertRaises(LspProtocolError) as ctx:
+                    sess_big.check("Big.lean", retry_on_crash=True, timeout=5.0)
                 self.assertIn("exceeds limit 1024", str(ctx.exception))
+                self.assertIsInstance(ctx.exception, RuntimeError)
+                self.assertFalse(sess_big.is_alive())
+                self.assertEqual(sess_big._buf, bytearray())
+            events3 = [json.loads(ln) for ln in ev3.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(1 for e in events3 if e["op"] == "open"), 1)
+            self.assertEqual(sum(1 for e in events3 if e["op"] == "close"), 0)
 
     def test_file_progress_fatal_error_forces_reopen_and_timeout_sends_cancel(self) -> None:
         watchdog_lsp = r"""

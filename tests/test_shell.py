@@ -64,6 +64,7 @@ class ShellRuntimeTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("--containall --cleanenv --no-mount bind-paths,hostfs,home,cwd --net --network none", res.stdout)
             self.assertIn("--env LAKE_NO_CACHE=1", res.stdout)
+            self.assertIn("--env LAKE_ARTIFACT_CACHE=false", res.stdout)
             self.assertIn("--env LEAN_NUM_THREADS=4", res.stdout)
             self.assertIn("--env TZ=UTC", res.stdout)
             self.assertIn(f"--bind {proj / '.lake'}:{proj / '.lake'}:rw", res.stdout)
