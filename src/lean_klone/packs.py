@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -17,7 +19,7 @@ import time
 import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from .hashing import content_sha, file_sha256
 from .scratch import _hardlink_copy, _reflink_copy
@@ -35,6 +37,31 @@ _RECEIPT_CORE_KEYS = frozenset(
 )
 _ARTIFACT_SUFFIXES = (".olean.server", ".olean.private", ".olean", ".ilean")
 _LAKEFILE_LEAN_SRCDIR_RE = re.compile(r'\bsrcDir\s*:=\s*(?:(?:System\.FilePath\.mk\s+|⟨\s*))?"([^"]+)"')
+DEFAULT_FORBIDDEN_TRACE_PREFIXES: tuple[str, ...] = (
+    "/scr/",
+    "/tmp/",
+    "/var/tmp/",
+    "/gscratch/",
+    "/mmfs1/",
+    "/home/",
+    "/Users/",
+    "/root/",
+)
+_TRACE_SCAN_CHUNK_BYTES = 65536
+_TRACE_SCAN_OVERLAP_BYTES = 64
+_ARCHIVE_SUFFIXES: tuple[str, ...] = (
+    ".tar.zst",
+    ".tar.gz",
+    ".tar.xz",
+    ".tar.bz2",
+    ".tzst",
+    ".tgz",
+    ".txz",
+    ".tbz2",
+    ".tar",
+)
+_STAGE_OK_SENTINEL = ".lk-tree.ok"
+MaterializeMode = Literal["copy", "hardlink", "reflink"]
 
 
 def _require_field(data: Mapping[str, Any], key: str, context: str) -> Any:
@@ -106,8 +133,63 @@ class PackagePin:
         return out
 
 
+class ArchiveReceipt(ABC):
+    """Shared base for verified `.tar.ok` receipts (`PackReceipt` and `BaseLayerReceipt`)."""
+
+    lean_toolchain: str
+    bytes: int
+    built: str
+    node: str
+    verified: bool
+    sha256: str | None
+    entry_count: int | None
+    schema: int
+
+    @property
+    @abstractmethod
+    def archive_name(self) -> str:
+        """Top-level archive directory / pack or layer identifier."""
+
+    @abstractmethod
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize receipt to JSON-compatible dict."""
+
+    def write(self, receipt_path: Path | str) -> None:
+        Path(receipt_path).write_text(json.dumps(self.to_dict(), ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def verify_archive_file(self, tar_path: Path, *, check_sha256: bool = False) -> list[str]:
+        """Check common receipt invariants (`verified`, byte size, optional sha256) against `tar_path`."""
+        errors: list[str] = []
+        if self.verified is not True:
+            errors.append(f"receipt is not marked verified: {tar_path}")
+        actual_size = tar_path.stat().st_size
+        if self.bytes != actual_size:
+            errors.append(f"size mismatch for {tar_path}: receipt={self.bytes} actual={actual_size}")
+        if check_sha256 and self.sha256 and file_sha256(tar_path) != self.sha256:
+            errors.append(f"sha256 mismatch for {tar_path}")
+        return errors
+
+    @classmethod
+    def _parse_common(cls, data: Mapping[str, Any], context: str) -> dict[str, Any]:
+        entry_count = data.get("entry_count")
+        return {
+            "lean_toolchain": full_toolchain_string(str(_require_field(data, "lean_toolchain", context))),
+            "bytes": validate_non_negative_int(_require_field(data, "bytes", context), f"{context}.bytes"),
+            "built": str(_require_field(data, "built", context)),
+            "node": str(_require_field(data, "node", context)),
+            "verified": bool(data.get("verified", False)),
+            "sha256": str(data["sha256"]) if data.get("sha256") else None,
+            "entry_count": (
+                validate_non_negative_int(entry_count, f"{context}.entry_count")
+                if entry_count is not None
+                else None
+            ),
+            "schema": validate_non_negative_int(data.get("schema", 1), f"{context}.schema"),
+        }
+
+
 @dataclass(frozen=True)
-class PackReceipt:
+class PackReceipt(ArchiveReceipt):
     """Verified metadata written as `<pack>.tar.ok` after atomic pack publication."""
 
     pack: str
@@ -122,6 +204,10 @@ class PackReceipt:
     entry_count: int | None = None
     schema: int = 1
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def archive_name(self) -> str:
+        return self.pack
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -153,25 +239,18 @@ class PackReceipt:
             for k, v in data.items()
             if k not in _RECEIPT_CORE_KEYS and not (k == "mathlib_rev" and (v is None or str(v).strip() == ""))
         }
-        entry_count = data.get("entry_count")
+        common = cls._parse_common(data, "pack receipt")
         return cls(
             pack=validate_identifier(str(_require_field(data, "pack", "pack receipt")), "pack"),
             repo_id=validate_identifier(str(_require_field(data, "repo_id", "pack receipt")), "repo_id"),
             commit=str(_require_field(data, "commit", "pack receipt")),
-            lean_toolchain=full_toolchain_string(str(_require_field(data, "lean_toolchain", "pack receipt"))),
-            bytes=validate_non_negative_int(_require_field(data, "bytes", "pack receipt"), "pack receipt.bytes"),
-            built=str(_require_field(data, "built", "pack receipt")),
-            node=str(_require_field(data, "node", "pack receipt")),
-            verified=bool(data.get("verified", False)),
-            sha256=str(data["sha256"]) if data.get("sha256") else None,
-            entry_count=validate_non_negative_int(entry_count, "pack receipt.entry_count") if entry_count is not None else None,
-            schema=validate_non_negative_int(data.get("schema", 1), "pack receipt.schema"),
             metadata=extra,
+            **common,
         )
 
 
 @dataclass(frozen=True)
-class BaseLayerReceipt:
+class BaseLayerReceipt(ArchiveReceipt):
     """Verified metadata written as `<layer>.tar.ok` for a shared dependency base layer."""
 
     layer: str
@@ -185,6 +264,10 @@ class BaseLayerReceipt:
     sha256: str | None = None
     entry_count: int | None = None
     schema: int = 1
+
+    @property
+    def archive_name(self) -> str:
+        return self.layer
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -219,29 +302,40 @@ class BaseLayerReceipt:
                 pkg_type=str(p["type"]) if p.get("type") is not None else None,
                 sub_dir=str(p["subDir"]) if p.get("subDir") is not None else None,
             )
-            for idx, p in enumerate(raw_pkgs)
+            for p in raw_pkgs
             if isinstance(p, Mapping) and "name" in p and "rev" in p
         )
         if len(pkgs) != len(raw_pkgs):
             raise ValidationError("invalid package entry in base layer receipt")
-        entry_count = data.get("entry_count")
+        common = cls._parse_common(data, "base layer receipt")
         return cls(
             layer=validate_identifier(str(_require_field(data, "layer", "base layer receipt")), "layer"),
-            lean_toolchain=full_toolchain_string(str(_require_field(data, "lean_toolchain", "base layer receipt"))),
             manifest_sha256=str(_require_field(data, "manifest_sha256", "base layer receipt")),
             packages=pkgs,
-            bytes=validate_non_negative_int(_require_field(data, "bytes", "base layer receipt"), "base layer receipt.bytes"),
-            built=str(_require_field(data, "built", "base layer receipt")),
-            node=str(_require_field(data, "node", "base layer receipt")),
-            verified=bool(data.get("verified", False)),
-            sha256=str(data["sha256"]) if data.get("sha256") else None,
-            entry_count=validate_non_negative_int(entry_count, "base layer receipt.entry_count") if entry_count is not None else None,
-            schema=validate_non_negative_int(data.get("schema", 1), "base layer receipt.schema"),
+            **common,
         )
 
 
+class ArchiveVerificationReport:
+    """Shared base for structural & relocatability archive verification reports."""
+
+    archive: Path
+    ok: bool
+    entry_count: int
+    trace_count: int
+    has_lean_toolchain: bool
+    has_package_git: bool
+    has_forbidden_root_git: bool
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    non_relocatable_traces: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_json_dict(self)
+
+
 @dataclass(frozen=True)
-class PackVerificationReport:
+class PackVerificationReport(ArchiveVerificationReport):
     """Result of structurally verifying an immutable repo pack tarball."""
 
     archive: Path
@@ -256,13 +350,11 @@ class PackVerificationReport:
     mathlib_required: bool = False
     errors: tuple[str, ...] = field(default_factory=tuple)
     warnings: tuple[str, ...] = field(default_factory=tuple)
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_json_dict(self)
+    non_relocatable_traces: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
-class BaseLayerVerificationReport:
+class BaseLayerVerificationReport(ArchiveVerificationReport):
     """Result of structurally verifying an immutable base dependency layer tarball."""
 
     archive: Path
@@ -276,9 +368,7 @@ class BaseLayerVerificationReport:
     has_forbidden_root_git: bool
     errors: tuple[str, ...] = field(default_factory=tuple)
     warnings: tuple[str, ...] = field(default_factory=tuple)
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_json_dict(self)
+    non_relocatable_traces: tuple[str, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -442,8 +532,8 @@ def make_pack_receipt(
     )
 
 
-def write_receipt(receipt_path: Path | str, receipt: PackReceipt | BaseLayerReceipt) -> None:
-    Path(receipt_path).write_text(json.dumps(receipt.to_dict(), ensure_ascii=False) + "\n", encoding="utf-8")
+def write_receipt(receipt_path: Path | str, receipt: ArchiveReceipt) -> None:
+    receipt.write(receipt_path)
 
 
 def read_pack_receipt(archive: Path | str) -> PackReceipt:
@@ -451,8 +541,63 @@ def read_pack_receipt(archive: Path | str) -> PackReceipt:
 
 
 # ---------------------------------------------------------------------------
-# Unified tar scanner & structural verification (packs + base layers)
+# Unified tar scanner & ArchiveVerifier hierarchy (packs + base layers)
 # ---------------------------------------------------------------------------
+
+
+def _compile_forbidden_trace_re(prefixes: Sequence[str]) -> re.Pattern[str] | None:
+    cleaned = [p for p in prefixes if p]
+    if not cleaned:
+        return None
+    escaped = "|".join(re.escape(p) for p in cleaned)
+    return re.compile(rf"(?:^|[\s\"'=:,\[{{(])({escaped})")
+
+
+def _is_relocatability_target(rel_under_lake: str) -> bool:
+    return rel_under_lake.endswith(".trace") or rel_under_lake.endswith(".setup.json")
+
+
+def _stream_has_forbidden_prefix(stream: Any, pattern: re.Pattern[str] | None) -> str | None:
+    if pattern is None:
+        return None
+    tail = b""
+    while True:
+        chunk = stream.read(_TRACE_SCAN_CHUNK_BYTES)
+        if not chunk:
+            return None
+        window = tail + chunk
+        m = pattern.search(window.decode("utf-8", errors="replace"))
+        if m is not None:
+            return m.group(1)
+        tail = window[-_TRACE_SCAN_OVERLAP_BYTES:]
+
+
+def find_non_relocatable_traces(
+    root_dir: Path | str,
+    *,
+    forbidden_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+) -> tuple[str, ...]:
+    """Scan `<root_dir>/.lake` (`*.trace` and `*.setup.json`) for embedded host/ephemeral absolute paths."""
+    root = Path(root_dir).resolve()
+    lake_dir = root / ".lake"
+    pattern = _compile_forbidden_trace_re(forbidden_prefixes)
+    if not lake_dir.is_dir() or pattern is None:
+        return ()
+    bad: list[str] = []
+    for path in sorted(lake_dir.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel_lake = path.relative_to(lake_dir).as_posix()
+        if not _is_relocatability_target(rel_lake):
+            continue
+        try:
+            with path.open("rb") as fh:
+                hit = _stream_has_forbidden_prefix(fh, pattern)
+        except OSError:
+            continue
+        if hit is not None:
+            bad.append(f"{path.relative_to(root).as_posix()} ({hit})")
+    return tuple(bad)
 
 
 @dataclass
@@ -472,6 +617,7 @@ class _TarScan:
     pkgs_with_git: set[str] = field(default_factory=set)
     trace_stems: set[str] = field(default_factory=set)
     olean_stems: set[str] = field(default_factory=set)
+    non_relocatable_traces: list[str] = field(default_factory=list)
 
 
 def _lib_subpath(root_name: str, member_name: str) -> str | None:
@@ -486,13 +632,20 @@ def _lib_subpath(root_name: str, member_name: str) -> str | None:
     return None
 
 
-def _scan_tar(tar_path: Path, root_name: str) -> _TarScan:
+def _scan_tar(
+    tar_path: Path,
+    root_name: str,
+    *,
+    forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+) -> _TarScan:
     scan = _TarScan()
+    trace_re = _compile_forbidden_trace_re(forbidden_trace_prefixes)
     ml_markers = {
         f"{root_name}/.lake/packages/mathlib/lake-manifest.json",
         f"{root_name}/.lake/packages/mathlib/lakefile.lean",
         f"{root_name}/.lake/packages/mathlib/lakefile.toml",
     }
+    lake_prefix = f"{root_name}/.lake/"
     with tarfile.open(tar_path, "r:*") as tf:
         for member in tf:
             scan.entry_count += 1
@@ -521,6 +674,14 @@ def _scan_tar(tar_path: Path, root_name: str) -> _TarScan:
                     scan.has_pkg_git = True
                     scan.pkgs_with_git.add(parts[3])
 
+            if trace_re is not None and member.isfile() and name.startswith(lake_prefix):
+                rel_lake = name[len(lake_prefix) :]
+                if _is_relocatability_target(rel_lake) and (f := tf.extractfile(member)) is not None:
+                    with f:
+                        hit = _stream_has_forbidden_prefix(f, trace_re)
+                    if hit is not None:
+                        scan.non_relocatable_traces.append(f"{name.removeprefix(f'{root_name}/')} ({hit})")
+
             lib_rel = _lib_subpath(root_name, name)
             if lib_rel is not None:
                 if lib_rel.endswith(".trace"):
@@ -539,63 +700,6 @@ def _scan_tar(tar_path: Path, root_name: str) -> _TarScan:
     return scan
 
 
-def _check_tar_structure(
-    root_name: str,
-    scan: _TarScan,
-    *,
-    allow_missing_artifacts: bool,
-    errors: list[str],
-    warnings: list[str],
-) -> None:
-    if not scan.has_tc:
-        errors.append(f"missing {root_name}/lean-toolchain")
-    if scan.trace_count == 0:
-        errors.append(
-            f"no Lake *.trace files under {root_name}/.lake/build/lib/lean/ "
-            f"or {root_name}/.lake/packages/*/.lake/build/lib/lean/"
-        )
-    else:
-        missing = sorted(scan.trace_stems - scan.olean_stems)
-        if missing:
-            shown = ", ".join(m.removeprefix(f"{root_name}/") for m in missing[:3])
-            more = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
-            msg = (
-                f"{len(missing)} Lake module trace(s) have no matching .olean in {root_name}: {shown}{more} "
-                "(artifact cache without restore? set LAKE_RESTORE_ARTIFACTS=true before packing)"
-            )
-            (warnings if allow_missing_artifacts else errors).append(msg)
-
-    if scan.has_root_git:
-        warnings.append(f"root git metadata {root_name}/.git is present (pack-repo should exclude it)")
-
-    if scan.has_any_pkgs:
-        git_required: set[str] | None = None
-        if scan.manifest_bytes is not None:
-            try:
-                m_obj = json.loads(scan.manifest_bytes.decode("utf-8"))
-                raw_pkgs = m_obj.get("packages", []) if isinstance(m_obj, Mapping) else []
-                if isinstance(raw_pkgs, list):
-                    git_required = {
-                        e["name"]
-                        for e in raw_pkgs
-                        if isinstance(e, Mapping)
-                        and isinstance(e.get("name"), str)
-                        and e["name"] in scan.seen_pkgs
-                        and e.get("type", "git") == "git"
-                    }
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                git_required = None
-        if git_required is not None:
-            missing_git = sorted(git_required - scan.pkgs_with_git)
-            if missing_git:
-                errors.append(
-                    f"missing .lake/packages/<pkg>/.git metadata in {root_name} for git package(s): "
-                    f"{', '.join(missing_git)} (never use bare --exclude=.git; Lake will re-clone packages)"
-                )
-        elif not scan.has_pkg_git:
-            errors.append(f"missing .lake/packages/*/.git metadata in {root_name} (never use bare --exclude=.git)")
-
-
 def _pin_is_mathlib(pin: RepoPin) -> bool:
     return pin.id == "mathlib4" or list(pin.metadata.get("scopes") or ()) == ["Mathlib"]
 
@@ -612,6 +716,318 @@ def _expects_mathlib(pin: RepoPin | None, receipt: PackReceipt | None) -> bool:
     return False
 
 
+class ArchiveVerifier(ABC):
+    """Template-method base verifier shared by `RepoPackVerifier` and `BaseLayerVerifier`.
+
+    Centralizes receipt file checks, streaming tar inspection, `.trace`/`.olean` pairing,
+    `.lake/packages/*/.git` preservation, and trace relocatability checks.
+    """
+
+    def __init__(
+        self,
+        *,
+        require_receipt: bool = True,
+        check_sha256: bool = False,
+        allow_missing_artifacts: bool = False,
+        allow_non_relocatable_traces: bool = False,
+        forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+    ) -> None:
+        self.require_receipt = require_receipt
+        self.check_sha256 = check_sha256
+        self.allow_missing_artifacts = allow_missing_artifacts
+        self.allow_non_relocatable_traces = allow_non_relocatable_traces
+        self.forbidden_trace_prefixes = tuple(forbidden_trace_prefixes)
+
+    @abstractmethod
+    def _default_root_name(self, tar_path: Path) -> str:
+        """Infer expected archive root directory name before reading any receipt."""
+
+    @abstractmethod
+    def _load_receipt(self, tar_path: Path) -> ArchiveReceipt:
+        """Read and parse the `.tar.ok` receipt for this archive kind."""
+
+    def _check_receipt_extra(self, receipt: ArchiveReceipt, errors: list[str]) -> None:
+        """Optional subclass-specific receipt validation."""
+
+    @abstractmethod
+    def _check_specific(
+        self,
+        root_name: str,
+        scan: _TarScan,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        """Subclass-specific archive invariants (e.g. Mathlib pin vs manifest hash)."""
+
+    @abstractmethod
+    def _build_report(
+        self,
+        tar_path: Path,
+        root_name: str,
+        scan: _TarScan | None,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> ArchiveVerificationReport:
+        """Construct the typed verification report."""
+
+    def _check_common_structure(
+        self,
+        root_name: str,
+        scan: _TarScan,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        if not scan.has_tc:
+            errors.append(f"missing {root_name}/lean-toolchain")
+        if scan.trace_count == 0:
+            errors.append(
+                f"no Lake *.trace files under {root_name}/.lake/build/lib/lean/ "
+                f"or {root_name}/.lake/packages/*/.lake/build/lib/lean/"
+            )
+        else:
+            missing = sorted(scan.trace_stems - scan.olean_stems)
+            if missing:
+                shown = ", ".join(m.removeprefix(f"{root_name}/") for m in missing[:3])
+                more = f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""
+                msg = (
+                    f"{len(missing)} Lake module trace(s) have no matching .olean in {root_name}: {shown}{more} "
+                    "(artifact cache without restore? set LAKE_RESTORE_ARTIFACTS=true before packing)"
+                )
+                (warnings if self.allow_missing_artifacts else errors).append(msg)
+
+        if scan.has_root_git:
+            warnings.append(f"root git metadata {root_name}/.git is present (pack-repo should exclude it)")
+
+        if scan.has_any_pkgs:
+            git_required: set[str] | None = None
+            if scan.manifest_bytes is not None:
+                try:
+                    m_obj = json.loads(scan.manifest_bytes.decode("utf-8"))
+                    raw_pkgs = m_obj.get("packages", []) if isinstance(m_obj, Mapping) else []
+                    if isinstance(raw_pkgs, list):
+                        git_required = {
+                            e["name"]
+                            for e in raw_pkgs
+                            if isinstance(e, Mapping)
+                            and isinstance(e.get("name"), str)
+                            and e["name"] in scan.seen_pkgs
+                            and e.get("type", "git") == "git"
+                        }
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    git_required = None
+            if git_required is not None:
+                missing_git = sorted(git_required - scan.pkgs_with_git)
+                if missing_git:
+                    errors.append(
+                        f"missing .lake/packages/<pkg>/.git metadata in {root_name} for git package(s): "
+                        f"{', '.join(missing_git)} (never use bare --exclude=.git; Lake will re-clone packages)"
+                    )
+            elif not scan.has_pkg_git:
+                errors.append(f"missing .lake/packages/*/.git metadata in {root_name} (never use bare --exclude=.git)")
+
+    def _check_relocatability(
+        self,
+        root_name: str,
+        scan: _TarScan,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        if not scan.non_relocatable_traces:
+            return
+        shown = ", ".join(scan.non_relocatable_traces[:3])
+        more = f" (+{len(scan.non_relocatable_traces) - 3} more)" if len(scan.non_relocatable_traces) > 3 else ""
+        msg = (
+            f"{len(scan.non_relocatable_traces)} non-relocatable Lake trace(s) in {root_name} embed "
+            f"host/ephemeral build paths: {shown}{more} "
+            "(lake setup-file will attempt to rewrite read-only shared layers)"
+        )
+        (warnings if self.allow_non_relocatable_traces else errors).append(msg)
+
+    def verify(self, archive: Path | str) -> ArchiveVerificationReport:
+        tar_path = Path(archive)
+        root_name = self._default_root_name(tar_path)
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        if not tar_path.is_file():
+            errors.append(f"archive does not exist: {tar_path}")
+            return self._build_report(tar_path, root_name, None, None, errors, warnings)
+
+        receipt: ArchiveReceipt | None = None
+        if self.require_receipt:
+            try:
+                receipt = self._load_receipt(tar_path)
+                root_name = receipt.archive_name
+                rcpt_errors = receipt.verify_archive_file(tar_path, check_sha256=self.check_sha256)
+                self._check_receipt_extra(receipt, rcpt_errors)
+                for err in rcpt_errors:
+                    errors.append(f"receipt check failed: {err}")
+            except (ValidationError, OSError, json.JSONDecodeError) as exc:
+                errors.append(f"receipt check failed: {exc}")
+
+        try:
+            scan = _scan_tar(tar_path, root_name, forbidden_trace_prefixes=self.forbidden_trace_prefixes)
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            errors.append(f"failed to read tar archive: {exc}")
+            return self._build_report(tar_path, root_name, None, receipt, errors, warnings)
+
+        self._check_common_structure(root_name, scan, errors, warnings)
+        self._check_relocatability(root_name, scan, errors, warnings)
+        self._check_specific(root_name, scan, receipt, errors, warnings)
+
+        if receipt is not None and receipt.entry_count is not None and receipt.entry_count != scan.entry_count:
+            errors.append(f"entry_count mismatch: receipt={receipt.entry_count} actual={scan.entry_count}")
+
+        return self._build_report(tar_path, root_name, scan, receipt, errors, warnings)
+
+
+class RepoPackVerifier(ArchiveVerifier):
+    """Verifier for immutable Lean repo pack tarballs (`<pack>.tar`)."""
+
+    def __init__(
+        self,
+        *,
+        pin: RepoPin | None = None,
+        require_receipt: bool = True,
+        check_sha256: bool = False,
+        require_mathlib: bool | None = None,
+        allow_missing_artifacts: bool = False,
+        allow_non_relocatable_traces: bool = False,
+        forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+    ) -> None:
+        super().__init__(
+            require_receipt=require_receipt,
+            check_sha256=check_sha256,
+            allow_missing_artifacts=allow_missing_artifacts,
+            allow_non_relocatable_traces=allow_non_relocatable_traces,
+            forbidden_trace_prefixes=forbidden_trace_prefixes,
+        )
+        self.pin = pin
+        self.require_mathlib = require_mathlib
+
+    def _default_root_name(self, tar_path: Path) -> str:
+        return self.pin.pack if self.pin is not None else tar_path.name.removesuffix(".tar")
+
+    def _load_receipt(self, tar_path: Path) -> PackReceipt:
+        return read_pack_receipt(tar_path)
+
+    def _check_receipt_extra(self, receipt: ArchiveReceipt, errors: list[str]) -> None:
+        assert isinstance(receipt, PackReceipt)
+        if self.pin is not None:
+            if receipt.pack != self.pin.pack:
+                errors.append(f"pack name mismatch: receipt={receipt.pack!r} pin={self.pin.pack!r}")
+            if receipt.commit != self.pin.commit:
+                errors.append(f"commit mismatch: receipt={receipt.commit!r} pin={self.pin.commit!r}")
+            if receipt.lean_toolchain != self.pin.lean_toolchain:
+                errors.append(f"toolchain mismatch: receipt={receipt.lean_toolchain!r} pin={self.pin.lean_toolchain!r}")
+
+    def _mathlib_required(self, receipt: ArchiveReceipt | None) -> bool:
+        pack_rcpt = receipt if isinstance(receipt, PackReceipt) else None
+        return self.require_mathlib if self.require_mathlib is not None else _expects_mathlib(self.pin, pack_rcpt)
+
+    def _check_specific(
+        self,
+        root_name: str,
+        scan: _TarScan,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        del warnings
+        is_ml = (_pin_is_mathlib(self.pin) if self.pin is not None else False) or scan.has_mathlib_root
+        has_ml = scan.has_mathlib_root if is_ml else (scan.has_mathlib_dep or scan.has_mathlib_root)
+        if self._mathlib_required(receipt) and not has_ml:
+            errors.append(f"missing Mathlib root or .lake/packages/mathlib dependency in {root_name}")
+
+        expected_tc = self.pin.lean_toolchain if self.pin is not None else (receipt.lean_toolchain if receipt else None)
+        if expected_tc and scan.tc_text is not None:
+            try:
+                tc_mismatch = full_toolchain_string(scan.tc_text) != full_toolchain_string(expected_tc)
+            except ValidationError:
+                tc_mismatch = scan.tc_text != expected_tc
+            if tc_mismatch:
+                errors.append(f"lean-toolchain content {scan.tc_text!r} != expected {expected_tc!r}")
+
+    def _build_report(
+        self,
+        tar_path: Path,
+        root_name: str,
+        scan: _TarScan | None,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> PackVerificationReport:
+        ml_req = self._mathlib_required(receipt)
+        if scan is None:
+            return PackVerificationReport(
+                tar_path, False, root_name, 0, 0, False, False, False, False,
+                ml_req, tuple(errors), tuple(warnings),
+            )
+        is_ml = (_pin_is_mathlib(self.pin) if self.pin is not None else False) or scan.has_mathlib_root
+        has_ml = scan.has_mathlib_root if is_ml else (scan.has_mathlib_dep or scan.has_mathlib_root)
+        return PackVerificationReport(
+            tar_path, not errors, root_name, scan.entry_count, scan.trace_count,
+            scan.has_tc, has_ml, scan.has_pkg_git, scan.has_root_git,
+            ml_req, tuple(errors), tuple(warnings), tuple(scan.non_relocatable_traces),
+        )
+
+
+class BaseLayerVerifier(ArchiveVerifier):
+    """Verifier for immutable shared base dependency layer tarballs (`<layer>.tar`)."""
+
+    def _default_root_name(self, tar_path: Path) -> str:
+        return tar_path.name.removesuffix(".tar")
+
+    def _load_receipt(self, tar_path: Path) -> BaseLayerReceipt:
+        return BaseLayerReceipt.from_dict(json.loads(_ok_path(tar_path).read_text(encoding="utf-8")))
+
+    def _check_specific(
+        self,
+        root_name: str,
+        scan: _TarScan,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> None:
+        del warnings
+        if not scan.has_manifest:
+            errors.append(f"missing {root_name}/lake-manifest.json")
+        if isinstance(receipt, BaseLayerReceipt):
+            if scan.tc_text is not None:
+                try:
+                    if full_toolchain_string(scan.tc_text) != receipt.lean_toolchain:
+                        errors.append(f"lean-toolchain {scan.tc_text!r} != receipt {receipt.lean_toolchain!r}")
+                except ValidationError as exc:
+                    errors.append(f"invalid lean-toolchain {scan.tc_text!r}: {exc}")
+            if scan.manifest_bytes is not None:
+                actual_msha = hashlib.sha256(scan.manifest_bytes).hexdigest()
+                if actual_msha != receipt.manifest_sha256:
+                    errors.append(f"lake-manifest.json sha256 {actual_msha} != receipt {receipt.manifest_sha256}")
+
+    def _build_report(
+        self,
+        tar_path: Path,
+        root_name: str,
+        scan: _TarScan | None,
+        receipt: ArchiveReceipt | None,
+        errors: list[str],
+        warnings: list[str],
+    ) -> BaseLayerVerificationReport:
+        del receipt
+        if scan is None:
+            return BaseLayerVerificationReport(
+                tar_path, False, root_name, 0, 0, False, False, False, False,
+                tuple(errors), tuple(warnings),
+            )
+        return BaseLayerVerificationReport(
+            tar_path, not errors, root_name, scan.entry_count, scan.trace_count,
+            scan.has_tc, scan.has_manifest, scan.has_pkg_git, scan.has_root_git,
+            tuple(errors), tuple(warnings), tuple(scan.non_relocatable_traces),
+        )
+
+
 def verify_pack_tar(
     archive: Path | str,
     *,
@@ -620,73 +1036,21 @@ def verify_pack_tar(
     check_sha256: bool = False,
     require_mathlib: bool | None = None,
     allow_missing_artifacts: bool = False,
+    allow_non_relocatable_traces: bool = False,
+    forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
 ) -> PackVerificationReport:
-    """Verify structural invariants of an immutable Lean repo pack tar."""
-    tar_path = Path(archive)
-    pack_name = pin.pack if pin is not None else tar_path.name.removesuffix(".tar")
-    errors: list[str] = []
-    warnings: list[str] = []
-
-    if not tar_path.is_file():
-        inferred = require_mathlib if require_mathlib is not None else _expects_mathlib(pin, None)
-        return PackVerificationReport(
-            tar_path, False, pack_name, 0, 0, False, False, False, False, inferred, (f"archive does not exist: {tar_path}",)
-        )
-
-    receipt: PackReceipt | None = None
-    if require_receipt:
-        try:
-            receipt = read_pack_receipt(tar_path)
-            pack_name = receipt.pack
-            if receipt.verified is not True:
-                raise ValidationError(f"pack receipt is not marked verified: {tar_path}")
-            actual_size = tar_path.stat().st_size
-            if receipt.bytes != actual_size:
-                raise ValidationError(f"pack size mismatch for {tar_path}: receipt={receipt.bytes} actual={actual_size}")
-            if pin is not None:
-                if receipt.pack != pin.pack:
-                    raise ValidationError(f"pack name mismatch: receipt={receipt.pack!r} pin={pin.pack!r}")
-                if receipt.commit != pin.commit:
-                    raise ValidationError(f"commit mismatch: receipt={receipt.commit!r} pin={pin.commit!r}")
-                if receipt.lean_toolchain != pin.lean_toolchain:
-                    raise ValidationError(f"toolchain mismatch: receipt={receipt.lean_toolchain!r} pin={pin.lean_toolchain!r}")
-            if check_sha256 and receipt.sha256 and file_sha256(tar_path) != receipt.sha256:
-                raise ValidationError(f"pack sha256 mismatch for {tar_path}")
-        except (ValidationError, OSError, json.JSONDecodeError) as exc:
-            errors.append(f"receipt check failed: {exc}")
-
-    mathlib_required = require_mathlib if require_mathlib is not None else _expects_mathlib(pin, receipt)
-    try:
-        scan = _scan_tar(tar_path, pack_name)
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        errors.append(f"failed to read tar archive: {exc}")
-        return PackVerificationReport(
-            tar_path, False, pack_name, 0, 0, False, False, False, False, mathlib_required, tuple(errors), tuple(warnings)
-        )
-
-    _check_tar_structure(pack_name, scan, allow_missing_artifacts=allow_missing_artifacts, errors=errors, warnings=warnings)
-
-    is_ml = (_pin_is_mathlib(pin) if pin is not None else False) or scan.has_mathlib_root
-    has_ml = scan.has_mathlib_root if is_ml else (scan.has_mathlib_dep or scan.has_mathlib_root)
-    if mathlib_required and not has_ml:
-        errors.append(f"missing Mathlib root or .lake/packages/mathlib dependency in {pack_name}")
-
-    expected_tc = pin.lean_toolchain if pin is not None else (receipt.lean_toolchain if receipt else None)
-    if expected_tc and scan.tc_text is not None:
-        try:
-            tc_mismatch = full_toolchain_string(scan.tc_text) != full_toolchain_string(expected_tc)
-        except ValidationError:
-            tc_mismatch = scan.tc_text != expected_tc
-        if tc_mismatch:
-            errors.append(f"lean-toolchain content {scan.tc_text!r} != expected {expected_tc!r}")
-    if receipt is not None and receipt.entry_count is not None and receipt.entry_count != scan.entry_count:
-        errors.append(f"entry_count mismatch: receipt={receipt.entry_count} actual={scan.entry_count}")
-
-    return PackVerificationReport(
-        tar_path, not errors, pack_name, scan.entry_count, scan.trace_count,
-        scan.has_tc, has_ml, scan.has_pkg_git, scan.has_root_git,
-        mathlib_required, tuple(errors), tuple(warnings),
-    )
+    """Verify structural & relocatability invariants of an immutable Lean repo pack tar."""
+    report = RepoPackVerifier(
+        pin=pin,
+        require_receipt=require_receipt,
+        check_sha256=check_sha256,
+        require_mathlib=require_mathlib,
+        allow_missing_artifacts=allow_missing_artifacts,
+        allow_non_relocatable_traces=allow_non_relocatable_traces,
+        forbidden_trace_prefixes=forbidden_trace_prefixes,
+    ).verify(archive)
+    assert isinstance(report, PackVerificationReport)
+    return report
 
 
 def verify_base_layer_tar(
@@ -695,64 +1059,19 @@ def verify_base_layer_tar(
     require_receipt: bool = True,
     check_sha256: bool = False,
     allow_missing_artifacts: bool = False,
+    allow_non_relocatable_traces: bool = False,
+    forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
 ) -> BaseLayerVerificationReport:
-    """Verify structural invariants of an immutable shared base dependency layer tar."""
-    tar_path = Path(archive)
-    layer_name = tar_path.name.removesuffix(".tar")
-    errors: list[str] = []
-    warnings: list[str] = []
-
-    if not tar_path.is_file():
-        return BaseLayerVerificationReport(
-            tar_path, False, layer_name, 0, 0, False, False, False, False, (f"base layer archive does not exist: {tar_path}",)
-        )
-
-    receipt: BaseLayerReceipt | None = None
-    if require_receipt:
-        try:
-            receipt = BaseLayerReceipt.from_dict(json.loads(_ok_path(tar_path).read_text(encoding="utf-8")))
-            layer_name = receipt.layer
-            if not receipt.verified:
-                errors.append("base layer receipt is not marked verified")
-            actual_size = tar_path.stat().st_size
-            if receipt.bytes != actual_size:
-                errors.append(f"size mismatch: receipt={receipt.bytes} actual={actual_size}")
-            if check_sha256 and receipt.sha256 and file_sha256(tar_path) != receipt.sha256:
-                errors.append("sha256 mismatch against base layer receipt")
-        except (ValidationError, OSError, json.JSONDecodeError) as exc:
-            errors.append(f"receipt check failed: {exc}")
-
-    try:
-        scan = _scan_tar(tar_path, layer_name)
-    except (tarfile.TarError, EOFError, OSError) as exc:
-        errors.append(f"failed to read tar archive: {exc}")
-        return BaseLayerVerificationReport(
-            tar_path, False, layer_name, 0, 0, False, False, False, False, tuple(errors), tuple(warnings)
-        )
-
-    if not scan.has_manifest:
-        errors.append(f"missing {layer_name}/lake-manifest.json")
-    _check_tar_structure(layer_name, scan, allow_missing_artifacts=allow_missing_artifacts, errors=errors, warnings=warnings)
-
-    if receipt is not None:
-        if scan.tc_text is not None:
-            try:
-                if full_toolchain_string(scan.tc_text) != receipt.lean_toolchain:
-                    errors.append(f"lean-toolchain {scan.tc_text!r} != receipt {receipt.lean_toolchain!r}")
-            except ValidationError as exc:
-                errors.append(f"invalid lean-toolchain {scan.tc_text!r}: {exc}")
-        if scan.manifest_bytes is not None:
-            actual_msha = hashlib.sha256(scan.manifest_bytes).hexdigest()
-            if actual_msha != receipt.manifest_sha256:
-                errors.append(f"lake-manifest.json sha256 {actual_msha} != receipt {receipt.manifest_sha256}")
-        if receipt.entry_count is not None and receipt.entry_count != scan.entry_count:
-            errors.append(f"entry_count mismatch: receipt={receipt.entry_count} actual={scan.entry_count}")
-
-    return BaseLayerVerificationReport(
-        tar_path, not errors, layer_name, scan.entry_count, scan.trace_count,
-        scan.has_tc, scan.has_manifest, scan.has_pkg_git, scan.has_root_git,
-        tuple(errors), tuple(warnings),
-    )
+    """Verify structural & relocatability invariants of an immutable shared base dependency layer tar."""
+    report = BaseLayerVerifier(
+        require_receipt=require_receipt,
+        check_sha256=check_sha256,
+        allow_missing_artifacts=allow_missing_artifacts,
+        allow_non_relocatable_traces=allow_non_relocatable_traces,
+        forbidden_trace_prefixes=forbidden_trace_prefixes,
+    ).verify(archive)
+    assert isinstance(report, BaseLayerVerificationReport)
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -815,15 +1134,25 @@ def check_layer_compatibility(base_dir: Path | str, project_dir: Path | str) -> 
     )
 
 
+def _validate_exclude_paths(exclude: Sequence[str]) -> set[str]:
+    excluded: set[str] = set()
+    for rel in exclude:
+        rp = PurePosixPath(rel)
+        if rp.is_absolute() or not rp.parts or ".." in rp.parts:
+            raise ValidationError(f"compose exclude must be a project-relative path without '..': {rel!r}")
+        excluded.add(rp.as_posix())
+    return excluded
+
+
 def _copy_thin_project(project_dir: Path, destination: Path, exclude: Sequence[str] = ()) -> None:
-    """Copy thin project sources (excluding `.lake`, `.git`, and `exclude`), refusing top-level and nested symlinks."""
+    """Copy thin project sources (excluding `.lake`, `.git`, `.lk-tree.ok`, and `exclude`), refusing symlinks."""
     excluded = {PurePosixPath(e).as_posix() for e in exclude}
 
     def is_excluded(path: Path) -> bool:
         return path.relative_to(project_dir).as_posix() in excluded
 
     for entry in sorted(project_dir.iterdir()):
-        if entry.name in (".lake", ".git") or is_excluded(entry):
+        if entry.name in (".lake", ".git", _STAGE_OK_SENTINEL) or is_excluded(entry):
             continue
         dst = destination / entry.name
         if entry.is_symlink():
@@ -841,18 +1170,399 @@ def _copy_thin_project(project_dir: Path, destination: Path, exclude: Sequence[s
             shutil.copy2(entry, dst)
 
 
+def _assert_tree_has_no_symlinks(root: Path, excluded: set[str]) -> None:
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(root)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            p = cur / d
+            rel = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+            if d in (".lake", ".git", _STAGE_OK_SENTINEL) and rel_dir == Path("."):
+                continue
+            if rel in excluded:
+                continue
+            if p.is_symlink():
+                raise ValidationError(f"refusing symlink in thin project overlay: {p}")
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for f in sorted(filenames):
+            p = cur / f
+            rel = (rel_dir / f).as_posix() if rel_dir != Path(".") else f
+            if rel_dir == Path(".") and f == _STAGE_OK_SENTINEL:
+                continue
+            if rel in excluded:
+                continue
+            if p.is_symlink():
+                raise ValidationError(f"refusing symlink in thin project overlay: {p}")
+
+
+def _materialize_tree(
+    source_dir: Path,
+    destination: Path,
+    *,
+    mode: MaterializeMode = "copy",
+    exclude: Sequence[str] = (),
+    verified_symlink_free: bool = False,
+) -> None:
+    """Populate `destination` from `source_dir` using copy, reflink (CoW), or hardlink."""
+    if mode not in ("copy", "hardlink", "reflink"):
+        raise ValidationError(f"unsupported source materialization mode: {mode!r}")
+    excluded = _validate_exclude_paths(exclude) if exclude else set()
+    if mode == "copy" or excluded:
+        if mode == "copy":
+            _copy_thin_project(source_dir, destination, exclude)
+            return
+        # When nested excludes are requested with hardlink/reflink, check symlinks and copy per non-excluded entry.
+        if not verified_symlink_free:
+            _assert_tree_has_no_symlinks(source_dir, excluded)
+        copy_fn = _hardlink_copy if mode == "hardlink" else _reflink_copy
+        for dirpath, dirnames, filenames in os.walk(source_dir):
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(source_dir)
+            kept: list[str] = []
+            for d in sorted(dirnames):
+                rel = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+                if (rel_dir == Path(".") and d in (".lake", ".git", _STAGE_OK_SENTINEL)) or rel in excluded:
+                    continue
+                if not any(ex.startswith(rel + "/") for ex in excluded):
+                    dst_sub = destination / rel
+                    dst_sub.parent.mkdir(parents=True, exist_ok=True)
+                    copy_fn(cur / d, dst_sub)
+                else:
+                    (destination / rel).mkdir(parents=True, exist_ok=True)
+                    kept.append(d)
+            dirnames[:] = kept
+            for f in sorted(filenames):
+                rel = (rel_dir / f).as_posix() if rel_dir != Path(".") else f
+                if (rel_dir == Path(".") and f == _STAGE_OK_SENTINEL) or rel in excluded:
+                    continue
+                dst_f = destination / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                copy_fn(cur / f, dst_f)
+        return
+
+    if not verified_symlink_free:
+        _assert_tree_has_no_symlinks(source_dir, excluded)
+    copy_fn = _hardlink_copy if mode == "hardlink" else _reflink_copy
+    for entry in sorted(source_dir.iterdir()):
+        if entry.name in (".lake", ".git", _STAGE_OK_SENTINEL):
+            continue
+        copy_fn(entry, destination / entry.name)
+
+
+def _resolve_git_dir(source_dir: Path) -> Path | None:
+    """Resolve `.git` directory for both normal clones and git worktrees."""
+    dot_git = source_dir / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if text.startswith("gitdir:"):
+            raw = text[len("gitdir:") :].strip()
+            gd = Path(raw)
+            if not gd.is_absolute():
+                gd = (source_dir / gd).resolve()
+            if gd.is_dir():
+                return gd
+    return None
+
+
+def _hash_tree_stat_fingerprint(source_dir: Path, excluded: set[str], h: Any) -> None:
+    for dirpath, dirnames, filenames in os.walk(source_dir):
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(source_dir)
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            rel = (rel_dir / d).as_posix() if rel_dir != Path(".") else d
+            if (rel_dir == Path(".") and d in (".lake", ".git", _STAGE_OK_SENTINEL)) or rel in excluded:
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for f in sorted(filenames):
+            rel = (rel_dir / f).as_posix() if rel_dir != Path(".") else f
+            if (rel_dir == Path(".") and f == _STAGE_OK_SENTINEL) or rel in excluded:
+                continue
+            try:
+                st = (cur / f).lstat()
+            except OSError:
+                continue
+            h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\x00".encode("utf-8"))
+
+
+def _derive_source_mirror_key(source_dir: Path, exclude: Sequence[str] = ()) -> str:
+    """Derive a sound mirror cache key (supports git clones, worktrees, dirty trees, and non-git dirs).
+
+    Pass an explicit `key=` (e.g. a pinned commit SHA) to `SourceMirrorTree` on immutable
+    shared-FS checkouts to avoid any working-tree stat calls.
+    """
+    h = hashlib.sha256()
+    excluded = {PurePosixPath(e).as_posix() for e in exclude}
+    h.update(str(source_dir.resolve()).encode("utf-8"))
+    h.update(b"\x00")
+    for ex in sorted(excluded):
+        h.update(ex.encode("utf-8"))
+        h.update(b"\x00")
+
+    git_dir = _resolve_git_dir(source_dir)
+    if git_dir is not None:
+        git_head = git_dir / "HEAD"
+        if git_head.is_file():
+            head_text = git_head.read_text(encoding="utf-8", errors="replace").strip()
+            h.update(b"HEAD:")
+            h.update(head_text.encode("utf-8"))
+            if head_text.startswith("ref: "):
+                ref_rel = head_text[5:].strip()
+                # Worktrees share refs/packed-refs via `commondir` if present.
+                commondir_file = git_dir / "commondir"
+                ref_root = git_dir
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    cand_root = Path(cd_raw)
+                    ref_root = cand_root if cand_root.is_absolute() else (git_dir / cand_root).resolve()
+                ref_path = ref_root / ref_rel
+                if ref_path.is_file():
+                    h.update(b":")
+                    h.update(ref_path.read_bytes().strip())
+                else:
+                    packed = ref_root / "packed-refs"
+                    if packed.is_file():
+                        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                            parts = line.split()
+                            if len(parts) == 2 and parts[1] == ref_rel:
+                                h.update(b":")
+                                h.update(parts[0].encode("utf-8"))
+                                break
+        # Fold dirty/untracked file stats so uncommitted edits never serve a stale mirror.
+        git_bin = shutil.which("git")
+        if git_bin is not None:
+            res = subprocess.run(
+                [git_bin, "-C", str(source_dir), "status", "--porcelain", "-z", "--untracked-files=normal"],
+                capture_output=True,
+            )
+            if res.returncode == 0:
+                if res.stdout:
+                    h.update(b"DIRTY:")
+                    for entry in res.stdout.split(b"\x00"):
+                        if len(entry) < 4:
+                            continue
+                        status_code = entry[:2]
+                        rel_str = entry[3:].decode("utf-8", errors="replace")
+                        if rel_str in excluded or any(rel_str.startswith(ex + "/") for ex in excluded):
+                            continue
+                        h.update(status_code)
+                        h.update(b":")
+                        h.update(rel_str.encode("utf-8"))
+                        p = source_dir / rel_str
+                        if p.exists():
+                            st = p.lstat()
+                            h.update(f":{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+                        h.update(b"\x00")
+            else:
+                _hash_tree_stat_fingerprint(source_dir, excluded, h)
+        else:
+            _hash_tree_stat_fingerprint(source_dir, excluded, h)
+    else:
+        _hash_tree_stat_fingerprint(source_dir, excluded, h)
+
+    for marker in ("lean-toolchain", "lake-manifest.json"):
+        mp = source_dir / marker
+        if mp.is_file():
+            h.update(marker.encode("utf-8"))
+            h.update(b":")
+            h.update(mp.read_bytes())
+    return h.hexdigest()[:12]
+
+
+class NodeLocalTree(ABC):
+    """Base abstraction for an immutable tree staged once per compute node onto `/scr`.
+
+    Subclasses implement `_populate_stage()` to fill a temporary staging directory once
+    under `fcntl.flock`, after which concurrent workers materialize local views directly
+    from node-local NVMe without hitting Lustre/GPFS metadata servers.
+    """
+
+    @property
+    @abstractmethod
+    def stage_dir(self) -> Path:
+        """Final node-local directory path for this immutable tree."""
+
+    @property
+    def lock_path(self) -> Path:
+        return self.stage_dir.parent / f".{self.stage_dir.name}.lock"
+
+    @property
+    def _is_verified_symlink_free(self) -> bool:
+        return False
+
+    @abstractmethod
+    def _populate_stage(self, stage_tmp: Path) -> None:
+        """Populate `stage_tmp` with the immutable tree contents (called under flock)."""
+
+    def stage(self) -> Path:
+        """Ensure this tree is staged on node-local storage (once per node under flock)."""
+        target = self.stage_dir
+        sentinel = target / _STAGE_OK_SENTINEL
+        if sentinel.is_file():
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                if sentinel.is_file():
+                    return target
+                stage_tmp = Path(tempfile.mkdtemp(prefix=f".{target.name}.staging-", dir=target.parent))
+                try:
+                    self._populate_stage(stage_tmp)
+                    (stage_tmp / _STAGE_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
+                    if target.exists():
+                        shutil.rmtree(target)
+                    stage_tmp.rename(target)
+                except BaseException:
+                    shutil.rmtree(stage_tmp, ignore_errors=True)
+                    raise
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        return target
+
+    def materialize(
+        self,
+        destination: Path | str,
+        *,
+        mode: MaterializeMode = "reflink",
+        exclude: Sequence[str] = (),
+    ) -> Path:
+        """Materialize a per-worker view of this tree at `destination`."""
+        staged = self.stage()
+        dst = Path(destination).resolve()
+        dst.mkdir(parents=True, exist_ok=True)
+        _materialize_tree(
+            staged,
+            dst,
+            mode=mode,
+            exclude=exclude,
+            verified_symlink_free=self._is_verified_symlink_free,
+        )
+        return dst
+
+
+class DirectSourceTree(NodeLocalTree):
+    """No-staging wrapper for a source directory that is already node-local."""
+
+    def __init__(self, source_dir: Path | str) -> None:
+        self.source_dir = Path(source_dir).resolve()
+
+    @property
+    def stage_dir(self) -> Path:
+        return self.source_dir
+
+    def _populate_stage(self, stage_tmp: Path) -> None:  # pragma: no cover - direct tree never stages
+        del stage_tmp
+
+    def stage(self) -> Path:
+        return self.source_dir
+
+
+class SourceMirrorTree(NodeLocalTree):
+    """Mirrors a shared-FS repo checkout (e.g. mathlib4 on Lustre/GPFS) once per node onto `/scr`."""
+
+    def __init__(
+        self,
+        source_dir: Path | str,
+        mirror_root: Path | str,
+        *,
+        key: str | None = None,
+        exclude: Sequence[str] = (),
+    ) -> None:
+        self.source_dir = Path(source_dir).resolve()
+        self.mirror_root = Path(mirror_root).resolve()
+        self.exclude = tuple(sorted(_validate_exclude_paths(exclude))) if exclude else ()
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.source_dir.name).strip("_") or "repo"
+        eff_key = validate_identifier(key, "mirror_key") if key is not None else _derive_source_mirror_key(self.source_dir, self.exclude)
+        self._stage_dir = self.mirror_root / f"{slug}-{eff_key}"
+
+    @property
+    def stage_dir(self) -> Path:
+        return self._stage_dir
+
+    @property
+    def _is_verified_symlink_free(self) -> bool:
+        return True
+
+    def _populate_stage(self, stage_tmp: Path) -> None:
+        _copy_thin_project(self.source_dir, stage_tmp, exclude=self.exclude)
+
+
+class TarLayerTree(NodeLocalTree):
+    """Stages an immutable archive pack or base dependency layer once per node onto `/scr`."""
+
+    def __init__(
+        self,
+        archive: Path | str,
+        layers_root: Path | str,
+        *,
+        key: str | None = None,
+        strip_components: int = 1,
+    ) -> None:
+        self.archive = Path(archive).resolve()
+        self.layers_root = Path(layers_root).resolve()
+        self.strip_components = validate_non_negative_int(strip_components, "strip_components")
+        base_name = self.archive.name
+        lower_name = base_name.lower()
+        for suf in _ARCHIVE_SUFFIXES:
+            if lower_name.endswith(suf):
+                base_name = base_name[: -len(suf)]
+                break
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("_") or "layer"
+        if key is not None:
+            eff_key = validate_identifier(key, "layer_key")
+        else:
+            ok_file = _ok_path(self.archive)
+            sha = None
+            if ok_file.is_file():
+                try:
+                    raw = json.loads(ok_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, Mapping) and isinstance(raw.get("sha256"), str) and raw["sha256"]:
+                        sha = raw["sha256"][:12]
+                except (OSError, json.JSONDecodeError):
+                    sha = None
+            if sha is not None:
+                eff_key = sha
+            else:
+                st = self.archive.stat()
+                eff_key = hashlib.sha256(f"{self.archive}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
+        self._stage_dir = self.layers_root / f"{slug}-{eff_key}"
+
+    @property
+    def stage_dir(self) -> Path:
+        return self._stage_dir
+
+    def _populate_stage(self, stage_tmp: Path) -> None:
+        extract_archive_portable(self.archive, stage_tmp, strip_components=self.strip_components)
+
+
 def compose_layered_workspace(
-    base_dir: Path | str,
-    project_dir: Path | str,
+    base_dir: Path | str | NodeLocalTree,
+    project_dir: Path | str | NodeLocalTree,
     destination: Path | str,
     *,
     strict_manifest: bool = True,
     private_lake: bool = False,
     exclude: Sequence[str] = (),
     shared_packages_dir: Path | str | None = None,
+    source_mirror_root: Path | str | None = None,
+    source_mirror_key: str | None = None,
+    source_mode: MaterializeMode | None = None,
 ) -> LayeredWorkspace:
-    """Compose an unpacked immutable base layer with a thin project checkout on `/scr`."""
-    base, proj, dst = Path(base_dir).resolve(), Path(project_dir).resolve(), Path(destination).resolve()
+    """Compose an unpacked immutable base layer with a thin project checkout on `/scr`.
+
+    When `source_mirror_root` is provided (or `project_dir` is a `SourceMirrorTree`),
+    the source checkout is mirrored once per compute node under `flock` and materialized
+    via `source_mode` (default `"reflink"` for copy-on-write NVMe isolation, or `"hardlink"`
+    for read-only / `replace_file`-aware callers), eliminating Lustre/GPFS contention.
+    """
+    base = base_dir.stage() if isinstance(base_dir, NodeLocalTree) else Path(base_dir).resolve()
+    dst = Path(destination).resolve()
     if dst.exists() and any(dst.iterdir()):
         raise FileExistsError(f"refusing to compose into non-empty workspace: {dst}")
 
@@ -862,18 +1572,33 @@ def compose_layered_workspace(
         if not shared_pkgs.is_dir():
             raise ValidationError(f"shared_packages_dir does not exist or is not a directory: {shared_pkgs}")
 
+    _validate_exclude_paths(exclude)
+
+    source_tree: NodeLocalTree
+    if isinstance(project_dir, NodeLocalTree):
+        source_tree = project_dir
+        eff_mode: MaterializeMode = source_mode or ("reflink" if not isinstance(project_dir, DirectSourceTree) else "copy")
+    elif source_mirror_root is not None:
+        source_tree = SourceMirrorTree(project_dir, source_mirror_root, key=source_mirror_key, exclude=exclude)
+        eff_mode = source_mode or "reflink"
+    else:
+        source_tree = DirectSourceTree(project_dir)
+        eff_mode = source_mode or "copy"
+
+    proj = source_tree.stage()
     compat = check_layer_compatibility(base, proj)
     if not compat.compatible:
         raise ValidationError(f"incompatible base layer: {'; '.join(compat.errors)}")
     if strict_manifest and not compat.manifest_match and (proj / "lake-manifest.json").is_file():
         raise ValidationError(f"strict manifest check failed: {'; '.join(compat.errors)}")
 
-    dst.mkdir(parents=True, exist_ok=True)
-    for rel in exclude:
-        rp = PurePosixPath(rel)
-        if rp.is_absolute() or not rp.parts or ".." in rp.parts:
-            raise ValidationError(f"compose exclude must be a project-relative path without '..': {rel!r}")
-    _copy_thin_project(proj, dst, exclude)
+    # Only pass excludes not already stripped during mirror staging.
+    validated_excludes = _validate_exclude_paths(exclude)
+    if isinstance(source_tree, SourceMirrorTree):
+        mat_exclude: Sequence[str] = tuple(sorted(validated_excludes - set(source_tree.exclude)))
+    else:
+        mat_exclude = tuple(sorted(validated_excludes))
+    source_tree.materialize(dst, mode=eff_mode, exclude=mat_exclude)
     if not (dst / "lake-manifest.json").is_file() and (base / "lake-manifest.json").is_file():
         shutil.copy2(base / "lake-manifest.json", dst / "lake-manifest.json")
 

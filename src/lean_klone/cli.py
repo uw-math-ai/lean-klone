@@ -120,6 +120,7 @@ def _cmd_pack_verify(args: argparse.Namespace) -> int:
         check_sha256=args.check_sha256,
         require_mathlib=args.require_mathlib,
         allow_missing_artifacts=args.allow_missing_artifacts,
+        allow_non_relocatable_traces=args.allow_non_relocatable_traces,
     )
     _print_json(report.to_dict())
     return 0 if report.ok else 1
@@ -173,6 +174,7 @@ def _cmd_layer_verify(args: argparse.Namespace) -> int:
         require_receipt=not args.no_receipt,
         check_sha256=args.check_sha256,
         allow_missing_artifacts=args.allow_missing_artifacts,
+        allow_non_relocatable_traces=args.allow_non_relocatable_traces,
     )
     _print_json(report.to_dict())
     return 0 if report.ok else 1
@@ -186,6 +188,9 @@ def _cmd_layer_compose(args: argparse.Namespace) -> int:
         strict_manifest=not args.allow_extra_deps,
         private_lake=args.private_lake,
         exclude=tuple(args.exclude or ()),
+        source_mirror_root=args.mirror_root,
+        source_mirror_key=args.mirror_key,
+        source_mode=args.source_mode,
     )
     _print_json(ws.to_dict())
     return 0
@@ -575,6 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pv.add_argument("--no-receipt", action="store_true")
     p_pv.add_argument("--check-sha256", action="store_true")
     p_pv.add_argument("--allow-missing-artifacts", action="store_true", help="Downgrade trace-without-.olean errors to warnings.")
+    p_pv.add_argument("--allow-non-relocatable-traces", action="store_true", help="Downgrade embedded host/scratch build paths in .trace files to warnings.")
     ml_group = p_pv.add_mutually_exclusive_group()
     ml_group.add_argument("--require-mathlib", dest="require_mathlib", action="store_true", default=None)
     ml_group.add_argument("--no-require-mathlib", dest="require_mathlib", action="store_false")
@@ -592,6 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lv.add_argument("--no-receipt", action="store_true")
     p_lv.add_argument("--check-sha256", action="store_true")
     p_lv.add_argument("--allow-missing-artifacts", action="store_true", help="Downgrade trace-without-.olean errors to warnings.")
+    p_lv.add_argument("--allow-non-relocatable-traces", action="store_true", help="Downgrade embedded host/scratch build paths in .trace files to warnings.")
     p_lv.set_defaults(func=_cmd_layer_verify)
 
     p_lc2 = layer_sub.add_parser("compose", help="Compose a shared base layer with a thin project checkout on /scr.")
@@ -601,6 +608,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_lc2.add_argument("--allow-extra-deps", action="store_true")
     p_lc2.add_argument("--private-lake", action="store_true")
     p_lc2.add_argument("--exclude", action="append", metavar="REL", help="Project-relative path to skip when copying (repeatable).")
+    p_lc2.add_argument("--mirror-root", type=Path, help="Node-local `/scr` directory to mirror `project_dir` once under flock (eliminates Lustre/GPFS contention).")
+    p_lc2.add_argument("--mirror-key", help="Optional explicit cache key for `--mirror-root` (e.g. git commit SHA).")
+    p_lc2.add_argument("--source-mode", choices=("copy", "reflink", "hardlink"), help="How to materialize project sources into the workspace (default: reflink when mirroring, copy otherwise).")
     p_lc2.set_defaults(func=_cmd_layer_compose)
 
     # job
