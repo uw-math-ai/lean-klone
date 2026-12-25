@@ -30,6 +30,7 @@ from .packs import (
     verify_base_layer_tar,
     verify_pack_tar,
 )
+from .proxy import RolloverProxyServer
 from .server import ServerConfig
 from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
 from .store import TrustedBaseLayer
@@ -223,6 +224,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         inbox=args.inbox,
         isolated=args.isolated,
         ready_file=args.ready_file,
+        pointer_file=args.pointer_file,
         job_id=args.job_id,
         walltime_s=args.walltime_s,
         mem_gb=args.mem_gb,
@@ -323,6 +325,19 @@ def _cmd_server_drain(args: argparse.Namespace) -> int:
 
 def _cmd_server_shutdown(args: argparse.Namespace) -> int:
     _print_json(_make_client(args).shutdown())
+    return 0
+
+
+def _cmd_server_proxy(args: argparse.Namespace) -> int:
+    proxy = RolloverProxyServer(
+        pointer_file=args.pointer_file,
+        listen_socket=args.listen_socket,
+        listen_host=args.listen_host,
+        listen_port=args.listen_port,
+        ssh_target=args.ssh_target,
+        poll_interval_s=args.poll_interval,
+    )
+    proxy.serve_forever()
     return 0
 
 
@@ -704,6 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
+    p_srun.add_argument("--pointer-file", type=Path, help="Optional shared zero-secret 0600 active-server pointer JSON path.")
     p_srun.add_argument("--job-id", default="local")
     p_srun.add_argument("--walltime-s", type=int)
     p_srun.add_argument("--mem-gb", type=int)
@@ -747,6 +763,19 @@ def build_parser() -> argparse.ArgumentParser:
         sp = srv_sub.add_parser(sname, help=shelp)
         _add_conn_args(sp)
         sp.set_defaults(func=sfn)
+
+    p_sproxy = srv_sub.add_parser(
+        "proxy",
+        help="Run a local rollover HTTP proxy that watches an active-server pointer file and reconnects across Slurm requeues.",
+    )
+    p_sproxy.add_argument("--pointer-file", type=Path, required=True, help="Shared active-server pointer JSON path to watch.")
+    listen_grp = p_sproxy.add_mutually_exclusive_group(required=True)
+    listen_grp.add_argument("--listen-socket", type=Path, help="Local Unix domain socket path to listen on.")
+    listen_grp.add_argument("--listen-port", type=int, help="Local loopback TCP port to listen on.")
+    p_sproxy.add_argument("--listen-host", default="127.0.0.1", help="TCP bind host when using --listen-port (default: 127.0.0.1).")
+    p_sproxy.add_argument("--ssh-target", help="Optional SSH destination (e.g. 'klone' or 'auto') for managed SSH Unix-socket forwarding.")
+    p_sproxy.add_argument("--poll-interval", type=float, default=1.0, help="Pointer file poll interval in seconds (default: 1.0).")
+    p_sproxy.set_defaults(func=_cmd_server_proxy)
 
     # work (unified ergonomic compile-server CLI)
     p_work = sub.add_parser(
