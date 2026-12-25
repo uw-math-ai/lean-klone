@@ -64,16 +64,47 @@ class LspCheckResult:
     elapsed_s: float
     recovered: bool = False
 
+    @property
+    def error_count(self) -> int:
+        return sum(1 for d in self.diagnostics if d.severity == "error")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for d in self.diagnostics if d.severity == "warning")
+
+    @property
+    def elapsed_ms(self) -> float:
+        return round(self.elapsed_s * 1000.0, 2)
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "file": self.file,
             "ok": self.ok,
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
             "elapsed_s": round(self.elapsed_s, 3),
+            "elapsed_ms": self.elapsed_ms,
             "diagnostics": [d.to_dict() for d in self.diagnostics],
         }
         if self.recovered:
             out["recovered"] = True
         return out
+
+
+def summarize_check_results(results: Sequence[LspCheckResult]) -> dict[str, Any]:
+    """Build a structured JSON summary across one or more `LspCheckResult`s.
+
+    Deliberately omits Python-side `sorry` heuristics; authoritative `sorry` detection
+    belongs in kernel axiom checks (`sorryAx`), not LSP diagnostic string matching.
+    """
+    return {
+        "ok": all(r.ok for r in results),
+        "error_count": sum(r.error_count for r in results),
+        "warning_count": sum(r.warning_count for r in results),
+        "elapsed_ms": round(sum(r.elapsed_s for r in results) * 1000.0, 2),
+        "diagnostics": [d.to_dict() for r in results for d in r.diagnostics],
+        "results": [r.to_dict() for r in results],
+    }
 
 
 def _encode_lsp(msg: Mapping[str, Any]) -> bytes:
