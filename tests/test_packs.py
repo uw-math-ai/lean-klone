@@ -2,23 +2,42 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
+from lean_klone.cli import main as cli_main
 from lean_klone.packs import (
+    ArchiveReceipt,
+    ArchiveVerificationReport,
+    ArchiveVerifier,
+    BaseLayerReceipt,
+    BaseLayerVerifier,
+    DirectSourceTree,
+    NodeLocalTree,
+    PackReceipt,
+    RepoPackVerifier,
     RepoPin,
+    SourceMirrorTree,
+    TarLayerTree,
     compose_layered_workspace,
+    find_non_relocatable_traces,
     lean_file_to_module,
     load_repo_pins,
     make_pack_receipt,
     project_source_roots,
     read_pack_receipt,
+    verify_base_layer_tar,
     verify_pack_tar,
     write_receipt,
 )
+from lean_klone.scratch import replace_file
 from lean_klone.validation import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -342,6 +361,197 @@ class PackTests(unittest.TestCase):
             self.assertEqual(lean_file_to_module(proj, "lean/Core/Init.lean"), "Core.Init")
             self.assertEqual(lean_file_to_module(proj, "TopLevel.lean"), "TopLevel")
             self.assertIsNone(lean_file_to_module(proj, "README.md"))
+
+    def test_archive_verifier_hierarchy_and_non_relocatable_trace_detection(self) -> None:
+        self.assertTrue(issubclass(PackReceipt, ArchiveReceipt))
+        self.assertTrue(issubclass(BaseLayerReceipt, ArchiveReceipt))
+        self.assertTrue(issubclass(RepoPackVerifier, ArchiveVerifier))
+        self.assertTrue(issubclass(BaseLayerVerifier, ArchiveVerifier))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Pack with embedded /scr/... in root .lake/lakefile.olean.trace & package .trace (physlib scenario).
+            stage = root / "physlib-abc"
+            (stage / ".lake/build/lib/lean/PhysLib").mkdir(parents=True)
+            (stage / ".lake/packages/dep/.lake/build/lib/lean").mkdir(parents=True)
+            (stage / ".lake/packages/dep/.git").mkdir(parents=True)
+            (stage / ".lake/packages/dep/.git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (stage / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (stage / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+            (stage / ".lake/lakefile.olean.trace").write_text(
+                '{"inputs": ["/scr/user/tmp/pack-repo.xyz/physlib-abc/lakefile.lean"]}\n',
+                encoding="utf-8",
+            )
+            (stage / ".lake/build/lib/lean/PhysLib/Basic.trace").write_text(
+                '{"url": "https://example.org/tmp/ok", "depHash": 1}\n',
+                encoding="utf-8",
+            )
+            (stage / ".lake/build/lib/lean/PhysLib/Basic.olean").write_bytes(b"olean")
+            (stage / ".lake/packages/dep/.lake/build/lib/lean/Dep.trace").write_text(
+                '{"buildDir": "/gscratch/amath/tmp/build"}\n',
+                encoding="utf-8",
+            )
+            (stage / ".lake/packages/dep/.lake/build/lib/lean/Dep.olean").write_bytes(b"olean")
+
+            # Unpacked scanner catches both embedded absolute paths, ignores URL /tmp/.
+            unpacked_bad = find_non_relocatable_traces(stage)
+            self.assertEqual(len(unpacked_bad), 2)
+            self.assertTrue(any("lakefile.olean.trace (/scr/)" in x for x in unpacked_bad))
+            self.assertTrue(any("Dep.trace (/gscratch/)" in x for x in unpacked_bad))
+
+            tar_bad = root / "physlib-abc.tar"
+            with tarfile.open(tar_bad, "w") as tf:
+                tf.add(stage, arcname="physlib-abc")
+
+            pack_rep = verify_pack_tar(tar_bad, require_receipt=False)
+            self.assertIsInstance(pack_rep, ArchiveVerificationReport)
+            self.assertFalse(pack_rep.ok)
+            self.assertEqual(len(pack_rep.non_relocatable_traces), 2)
+            self.assertTrue(any("non-relocatable Lake trace" in e for e in pack_rep.errors))
+
+            # BaseLayerVerifier inherits the exact same relocatability check automatically.
+            layer_rep = verify_base_layer_tar(tar_bad, require_receipt=False)
+            self.assertIsInstance(layer_rep, ArchiveVerificationReport)
+            self.assertFalse(layer_rep.ok)
+            self.assertEqual(len(layer_rep.non_relocatable_traces), 2)
+            self.assertTrue(any("non-relocatable Lake trace" in e for e in layer_rep.errors))
+
+            # Explicit downgrade flag turns errors into warnings.
+            warn_rep = verify_pack_tar(tar_bad, require_receipt=False, allow_non_relocatable_traces=True)
+            self.assertTrue(warn_rep.ok, warn_rep.errors)
+            self.assertTrue(any("non-relocatable Lake trace" in w for w in warn_rep.warnings))
+
+            # CLI --allow-non-relocatable-traces works cleanly.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = cli_main(["pack", "verify", str(tar_bad), "--no-receipt"])
+            self.assertEqual(rc_fail, 1)
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc_ok = cli_main(["pack", "verify", str(tar_bad), "--no-receipt", "--allow-non-relocatable-traces"])
+            self.assertEqual(rc_ok, 0)
+
+    def test_node_local_source_mirror_stages_once_under_concurrency_and_isolates_writes(self) -> None:
+        self.assertTrue(issubclass(DirectSourceTree, NodeLocalTree))
+        self.assertTrue(issubclass(SourceMirrorTree, NodeLocalTree))
+        self.assertTrue(issubclass(TarLayerTree, NodeLocalTree))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build a base layer tar and stage it via TarLayerTree.
+            base_src = root / "base-stage" / "ml-layer"
+            (base_src / ".lake/packages/dep/.lake/build/lib/lean").mkdir(parents=True)
+            (base_src / ".lake/build/lib/lean").mkdir(parents=True)
+            (base_src / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (base_src / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+            (base_src / ".lake/packages/dep/.lake/build/lib/lean/Dep.olean").write_bytes(b"dep")
+            base_tar = root / "ml-layer.tar"
+            with tarfile.open(base_tar, "w") as tf:
+                tf.add(base_src, arcname="ml-layer")
+
+            # Shared-FS source checkout (e.g. mathlib4 on Lustre).
+            proj = root / "lustre-mathlib4"
+            (proj / "Mathlib/Algebra").mkdir(parents=True)
+            (proj / ".git").mkdir()
+            (proj / ".git/HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+            (proj / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (proj / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+            (proj / "Mathlib/Algebra/Basic.lean").write_text("def orig := 1\n", encoding="utf-8")
+            (proj / "logs").mkdir()
+            (proj / "logs/ignore.txt").write_text("skip\n", encoding="utf-8")
+
+            layers_root = root / "scr-layers"
+            mirror_root = root / "scr-mirrors"
+            base_tree = TarLayerTree(base_tar, layers_root)
+
+            # 8 concurrent workers compose from the shared checkout -> mirror staged ONCE.
+            import lean_klone.packs as packs_mod
+
+            orig_copy = packs_mod._copy_thin_project
+            call_count = 0
+
+            def counting_copy(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                return orig_copy(*args, **kwargs)
+
+            with mock.patch.object(packs_mod, "_copy_thin_project", side_effect=counting_copy):
+                def _worker(i: int):
+                    return compose_layered_workspace(
+                        base_tree,
+                        proj,
+                        root / f"ws-{i}",
+                        exclude=("logs",),
+                        source_mirror_root=mirror_root,
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    workspaces = list(pool.map(_worker, range(8)))
+
+            self.assertEqual(call_count, 1)
+            self.assertEqual(len(workspaces), 8)
+            for ws in workspaces:
+                self.assertTrue((ws.workspace / "Mathlib/Algebra/Basic.lean").is_file())
+                self.assertFalse((ws.workspace / "logs").exists())
+                self.assertFalse((ws.workspace / ".git").exists())
+                self.assertFalse((ws.workspace / ".lk-tree.ok").exists())
+
+            # Default source_mode="reflink" isolates in-place writes from the mirror and sibling workers.
+            w0_file = workspaces[0].workspace / "Mathlib/Algebra/Basic.lean"
+            w1_file = workspaces[1].workspace / "Mathlib/Algebra/Basic.lean"
+            w0_file.write_text("def mutated_in_place := 999\n", encoding="utf-8")
+            self.assertEqual(w1_file.read_text(encoding="utf-8"), "def orig := 1\n")
+
+            # Explicit source_mode="hardlink" shares inodes with the mirror; replace_file breaks safely.
+            mirror_tree = SourceMirrorTree(proj, mirror_root, exclude=("logs",))
+            ws_hl = compose_layered_workspace(
+                base_tree,
+                mirror_tree,
+                root / "ws-hl",
+                source_mode="hardlink",
+            )
+            hl_file = ws_hl.workspace / "Mathlib/Algebra/Basic.lean"
+            mirror_file = mirror_tree.stage() / "Mathlib/Algebra/Basic.lean"
+            self.assertEqual(hl_file.stat().st_ino, mirror_file.stat().st_ino)
+
+            patch_src = root / "patch.lean"
+            patch_src.write_text("def patched := 2\n", encoding="utf-8")
+            replace_file(patch_src, hl_file)
+            self.assertNotEqual(hl_file.stat().st_ino, mirror_file.stat().st_ino)
+            self.assertEqual(mirror_file.read_text(encoding="utf-8"), "def orig := 1\n")
+
+            # Updating .git/HEAD produces a distinct mirror directory automatically.
+            (proj / ".git/HEAD").write_text("fedcba9876543210fedcba9876543210fedcba98\n", encoding="utf-8")
+            mirror_tree2 = SourceMirrorTree(proj, mirror_root, exclude=("logs",))
+            self.assertNotEqual(mirror_tree2.stage_dir, mirror_tree.stage_dir)
+
+            # Non-git directory edits invalidate the mirror key (no stale sources!).
+            nongit = root / "nongit-proj"
+            nongit.mkdir()
+            (nongit / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n", encoding="utf-8")
+            (nongit / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+            (nongit / "A.lean").write_text("def v := 1\n", encoding="utf-8")
+            (nongit / "scratch.txt").write_text("tmp\n", encoding="utf-8")
+            m_ng1 = SourceMirrorTree(nongit, mirror_root)
+            (nongit / "A.lean").write_text("def v := 2 -- edited\n", encoding="utf-8")
+            m_ng2 = SourceMirrorTree(nongit, mirror_root)
+            self.assertNotEqual(m_ng1.stage_dir, m_ng2.stage_dir)
+
+            # Passing a pre-built SourceMirrorTree still honors caller-supplied extra `exclude`.
+            ws_ex = compose_layered_workspace(base_tree, m_ng2, root / "ws-ex", exclude=("scratch.txt",))
+            self.assertFalse((ws_ex.workspace / "scratch.txt").exists())
+            self.assertTrue((ws_ex.workspace / "A.lean").is_file())
+
+            # `.setup.json` with `/home/...` is also caught by relocatability scan.
+            setup_dir = root / "setup-check"
+            (setup_dir / ".lake/build/ir").mkdir(parents=True)
+            (setup_dir / ".lake/build/ir/Foo.setup.json").write_text(
+                '{"pluginPaths": ["/home/alice/build/Foo.so"]}\n',
+                encoding="utf-8",
+            )
+            bad_setup = find_non_relocatable_traces(setup_dir)
+            self.assertEqual(len(bad_setup), 1)
+            self.assertIn("Foo.setup.json (/home/)", bad_setup[0])
 
 
 if __name__ == "__main__":
