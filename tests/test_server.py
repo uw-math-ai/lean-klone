@@ -2366,6 +2366,190 @@ while True:
                 srv_full.close()
                 t_full.join(timeout=5.0)
 
+    def test_health_open_fds_and_periodic_heartbeat_metrics_with_rotation(self) -> None:
+        from lean_klone import server as server_mod
+
+        expected_keys = {
+            "ts_utc",
+            "uptime_s",
+            "state",
+            "workspaces",
+            "warm_lsp_sessions",
+            "busy_lsp_sessions",
+            "in_flight_checks",
+            "queued_checks",
+            "active_builds",
+            "queued_builds",
+            "pss_gb",
+            "load_1m",
+            "open_fds",
+            "scratch_free_bytes",
+            "lsp_crashes",
+            "lsp_evictions",
+            "mounted_layers",
+        }
+
+        # Verify _read_open_fd_count returns positive int on Linux and None cleanly on OSError.
+        fd_count = server_mod._read_open_fd_count()
+        if Path("/proc/self/fd").is_dir():
+            self.assertIsInstance(fd_count, int)
+            assert fd_count is not None
+            self.assertGreater(fd_count, 0)
+        with mock.patch("lean_klone.server.os.listdir", side_effect=OSError("no procfs")):
+            self.assertIsNone(server_mod._read_open_fd_count())
+
+        # Verify CLI parsing for --metrics-jsonl and --metrics-interval on `server run`.
+        parser = build_parser()
+        parsed = parser.parse_args(
+            [
+                "server",
+                "run",
+                "--work-root",
+                "/tmp/w",
+                "--socket",
+                "/tmp/w/api.sock",
+                "--toolchain",
+                "v4.36.0=/tmp/tc",
+                "--layer",
+                "base:v4.36.0=/tmp/layer",
+                "--metrics-jsonl",
+                "/tmp/metrics.jsonl",
+                "--metrics-interval",
+                "15.5",
+            ]
+        )
+        self.assertEqual(parsed.metrics_jsonl, Path("/tmp/metrics.jsonl"))
+        self.assertEqual(parsed.metrics_interval, 15.5)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            # Validation rejects non-positive metrics_interval_s and metrics_max_bytes.
+            for bad_kwargs in (
+                {"metrics_interval_s": 0.0},
+                {"metrics_interval_s": -5.0},
+                {"metrics_interval_s": float("nan")},
+                {"metrics_max_bytes": 0},
+                {"metrics_max_bytes": -100},
+                {"metrics_max_bytes": True},
+            ):
+                with self.assertRaises(ValidationError):
+                    ServerConfig(
+                        work_root=root / "bad",
+                        socket_path=root / "bad" / "api.sock",
+                        layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                        toolchains={"v4.36.0": tc_dir},
+                        inbox=fake_inbox,
+                        isolated=True,
+                        lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "bad.jsonl")),
+                        **bad_kwargs,  # type: ignore[arg-type]
+                    )
+
+            # 1. Startup, periodic watchdog tick, GET /v1/health open_fds, and shutdown heartbeat.
+            metrics_path = root / "logs" / "heartbeat.jsonl"
+            work_root = root / "srv-hb"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                watchdog_interval_s=60.0,
+                metrics_jsonl=metrics_path,
+                metrics_interval_s=30.0,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                health = cli.health()
+                self.assertIn("open_fds", health)
+                if Path("/proc/self/fd").is_dir():
+                    self.assertIsInstance(health["open_fds"], int)
+                    self.assertGreater(health["open_fds"], 0)
+
+                # Startup emitted 1 heartbeat line immediately.
+                lines_after_start = metrics_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines_after_start), 1)
+                first = json.loads(lines_after_start[0])
+                self.assertEqual(set(first.keys()), expected_keys)
+                self.assertEqual(first["state"], "ready")
+                self.assertEqual(first["mounted_layers"], ["uwc-base"])
+
+                # Watchdog tick before metrics_interval_s elapses should not append.
+                srv.engine.run_watchdog_tick()
+                self.assertEqual(len(metrics_path.read_text(encoding="utf-8").splitlines()), 1)
+
+                # Once interval elapses, run_watchdog_tick appends a new heartbeat snapshot.
+                srv.engine._last_metrics_mono -= 35.0
+                srv.engine.run_watchdog_tick()
+                lines_after_tick = metrics_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines_after_tick), 2)
+                second = json.loads(lines_after_tick[1])
+                self.assertEqual(set(second.keys()), expected_keys)
+                self.assertGreaterEqual(second["uptime_s"], first["uptime_s"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+            # Shutdown emitted a final heartbeat line.
+            lines_after_stop = metrics_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_after_stop), 3)
+            last = json.loads(lines_after_stop[-1])
+            self.assertEqual(set(last.keys()), expected_keys)
+            self.assertEqual(last["state"], "draining")
+
+            # 2. Bounded single-rotation (.1) cap keeps disk usage bounded under repeated ticks.
+            rot_path = root / "logs" / "rotated.jsonl"
+            rot_backup = root / "logs" / "rotated.jsonl.1"
+            max_bytes = 700
+            work_root_rot = root / "srv-rot"
+            cfg_rot = ServerConfig(
+                work_root=work_root_rot,
+                socket_path=work_root_rot / "api.sock",
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-rot.jsonl")),
+                cpus=(0, 1),
+                watchdog_interval_s=60.0,
+                metrics_jsonl=rot_path,
+                metrics_interval_s=1.0,
+                metrics_max_bytes=max_bytes,
+            )
+            eng = CompileServerEngine(cfg_rot)
+            try:
+                for _ in range(25):
+                    eng._last_metrics_mono -= 2.0
+                    eng.run_watchdog_tick()
+            finally:
+                eng.shutdown()
+
+            self.assertTrue(rot_path.is_file())
+            self.assertTrue(rot_backup.is_file())
+            self.assertFalse(rot_path.with_name("rotated.jsonl.2").exists())
+            cur_size = rot_path.stat().st_size
+            bak_size = rot_backup.stat().st_size
+            self.assertLessEqual(cur_size, max_bytes)
+            self.assertLessEqual(bak_size, max_bytes)
+            self.assertLessEqual(cur_size + bak_size, 2 * max_bytes)
+            for path in (rot_path, rot_backup):
+                rows = path.read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(rows), 1)
+                for raw in rows:
+                    obj = json.loads(raw)
+                    self.assertEqual(set(obj.keys()), expected_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

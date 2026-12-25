@@ -192,6 +192,8 @@ def _cmd_pack_list(args: argparse.Namespace) -> int:
 def _cmd_job_render(args: argparse.Namespace) -> int:
     if args.base_layer and args.kind != "compile-server":
         raise ValidationError("--base-layer is only supported for 'compile-server' jobs")
+    if args.pointer_file and args.kind != "compile-server":
+        raise ValidationError("--pointer-file is only supported for 'compile-server' jobs")
     cfg: KloneConfig = load_config(args.config)
     script = render_job_script(
         args.kind,
@@ -203,6 +205,7 @@ def _cmd_job_render(args: argparse.Namespace) -> int:
         base_layer=args.base_layer,
         shell_dir=args.shell_dir,
         use_ckpt=args.ckpt,
+        pointer_file=args.pointer_file,
     )
     if args.out:
         out_path = Path(args.out)
@@ -304,6 +307,8 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         lake_config_file=args.lake_config_file,
         trace_jsonl=args.trace_jsonl,
         trace_blob_dir=args.trace_blob_dir,
+        metrics_jsonl=args.metrics_jsonl,
+        metrics_interval_s=args.metrics_interval,
         toolchain_packs_dir=args.toolchain_packs_dir,
         max_ensure_mem_pct=args.max_ensure_mem_pct,
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
@@ -792,6 +797,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_jr.add_argument("--base-layer")
     p_jr.add_argument("--shell-dir", type=Path)
     p_jr.add_argument("--ckpt", action="store_true")
+    p_jr.add_argument(
+        "--pointer-file",
+        type=Path,
+        help="Optional shared active-server pointer JSON path for compile-server jobs (enables --requeue with --ckpt).",
+    )
     p_jr.add_argument("--out", type=Path)
     p_jr.set_defaults(func=_cmd_job_render)
 
@@ -850,6 +860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--lake-config-file", type=Path, help="Optional LAKE_CONFIG file passed to trusted upstream fetches.")
     p_srun.add_argument("--trace-jsonl", type=Path, help="Optional JSONL path to record all requests and completed builds.")
     p_srun.add_argument("--trace-blob-dir", type=Path, help="Optional content-addressed directory to archive synced blobs for trace replay.")
+    p_srun.add_argument("--metrics-jsonl", type=Path, help="Optional JSONL path to append periodic /v1/health heartbeat snapshots.")
+    p_srun.add_argument("--metrics-interval", type=float, default=60.0, help="Seconds between periodic health heartbeat snapshots (default: 60).")
     p_srun.add_argument("--toolchain-packs-dir", type=Path, help="Optional directory containing toolchain-<tag>.tar packs for dynamic ensure.")
     p_srun.add_argument("--max-ensure-mem-pct", type=int, default=75, help="Emit 409 capacity_advisory above this RAM pct on ensure.")
     p_srun.add_argument("--min-ensure-scratch-free-gb", type=float, default=0.0, help="Emit 409 capacity_advisory below this free /scr floor (GiB) on ensure.")

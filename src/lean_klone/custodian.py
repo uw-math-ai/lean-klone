@@ -222,6 +222,7 @@ class ServerHealth:
     lsp_threads_per_session: int = 1
     pss_gb: float = 0.0
     load_1m: float | None = None
+    open_fds: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,6 +261,7 @@ class ServerHealth:
             "lsp_threads_per_session": self.lsp_threads_per_session,
             "pss_gb": round(self.pss_gb, 3),
             "load_1m": None if self.load_1m is None else round(self.load_1m, 2),
+            "open_fds": self.open_fds,
         }
 
 

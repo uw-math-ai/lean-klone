@@ -19,6 +19,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -124,6 +125,14 @@ _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']
 _LAZY_LAYER_OK_SENTINEL = ".lk-layer.ok"
 
 
+def _read_open_fd_count() -> int | None:
+    """Count open file descriptors for the current process from `/proc/self/fd`, or return None."""
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None
+
+
 @dataclass(frozen=True)
 class ServerConfig:
     """Validated runtime configuration for a compute-node compile server."""
@@ -168,6 +177,9 @@ class ServerConfig:
     lake_config_file: Path | None = None
     trace_jsonl: Path | None = None
     trace_blob_dir: Path | None = None
+    metrics_jsonl: Path | None = None
+    metrics_interval_s: float = 60.0
+    metrics_max_bytes: int = 10 * 1024 * 1024
     toolchain_packs_dir: Path | None = None
     allowed_upstream_hosts: tuple[str, ...] = DEFAULT_ALLOWED_UPSTREAM_HOSTS
     ensure_timeout_s: float = 1800.0
@@ -219,6 +231,13 @@ class ServerConfig:
             or self.materialize_timeout_s <= 0
         ):
             raise ValidationError("server timeouts must be non-negative (build/materialize timeouts > 0)")
+        if (
+            isinstance(self.metrics_interval_s, bool)
+            or not math.isfinite(self.metrics_interval_s)
+            or self.metrics_interval_s <= 0
+        ):
+            raise ValidationError("metrics_interval_s must be positive")
+        validate_positive_int(self.metrics_max_bytes, "metrics_max_bytes")
         if self.isolated and self.inbox is None and self.lsp_server_argv is None:
             raise ValidationError("isolated server mode requires --inbox")
         for tag, tc_path in self.toolchains.items():
@@ -373,6 +392,8 @@ class CompileServerEngine:
             layer_resolver=self._get_layer_optional,
         )
         self._tracer = TraceRecorder(config.trace_jsonl, config.trace_blob_dir, self._started_mono)
+        self._metrics_lock = threading.Lock()
+        self._last_metrics_mono = self._started_mono
         self._stop_event = threading.Event()
         self._workers: list[threading.Thread] = []
 
@@ -385,6 +406,9 @@ class CompileServerEngine:
             )
             t.start()
             self._workers.append(t)
+
+        if self.config.metrics_jsonl is not None:
+            self._emit_metrics_heartbeat(now=self._started_mono)
 
         self._watchdog_thread = threading.Thread(
             target=self._watchdog_loop,
@@ -789,6 +813,7 @@ class CompileServerEngine:
             except OSError:
                 load_1m = None
         limits = self._read_host_limits()
+        open_fds = _read_open_fd_count()
         return ServerHealth(
             state=state,
             job_id=self.config.job_id,
@@ -824,7 +849,53 @@ class CompileServerEngine:
             lsp_threads_per_session=self._lsp_threads_per_session,
             pss_gb=pss_gb,
             load_1m=load_1m,
+            open_fds=open_fds,
         )
+
+    def _emit_metrics_heartbeat(self, *, now: float | None = None) -> None:
+        """Append one compact JSONL health snapshot, rotating to `<name>.1` above `metrics_max_bytes`."""
+        metrics_path = self.config.metrics_jsonl
+        if metrics_path is None:
+            return
+        path = Path(metrics_path)
+        h = self.health()
+        row = {
+            "ts_utc": utc_now(),
+            "uptime_s": round(h.uptime_s, 3),
+            "state": h.state,
+            "workspaces": h.workspaces,
+            "warm_lsp_sessions": h.warm_lsp_sessions,
+            "busy_lsp_sessions": h.busy_lsp_sessions,
+            "in_flight_checks": h.in_flight_checks,
+            "queued_checks": h.queued_checks,
+            "active_builds": h.active_builds,
+            "queued_builds": h.queued_builds,
+            "pss_gb": round(h.pss_gb, 3),
+            "load_1m": None if h.load_1m is None else round(h.load_1m, 2),
+            "open_fds": h.open_fds,
+            "scratch_free_bytes": h.scratch_free_bytes,
+            "lsp_crashes": h.lsp_crashes,
+            "lsp_evictions": h.lsp_evictions,
+            "mounted_layers": list(h.mounted_layers),
+        }
+        payload = (json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        stamp = time.monotonic() if now is None else now
+        with self._metrics_lock:
+            self._last_metrics_mono = stamp
+            with contextlib.suppress(OSError):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    cur_size = path.stat().st_size
+                except OSError:
+                    cur_size = 0
+                if cur_size > 0 and (
+                    cur_size >= self.config.metrics_max_bytes
+                    or cur_size + len(payload) > self.config.metrics_max_bytes
+                ):
+                    rotated = path.with_name(f"{path.name}.1")
+                    path.replace(rotated)
+                with path.open("ab") as fh:
+                    fh.write(payload)
 
     def layers(self) -> list[dict[str, Any]]:
         with self._guard:
@@ -2573,6 +2644,9 @@ class CompileServerEngine:
         self._lsp_pool.evict_all()
         for t in self._workers:
             t.join(timeout=5.0)
+        if self.config.metrics_jsonl is not None:
+            with contextlib.suppress(Exception):
+                self._emit_metrics_heartbeat()
         if self._on_shutdown is not None:
             with contextlib.suppress(Exception):
                 self._on_shutdown()
@@ -2761,6 +2835,10 @@ class CompileServerEngine:
             for ws_id in expired:
                 with contextlib.suppress(ApiError):
                     self.delete_workspace(ws_id)
+
+        if self.config.metrics_jsonl is not None:
+            if (now - self._last_metrics_mono) >= self.config.metrics_interval_s:
+                self._emit_metrics_heartbeat(now=now)
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()

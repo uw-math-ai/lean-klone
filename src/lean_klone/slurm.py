@@ -28,6 +28,7 @@ def _sbatch_header(
     comment: str | None = None,
     use_ckpt: bool = False,
     allow_requeue: bool = True,
+    signal_spec: str | None = None,
 ) -> list[str]:
     account = config.slurm.ckpt_account if use_ckpt else (profile.account or config.slurm.account)
     partition = config.slurm.ckpt_partition if use_ckpt else (profile.partition or config.slurm.partition)
@@ -41,6 +42,8 @@ def _sbatch_header(
         f"#SBATCH --time={profile.time}",
         f"#SBATCH --output={config.log_dir}/%x-%j.out",
     ]
+    if signal_spec:
+        lines.append(f"#SBATCH --signal={signal_spec}")
     if allow_requeue and (use_ckpt or profile.requeue):
         lines.append("#SBATCH --requeue")
     if comment:
@@ -109,6 +112,7 @@ def render_job_script(
     base_layer: str | None = None,
     shell_dir: Path | str | None = None,
     use_ckpt: bool = False,
+    pointer_file: Path | str | None = None,
 ) -> str:
     """Render a complete, production-ready Klone Slurm job script for `kind`."""
     if kind not in JOB_KINDS:
@@ -264,15 +268,23 @@ def render_job_script(
     tag = validate_version_tag(toolchain) if toolchain else "${TOOLCHAIN:?set TOOLCHAIN e.g. v4.36.0}"
     layer_arg = base_layer or pack_name
     layer_expr = validate_identifier(layer_arg, "base_layer") if layer_arg else "${BASE_LAYER:?set BASE_LAYER}"
-    # Never emit --requeue on compile-server: a requeued job reuses the same SLURM_JOB_ID
-    # on a new node while a stale .ready.json could still point to the old host.
+    pointer_str: str | None = None
+    if pointer_file is not None:
+        pointer_str = str(pointer_file).strip()
+        if not pointer_str:
+            raise ValidationError("pointer_file must not be empty")
+    # Only allow --requeue on compile-server when --ckpt is paired with a shared --pointer-file;
+    # without a pointer file + rollover proxy, a requeued job reuses SLURM_JOB_ID on a new node
+    # while a stale .ready.json could still point to the old host.
+    allow_requeue = bool(use_ckpt and pointer_str is not None)
     lines = _sbatch_header(
         job_name="lk-server",
         config=config,
         profile=prof,
         comment="lean-klone;kind=compile-server",
         use_ckpt=use_ckpt,
-        allow_requeue=False,
+        allow_requeue=allow_requeue,
+        signal_spec="B:TERM@60",
     )
     lines += _env_preamble(config, shell_dir)
     default_max_lsp = 6 if prof.mem_gb >= 96 else (4 if prof.mem_gb >= 48 else 2)
@@ -309,6 +321,14 @@ def render_job_script(
         'if [[ -n "${LAKE_CONFIG:-}" ]]; then SERVER_ARGS+=(--lake-config-file "$LAKE_CONFIG"); fi',
         'if [[ -n "${TRACE_JSONL:-}" ]]; then SERVER_ARGS+=(--trace-jsonl "$TRACE_JSONL"); fi',
         'if [[ -n "${TRACE_BLOB_DIR:-}" ]]; then SERVER_ARGS+=(--trace-blob-dir "$TRACE_BLOB_DIR"); fi',
+        'if [[ -n "${METRICS_JSONL:-}" ]]; then SERVER_ARGS+=(--metrics-jsonl "$METRICS_JSONL"); fi',
+    ]
+    if pointer_str is not None:
+        lines += [
+            f'POINTER_FILE="${{POINTER_FILE:-{pointer_str}}}"',
+            'if [[ -n "$POINTER_FILE" ]]; then SERVER_ARGS+=(--pointer-file "$POINTER_FILE"); fi',
+        ]
+    lines += [
         'TC_PACKS_DIR="${TOOLCHAIN_PACKS_DIR:-$LEAN_KLONE_ASSET_ROOT/packs/toolchains}"',
         'if [[ -d "$TC_PACKS_DIR" ]]; then SERVER_ARGS+=(--toolchain-packs-dir "$TC_PACKS_DIR"); fi',
         'echo "STARTING compile-server host=$(hostname) job=$JOB_ID layer=$LAYER_NAME toolchain=$V socket=$SOCKET_PATH $(date -u +%FT%TZ)"',
@@ -330,7 +350,7 @@ def render_job_script(
         '  --min-scratch-free-gb "${MIN_SCRATCH_FREE_GB:-1}" \\',
         '  --min-ensure-scratch-free-gb "${MIN_ENSURE_SCRATCH_FREE_GB:-25}" \\',
         '  --max-ensure-mem-pct "${MAX_ENSURE_MEM_PCT:-75}" \\',
-        '  --idle-timeout "${IDLE_TIMEOUT_S:-0}" 6>&- &',
+        '  --idle-timeout "${IDLE_TIMEOUT_S:-3600}" 6>&- &',
         'SRV_PID=$!',
         'wait "$SRV_PID"',
     ]
