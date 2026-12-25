@@ -612,6 +612,45 @@ class CompileServerClient:
             payload["busy_wait_s"] = busy_wait_s
         return self._request("POST", f"/v1/workspaces/{workspace_id}/analyze", payload)
 
+    def dependents(
+        self,
+        workspace_id: str,
+        files: Sequence[str],
+        *,
+        purge_artifacts: bool = False,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "files": list(files),
+            "purge_artifacts": bool(purge_artifacts),
+        }
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request("POST", f"/v1/workspaces/{workspace_id}/dependents", payload)
+
+    def axioms(
+        self,
+        workspace_id: str,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "module": module,
+            "declarations": list(declarations),
+            "timeout_s": timeout_s,
+        }
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/axioms",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
     def ensure_environment(
         self,
         *,
@@ -719,12 +758,15 @@ class CompileServerClient:
         old: bool = True,
         timeout_s: float | None = None,
         supersede: bool = False,
+        invalidate_dependents_of: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"targets": list(targets), "old": old, "supersede": supersede}
         if argv is not None:
             payload["argv"] = list(argv)
         if timeout_s is not None:
             payload["timeout_s"] = timeout_s
+        if invalidate_dependents_of is not None:
+            payload["invalidate_dependents_of"] = list(invalidate_dependents_of)
         return self._request("POST", f"/v1/workspaces/{workspace_id}/builds", payload)
 
     def get_build(self, build_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
@@ -1127,6 +1169,46 @@ class WorkClient:
             allow_resync=True,
         )
 
+    def dependents(
+        self,
+        files: Sequence[str | Path],
+        *,
+        purge_artifacts: bool = False,
+        auto_sync: bool = True,
+    ) -> dict[str, Any]:
+        rel_files = [resolve_project_file(self.context.project_dir, f) for f in files]
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.dependents(
+                self.context.workspace_id,
+                rel_files,
+                purge_artifacts=purge_artifacts,
+            ),
+            allow_resync=True,
+        )
+
+    def axioms(
+        self,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        auto_sync: bool = False,
+    ) -> dict[str, Any]:
+        norm_mod = resolve_build_target(self.context.project_dir, module)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.axioms(
+                self.context.workspace_id,
+                norm_mod,
+                declarations,
+                timeout_s=timeout_s,
+            ),
+            allow_resync=False,
+        )
+
     def promote_layer(self, *, name: str | None = None) -> dict[str, Any]:
         return self._call_with_retry(
             lambda: self.client.promote_layer(self.context.workspace_id, name=name),
@@ -1176,8 +1258,14 @@ class WorkClient:
         poll_interval_s: float = 0.3,
         on_log: Callable[[str], None] | None = None,
         auto_sync: bool = True,
+        invalidate_dependents_of: Sequence[str | Path] | None = None,
     ) -> dict[str, Any]:
         norm_targets = [resolve_build_target(self.context.project_dir, t) for t in targets]
+        norm_inv = (
+            [resolve_project_file(self.context.project_dir, f) for f in invalidate_dependents_of]
+            if invalidate_dependents_of is not None
+            else None
+        )
         if auto_sync:
             self.sync(cancel_active_builds=supersede)
         info = self._call_with_retry(
@@ -1187,6 +1275,7 @@ class WorkClient:
                 old=old,
                 timeout_s=timeout_s,
                 supersede=supersede,
+                invalidate_dependents_of=norm_inv,
             ),
             allow_resync=True,
         )

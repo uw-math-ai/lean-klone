@@ -559,6 +559,7 @@ def _cmd_work_goal(args: argparse.Namespace) -> int:
 def _cmd_work_build(args: argparse.Namespace) -> int:
     wc = _make_work_client(args)
     on_log = None if (args.json or args.no_wait) else (lambda chunk: sys.stderr.write(chunk))
+    inv_of = args.invalidate_dependents_of or None
     res = wc.build(
         args.targets,
         old=not args.no_old,
@@ -568,6 +569,7 @@ def _cmd_work_build(args: argparse.Namespace) -> int:
         poll_interval_s=args.poll_interval,
         on_log=on_log,
         auto_sync=not args.no_sync,
+        invalidate_dependents_of=inv_of,
     )
     if args.json:
         _print_json(res)
@@ -602,6 +604,60 @@ def _cmd_work_analyze(args: argparse.Namespace) -> int:
     )
     if res.get("recommended_build_targets"):
         print(f"recommended targets: {' '.join(res['recommended_build_targets'])}")
+    return 0
+
+
+def _cmd_work_dependents(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None and args.no_sync:
+        res = _make_client(args).dependents(
+            args.workspace,
+            args.files,
+            purge_artifacts=args.purge,
+        )
+    else:
+        wc = _make_work_client(args)
+        res = wc.dependents(
+            args.files,
+            purge_artifacts=args.purge,
+            auto_sync=not args.no_sync,
+        )
+    if args.json:
+        _print_json(res)
+        return 0
+    mods = res.get("affected_modules") or ()
+    purged = res.get("purged_artifacts") or ()
+    print(f"dependents {res.get('workspace_id')}: affected={len(mods)} purged_artifacts={len(purged)}")
+    for mod in mods:
+        print(f"  {mod}")
+    return 0
+
+
+def _cmd_work_axioms(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        res = _make_client(args).axioms(
+            args.workspace,
+            args.module,
+            args.declarations,
+            timeout_s=args.timeout,
+        )
+    else:
+        wc = _make_work_client(args)
+        res = wc.axioms(
+            args.module,
+            args.declarations,
+            timeout_s=args.timeout,
+            auto_sync=args.sync,
+        )
+    if args.json:
+        _print_json(res)
+        return 0
+    decls = res.get("declarations") or {}
+    for name, info in decls.items():
+        if not info.get("found"):
+            print(f"{name}: not found")
+        else:
+            axioms = info.get("axioms") or ()
+            print(f"{name}: {', '.join(axioms) if axioms else '(none)'}")
     return 0
 
 
@@ -945,6 +1001,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wbld = work_sub.add_parser("build", help="Auto-sync and run isolated Lake build for targets or `.lean` file paths.")
     _add_work_args(p_wbld)
     p_wbld.add_argument("targets", nargs="*", help="Lake target names (`Foo.Bar`) or `.lean` file paths (`Foo/Bar.lean`).")
+    p_wbld.add_argument(
+        "--invalidate-dependents-of",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Purge reverse-import closure of changed `.lean` file and append affected modules to build targets (repeatable).",
+    )
     p_wbld.add_argument("--no-sync", action="store_true", help="Skip automatic sync before building.")
     p_wbld.add_argument("--no-old", action="store_true", help="Run `lake build` instead of `lake --old build`.")
     p_wbld.add_argument("--no-supersede", action="store_true", help="Queue behind older builds instead of superseding them.")
@@ -958,6 +1021,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_wana.add_argument("files", nargs="*")
     p_wana.add_argument("--no-sync", action="store_true")
     p_wana.set_defaults(func=_cmd_work_analyze)
+
+    p_wdep = work_sub.add_parser("dependents", help="Compute transitive reverse-import closure for changed `.lean` files and optionally purge stale artifacts.")
+    _add_work_args(p_wdep)
+    p_wdep.add_argument("files", nargs="+", help="Changed or deleted `.lean` file paths.")
+    p_wdep.add_argument("--purge", "--purge-artifacts", dest="purge", action="store_true", help="Purge `.olean`/`.ilean`/IR artifacts for the reverse-import closure and close warm LSP files.")
+    p_wdep.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying dependents.")
+    p_wdep.set_defaults(func=_cmd_work_dependents)
+
+    p_wax = work_sub.add_parser("axioms", help="Inspect raw kernel axioms for declarations in a prebuilt module (read-only, policy-free).")
+    _add_work_args(p_wax)
+    p_wax.add_argument("module", help="Lean module name (`Mod.Foo`) or `.lean` file path.")
+    p_wax.add_argument("declarations", nargs="+", help="Qualified Lean declaration names to inspect.")
+    p_wax.add_argument("--timeout", type=float, default=60.0)
+    p_wax.add_argument("--sync", action="store_true", help="Sync project files before running kernel axiom inspection.")
+    p_wax.set_defaults(func=_cmd_work_axioms)
 
     p_wmat = work_sub.add_parser("materialize", help="Materialize missing upstream package `.olean`s for a workspace.")
     _add_work_args(p_wmat)

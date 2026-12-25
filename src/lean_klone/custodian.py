@@ -10,8 +10,9 @@ from collections import OrderedDict, deque
 import contextlib
 from dataclasses import dataclass, field
 import hashlib
+import heapq
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .lsp import LeanLspSession
-from .packs import lean_file_to_module
+from .packs import lean_file_to_module, project_source_roots
 from .store import ApiError, LayerSpec, utc_now
 from .validation import validate_positive_int
 
@@ -459,6 +460,145 @@ def extract_lean_imports(text: str) -> list[str]:
             continue
         break
     return imports
+
+
+def _normalize_closure_source_roots(
+    workspace_root: Path,
+    source_roots: Sequence[Path | PurePosixPath] | None,
+) -> tuple[PurePosixPath, ...]:
+    if source_roots is None:
+        return project_source_roots(workspace_root)
+    roots: list[PurePosixPath] = []
+    seen: set[PurePosixPath] = set()
+    for raw_root in source_roots:
+        if isinstance(raw_root, Path) and raw_root.is_absolute():
+            resolved = raw_root.resolve()
+            if resolved.is_relative_to(workspace_root):
+                rel_posix = resolved.relative_to(workspace_root).as_posix()
+                norm = PurePosixPath("." if not rel_posix else rel_posix)
+            else:
+                continue
+        else:
+            raw_str = raw_root.as_posix().strip()
+            norm = PurePosixPath("." if raw_str in ("", ".") else raw_str)
+            if norm.is_absolute() or ".." in norm.parts:
+                continue
+        if norm not in seen:
+            seen.add(norm)
+            roots.append(norm)
+    if PurePosixPath(".") not in seen:
+        roots.append(PurePosixPath("."))
+    return tuple(sorted(roots, key=lambda p: (0 if p == PurePosixPath(".") else len(p.parts)), reverse=True))
+
+
+def compute_reverse_import_closure(
+    workspace_root: Path,
+    changed_files: Sequence[str],
+    *,
+    source_roots: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Compute the transitive reverse-import closure of local Lean modules affected by `changed_files`.
+
+    Scans `.lean` files under `workspace_root` (excluding `.git` and `.lake`), extracts their
+    imports with `extract_lean_imports`, builds the module -> reverse-dependents adjacency
+    graph, and returns topologically/lexicographically ordered affected local modules and
+    relative `.lean` paths. Works for both modified files and deleted module files.
+    """
+    root = Path(workspace_root).resolve()
+    roots = _normalize_closure_source_roots(root, source_roots)
+
+    norm_changed: list[str] = []
+    seen_changed: set[str] = set()
+    for raw_path in changed_files:
+        rel = validate_workspace_relpath(raw_path)
+        if rel not in seen_changed:
+            seen_changed.add(rel)
+            norm_changed.append(rel)
+
+    mod_to_rel: dict[str, str] = {}
+    imports_by_mod: dict[str, tuple[str, ...]] = {}
+    rev_adj: dict[str, set[str]] = {}
+
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            cur = Path(dirpath)
+            if cur == root:
+                dirnames[:] = [
+                    d
+                    for d in sorted(dirnames)
+                    if d not in _FORBIDDEN_TOP_DIRS and not (cur / d).is_symlink()
+                ]
+            else:
+                dirnames[:] = [d for d in sorted(dirnames) if not (cur / d).is_symlink()]
+            for fname in sorted(filenames):
+                if not fname.endswith(".lean"):
+                    continue
+                fpath = cur / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                mod = lean_file_to_module(root, rel, source_roots=roots)
+                if not mod:
+                    continue
+                if mod not in mod_to_rel:
+                    mod_to_rel[mod] = rel
+                try:
+                    text = fpath.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                imps = tuple(extract_lean_imports(text))
+                imports_by_mod[mod] = imps
+                for imp in imps:
+                    rev_adj.setdefault(imp, set()).add(mod)
+
+    changed_modules: list[str] = []
+    seen_seed: set[str] = set()
+    for rel in norm_changed:
+        mod = lean_file_to_module(root, rel, source_roots=roots)
+        if mod and mod not in seen_seed:
+            seen_seed.add(mod)
+            changed_modules.append(mod)
+
+    visited: set[str] = set(changed_modules)
+    queue: deque[str] = deque(changed_modules)
+    while queue:
+        cur_mod = queue.popleft()
+        for dep in sorted(rev_adj.get(cur_mod, ())):
+            if dep not in visited:
+                visited.add(dep)
+                queue.append(dep)
+
+    local_closure = {m for m in visited if m in mod_to_rel}
+    in_degree: dict[str, int] = {m: 0 for m in local_closure}
+    fwd_edges: dict[str, list[str]] = {m: [] for m in local_closure}
+    for m in local_closure:
+        for imp in imports_by_mod.get(m, ()):
+            if imp in local_closure and imp != m:
+                in_degree[m] += 1
+                fwd_edges[imp].append(m)
+
+    heap = [m for m, deg in in_degree.items() if deg == 0]
+    heapq.heapify(heap)
+    ordered_modules: list[str] = []
+    while heap:
+        u = heapq.heappop(heap)
+        ordered_modules.append(u)
+        for v in fwd_edges.get(u, ()):
+            in_degree[v] -= 1
+            if in_degree[v] == 0:
+                heapq.heappush(heap, v)
+
+    if len(ordered_modules) < len(local_closure):
+        remaining = sorted(local_closure - set(ordered_modules))
+        ordered_modules.extend(remaining)
+
+    affected_files = [mod_to_rel[m] for m in ordered_modules]
+    return {
+        "changed_files": norm_changed,
+        "changed_modules": changed_modules,
+        "affected_modules": ordered_modules,
+        "affected_files": affected_files,
+    }
 
 
 def manifest_digest(manifest: Mapping[str, str]) -> str:

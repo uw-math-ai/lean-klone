@@ -37,11 +37,12 @@ from lean_klone.runtime import HostResourceLimits
 from lean_klone.custodian import (
     allocate_server_cpu_slices,
     classify_worker_failure,
+    compute_reverse_import_closure,
     extract_lean_imports,
     purge_module_artifacts,
 )
 from lean_klone.http_api import CompileHttpServer
-from lean_klone.server import CompileServerEngine, ServerConfig
+from lean_klone.server import CompileServerEngine, ServerConfig, parse_axioms_output, render_axioms_driver
 from lean_klone.store import (
     LazyLayerSpec,
     TrustedBaseLayer,
@@ -2365,6 +2366,501 @@ while True:
             finally:
                 srv_full.close()
                 t_full.join(timeout=5.0)
+
+    def test_compute_reverse_import_closure_chains_diamonds_deleted_and_srcdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "Mod").mkdir()
+            (ws / "Mod" / "A.lean").write_text("module\ndef a := 1\n", encoding="utf-8")
+            (ws / "Mod" / "B.lean").write_text("module\npublic import Mod.A\ndef b := a\n", encoding="utf-8")
+            (ws / "Mod" / "C.lean").write_text("import Mod.B\ndef c := b\n", encoding="utf-8")
+            (ws / "Mod" / "D.lean").write_text("def d := 99\n", encoding="utf-8")
+            # Excluded directories must never enter the graph.
+            (ws / ".lake" / "packages" / "dep").mkdir(parents=True)
+            (ws / ".lake" / "packages" / "dep" / "Dep.lean").write_text("import Mod.A\n", encoding="utf-8")
+
+            # 1. Multi-hop chain A -> B -> C (unrelated D excluded).
+            res_chain = compute_reverse_import_closure(ws, ["Mod/A.lean"])
+            self.assertEqual(res_chain["changed_files"], ["Mod/A.lean"])
+            self.assertEqual(res_chain["changed_modules"], ["Mod.A"])
+            self.assertEqual(res_chain["affected_modules"], ["Mod.A", "Mod.B", "Mod.C"])
+            self.assertEqual(res_chain["affected_files"], ["Mod/A.lean", "Mod/B.lean", "Mod/C.lean"])
+
+            # 2. Diamond graph: A -> B, A -> C2, B & C2 -> E (topological + lexicographical order).
+            (ws / "Mod" / "C2.lean").write_text("import Mod.A\ndef c2 := a\n", encoding="utf-8")
+            (ws / "Mod" / "E.lean").write_text("import Mod.C2\nimport Mod.B\ndef e := b + c2\n", encoding="utf-8")
+            res_diamond = compute_reverse_import_closure(ws, ["Mod/A.lean"])
+            mods = res_diamond["affected_modules"]
+            self.assertEqual(mods[0], "Mod.A")
+            self.assertNotIn("Mod.D", mods)
+            self.assertLess(mods.index("Mod.A"), mods.index("Mod.B"))
+            self.assertLess(mods.index("Mod.A"), mods.index("Mod.C2"))
+            self.assertLess(mods.index("Mod.B"), mods.index("Mod.C"))
+            self.assertLess(mods.index("Mod.B"), mods.index("Mod.E"))
+            self.assertLess(mods.index("Mod.C2"), mods.index("Mod.E"))
+            # Lexicographic tie-breaking: B comes before C2.
+            self.assertLess(mods.index("Mod.B"), mods.index("Mod.C2"))
+
+            # 3. Deleted module file: Mod/A.lean removed from disk still discovers downstream B, C, C2, E.
+            (ws / "Mod" / "A.lean").unlink()
+            res_del = compute_reverse_import_closure(ws, ["Mod/A.lean"])
+            self.assertEqual(res_del["changed_modules"], ["Mod.A"])
+            self.assertNotIn("Mod.A", res_del["affected_modules"])
+            self.assertEqual(res_del["affected_modules"], ["Mod.B", "Mod.C", "Mod.C2", "Mod.E"])
+            self.assertEqual(
+                res_del["affected_files"],
+                [f"{m.replace('.', '/')}.lean" for m in res_del["affected_modules"]],
+            )
+
+            # 4. Custom source_roots (`src/`) resolves module names cleanly.
+            ws_src = Path(td) / "with-srcdir"
+            (ws_src / "src" / "Pkg").mkdir(parents=True)
+            (ws_src / "src" / "Pkg" / "Base.lean").write_text("def x := 1\n", encoding="utf-8")
+            (ws_src / "src" / "Pkg" / "Top.lean").write_text("import Pkg.Base\ndef y := x\n", encoding="utf-8")
+            res_src = compute_reverse_import_closure(
+                ws_src,
+                ["src/Pkg/Base.lean"],
+                source_roots=[Path("src")],
+            )
+            self.assertEqual(res_src["affected_modules"], ["Pkg.Base", "Pkg.Top"])
+            self.assertEqual(res_src["affected_files"], ["src/Pkg/Base.lean", "src/Pkg/Top.lean"])
+
+    def test_sync_workspace_purges_deleted_base_layer_ghost_oleans(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            # Pre-populate base-layer compiled artifacts for UWCommons.Base.
+            base_lib = layer_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons"
+            base_ir = layer_dir / ".lake" / "build" / "ir" / "UWCommons"
+            (base_lib / "Base.olean").write_bytes(b"base-olean")
+            (base_lib / "Base.olean.private").write_bytes(b"base-priv")
+            (base_lib / "Base.ilean").write_bytes(b"base-ilean")
+            (base_ir / "Base.c").write_bytes(b"base-c")
+
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+
+                # Case A: Full sync omitting base-layer UWCommons/Base.lean purges inherited ghost .oleans.
+                co_full = root / "co-full"
+                (co_full / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co_full / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co_full / "UWCommons" / "Work.lean").write_text("module\ntheorem w : True := trivial\n", encoding="utf-8")
+
+                res_full = cli.sync("ws-full-ghost", co_full, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(res_full["applied"])
+                self.assertIn(".lake/build/lib/lean/UWCommons/Base.olean", res_full["purged_artifacts"])
+                ws_full_dir = work_root / "workspaces" / "ws-full-ghost"
+                self.assertFalse((ws_full_dir / ".lake/build/lib/lean/UWCommons/Base.olean").exists())
+                self.assertFalse((ws_full_dir / ".lake/build/lib/lean/UWCommons/Base.olean.private").exists())
+                self.assertFalse((ws_full_dir / ".lake/build/ir/UWCommons/Base.c").exists())
+
+                # Case B: Base-layer file exists on disk in workspace (untracked in rec.files) and is deleted
+                # via delta sync `deleted_files` -> must unlink file AND purge ghost .oleans!
+                res_seed = cli.sync("ws-delta-ghost", co_full, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(res_seed["applied"])
+                ws_delta_dir = work_root / "workspaces" / "ws-delta-ghost"
+                # Simulate a base-layer file present on disk + compiled .olean while NOT in rec.files.
+                base_on_disk = ws_delta_dir / "UWCommons" / "Base.lean"
+                base_on_disk.write_text("module\ntheorem base_thm : True := trivial\n", encoding="utf-8")
+                delta_olean = ws_delta_dir / ".lake/build/lib/lean/UWCommons/Base.olean"
+                delta_olean.parent.mkdir(parents=True, exist_ok=True)
+                delta_olean.write_bytes(b"ghost-base-olean")
+
+                res_delta = cli._request(
+                    "POST",
+                    "/v1/workspaces/ws-delta-ghost/sync",
+                    {
+                        "toolchain": "v4.36.0",
+                        "base_layer": "uwc-base",
+                        "base_manifest_sha256": res_seed["manifest_sha256"],
+                        "delta_manifest": {},
+                        "deleted_files": ["UWCommons/Base.lean"],
+                    },
+                )
+                self.assertTrue(res_delta["applied"])
+                self.assertTrue(res_delta["delta_applied"])
+                self.assertIn("UWCommons/Base.lean", res_delta["deleted"])
+                self.assertIn(".lake/build/lib/lean/UWCommons/Base.olean", res_delta["purged_artifacts"])
+                self.assertFalse(base_on_disk.exists())
+                self.assertFalse(delta_olean.exists())
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_dependents_endpoint_purge_and_build_invalidate_dependents_of(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            ev_log = root / "lsp_events.jsonl"
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "Mod").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "Mod" / "A.lean").write_text("module\ndef a := 1\n", encoding="utf-8")
+                (proj / "Mod" / "B.lean").write_text("module\npublic import Mod.A\ndef b := a\n", encoding="utf-8")
+                (proj / "Mod" / "C.lean").write_text("import Mod.B\ndef c := b\n", encoding="utf-8")
+                (proj / "Mod" / "D.lean").write_text("def d := 0\n", encoding="utf-8")
+
+                cli.sync("ws-dep", proj, toolchain="v4.36.0", base_layer="uwc-base")
+                ws_dir = work_root / "workspaces" / "ws-dep"
+
+                def _seed_oleans() -> dict[str, Path]:
+                    lib = ws_dir / ".lake" / "build" / "lib" / "lean" / "Mod"
+                    lib.mkdir(parents=True, exist_ok=True)
+                    paths = {}
+                    for name in ("A", "B", "C", "D"):
+                        p = lib / f"{name}.olean"
+                        p.write_bytes(f"olean-{name}".encode("utf-8"))
+                        paths[name] = p
+                    return paths
+
+                oleans = _seed_oleans()
+                # Warm LSP session with Mod/C.lean open.
+                self.assertTrue(cli.check("ws-dep", ["Mod/C.lean"])["ok"])
+                entry = srv.engine._lsp_pool._entries.get("ws-dep")
+                self.assertIsNotNone(entry)
+                self.assertEqual(len(entry.session._versions), 1)
+
+                # 1. Read-only dependents query (`purge_artifacts=False`) leaves artifacts & LSP untouched.
+                dep_ro = cli.dependents("ws-dep", ["Mod/A.lean"], purge_artifacts=False)
+                self.assertTrue(dep_ro["ok"])
+                self.assertEqual(dep_ro["workspace_id"], "ws-dep")
+                self.assertEqual(dep_ro["changed_files"], ["Mod/A.lean"])
+                self.assertEqual(dep_ro["affected_modules"], ["Mod.A", "Mod.B", "Mod.C"])
+                self.assertEqual(dep_ro["affected_files"], ["Mod/A.lean", "Mod/B.lean", "Mod/C.lean"])
+                self.assertEqual(dep_ro["purged_artifacts"], [])
+                for p in oleans.values():
+                    self.assertTrue(p.exists())
+                self.assertEqual(len(entry.session._versions), 1)
+
+                # 2. `purge_artifacts=True` purges A/B/C .oleans (keeps D) and closes open LSP docs!
+                dep_purge = cli.dependents("ws-dep", ["Mod/A.lean"], purge_artifacts=True)
+                self.assertTrue(dep_purge["ok"])
+                self.assertEqual(dep_purge["affected_modules"], ["Mod.A", "Mod.B", "Mod.C"])
+                self.assertEqual(
+                    sorted(dep_purge["purged_artifacts"]),
+                    [
+                        ".lake/build/lib/lean/Mod/A.olean",
+                        ".lake/build/lib/lean/Mod/B.olean",
+                        ".lake/build/lib/lean/Mod/C.olean",
+                    ],
+                )
+                self.assertFalse(oleans["A"].exists())
+                self.assertFalse(oleans["B"].exists())
+                self.assertFalse(oleans["C"].exists())
+                self.assertTrue(oleans["D"].exists())
+                self.assertEqual(len(entry.session._versions), 0)
+
+                # 3. `submit_build(..., invalidate_dependents_of=["Mod/A.lean"])` purges closure and
+                # appends affected modules to build targets automatically!
+                oleans2 = _seed_oleans()
+                self.assertTrue(cli.check("ws-dep", ["Mod/B.lean"])["ok"])
+                self.assertEqual(len(entry.session._versions), 1)
+
+                bld = cli.submit_build(
+                    "ws-dep",
+                    targets=["Mod.D"],
+                    invalidate_dependents_of=["Mod/A.lean"],
+                )
+                self.assertEqual(bld["targets"], ["Mod.D", "Mod.A", "Mod.B", "Mod.C"])
+                self.assertEqual(
+                    bld["argv"],
+                    ["lake", "--old", "build", "--no-ansi", "Mod.D", "Mod.A", "Mod.B", "Mod.C"],
+                )
+                self.assertFalse(oleans2["A"].exists())
+                self.assertFalse(oleans2["B"].exists())
+                self.assertFalse(oleans2["C"].exists())
+                self.assertTrue(oleans2["D"].exists())
+                self.assertEqual(len(entry.session._versions), 0)
+
+                done = cli.wait_build(bld["build_id"], poll_interval_s=0.05)
+                self.assertEqual(done["state"], "succeeded")
+                self.assertIn("lake --old build --no-ansi Mod.D Mod.A Mod.B Mod.C", done["log"])
+
+                # 4. CLI `lean-klone work dependents --json` end-to-end.
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc = cli_main(
+                        [
+                            "work",
+                            "dependents",
+                            "--socket",
+                            str(sock),
+                            "--project",
+                            str(proj),
+                            "--workspace",
+                            "ws-dep",
+                            "--no-sync",
+                            "--json",
+                            "Mod/A.lean",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cli_dep = json.loads(out_buf.getvalue())
+                self.assertEqual(cli_dep["affected_modules"], ["Mod.A", "Mod.B", "Mod.C"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_axioms_endpoint_validation_driver_isolation_and_policy_free_facts(self) -> None:
+        # 1. Pure driver generation & validation tests.
+        driver = render_axioms_driver("Mod.Foo", ["Mod.Foo.thm", "Mod.Foo.thm'", "Mod.Foo.missing"])
+        self.assertIn("import Lean\n", driver)
+        self.assertNotIn("import Mod.Foo", driver)
+        self.assertIn("Lean.importModules #[{ module := modName }] {} 0 (loadExts := false)", driver)
+        self.assertIn("Lean.collectAxioms", driver)
+        self.assertIn('lkNameOfParts ["Mod", "Foo"]', driver)
+        self.assertIn('lkNameOfParts ["Mod", "Foo", "thm\'"]', driver)
+
+        for bad_mod in (
+            "",
+            "Mod Foo",
+            'Mod.Foo"; #eval 1',
+            "Mod.Foo\nimport Evil",
+            "Mod..Foo",
+            ".Mod.Foo",
+            "123Bad",
+            "Mod.Foo;id",
+        ):
+            with self.assertRaises(Exception):
+                render_axioms_driver(bad_mod, ["foo"])
+
+        for bad_decl in (
+            "",
+            "foo bar",
+            'foo"; IO.println "pwn',
+            "foo\n#eval 1",
+            "foo$(id)",
+            "foo`bar",
+            "foo\\bar",
+            "foo;bar",
+            ".foo",
+            "foo.",
+            "foo..bar",
+        ):
+            with self.assertRaises(Exception):
+                render_axioms_driver("Mod.Foo", [bad_decl])
+
+        # 2. End-to-end via fake inbox verifying --isolated, INBOX_RW_LAKE=0, lake env lean --stdin,
+        # and policy-free raw kernel facts (sorryAx, propext, Classical.choice, Lean.ofReduceBool, missing).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            capture_json = root / "captured_inbox.json"
+            fake_inbox = root / "fake-axioms-inbox"
+            fake_inbox.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "stdin_text = sys.stdin.read()\n"
+                f"pathlib.Path({str(capture_json)!r}).write_text(json.dumps({{\n"
+                "  'argv': sys.argv[1:],\n"
+                "  'rw_lake': os.environ.get('INBOX_RW_LAKE'),\n"
+                "  'stdin': stdin_text,\n"
+                "}), encoding='utf-8')\n"
+                "if 'FAIL_MOD' in stdin_text:\n"
+                "  sys.stderr.write('unknown module FAIL_MOD\\n')\n"
+                "  sys.exit(1)\n"
+                "print('warning: harmless lake banner line')\n"
+                "rows = [\n"
+                "  {'name': 'Mod.Foo.sorry_thm', 'found': True, 'axioms': ['propext', 'sorryAx', 'Classical.choice']},\n"
+                "  {'name': 'Mod.Foo.native_thm', 'found': True, 'axioms': ['Lean.ofReduceBool', 'propext']},\n"
+                "  {'name': 'Mod.Foo.pure_thm', 'found': True, 'axioms': []},\n"
+                "  {'name': 'Mod.Foo.absent_thm', 'found': False, 'axioms': []},\n"
+                "]\n"
+                "for r in rows:\n"
+                "  print('LK_AXIOMS_JSON:' + json.dumps(r))\n",
+                encoding="utf-8",
+            )
+            fake_inbox.chmod(fake_inbox.stat().st_mode | stat.S_IXUSR)
+
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "Mod").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "Mod" / "Foo.lean").write_text("module\ntheorem pure_thm : True := trivial\n", encoding="utf-8")
+                cli.sync("ws-ax", proj, toolchain="v4.36.0", base_layer="uwc-base")
+
+                # Reject injection attempts via HTTP with 400 invalid_request.
+                with self.assertRaises(ClientApiError) as bad_mod_ctx:
+                    cli.axioms("ws-ax", "Mod.Foo; #eval 1", ["Mod.Foo.pure_thm"])
+                self.assertEqual(bad_mod_ctx.exception.status, 400)
+                self.assertEqual(bad_mod_ctx.exception.code, "invalid_request")
+
+                with self.assertRaises(ClientApiError) as bad_decl_ctx:
+                    cli.axioms("ws-ax", "Mod.Foo", ['foo"; IO.println "pwn'])
+                self.assertEqual(bad_decl_ctx.exception.status, 400)
+                self.assertEqual(bad_decl_ctx.exception.code, "invalid_request")
+
+                with self.assertRaises(ClientApiError) as empty_decl_ctx:
+                    cli.axioms("ws-ax", "Mod.Foo", [])
+                self.assertEqual(empty_decl_ctx.exception.status, 400)
+                self.assertEqual(empty_decl_ctx.exception.code, "invalid_request")
+
+                # Valid inspection returns raw policy-free kernel facts.
+                decls = [
+                    "Mod.Foo.sorry_thm",
+                    "Mod.Foo.native_thm",
+                    "Mod.Foo.pure_thm",
+                    "Mod.Foo.absent_thm",
+                ]
+                res = cli.axioms("ws-ax", "Mod.Foo", decls)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["module"], "Mod.Foo")
+                # Policy-free: no grading/whitelist verdict fields!
+                for forbidden_key in ("passed", "valid", "has_sorry", "allowed_axioms", "disallowed_axioms"):
+                    self.assertNotIn(forbidden_key, res)
+                self.assertEqual(
+                    res["declarations"]["Mod.Foo.sorry_thm"],
+                    {"found": True, "axioms": ["Classical.choice", "propext", "sorryAx"]},
+                )
+                self.assertEqual(
+                    res["declarations"]["Mod.Foo.native_thm"],
+                    {"found": True, "axioms": ["Lean.ofReduceBool", "propext"]},
+                )
+                self.assertEqual(
+                    res["declarations"]["Mod.Foo.pure_thm"],
+                    {"found": True, "axioms": []},
+                )
+                self.assertEqual(
+                    res["declarations"]["Mod.Foo.absent_thm"],
+                    {"found": False, "axioms": []},
+                )
+
+                # Verify isolated read-only inbox invocation & loadExts := false driver on stdin!
+                captured = json.loads(capture_json.read_text(encoding="utf-8"))
+                self.assertEqual(captured["rw_lake"], "0")
+                self.assertEqual(captured["argv"][0], "--isolated")
+                self.assertEqual(captured["argv"][2:], ["lake", "env", "lean", "--stdin"])
+                self.assertIn("(loadExts := false)", captured["stdin"])
+                self.assertNotIn("import Mod.Foo", captured["stdin"])
+
+                # Non-zero exit code surfaces structured 502 axioms_inspection_failed.
+                with self.assertRaises(ClientApiError) as fail_ctx:
+                    cli.axioms("ws-ax", "FAIL_MOD", ["Mod.Foo.pure_thm"])
+                self.assertEqual(fail_ctx.exception.status, 502)
+                self.assertEqual(fail_ctx.exception.code, "axioms_inspection_failed")
+
+                # CLI `lean-klone work axioms --json` end-to-end.
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc = cli_main(
+                        [
+                            "work",
+                            "axioms",
+                            "--socket",
+                            str(sock),
+                            "--workspace",
+                            "ws-ax",
+                            "--json",
+                            "Mod.Foo",
+                            "Mod.Foo.sorry_thm",
+                            "Mod.Foo.absent_thm",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cli_ax = json.loads(out_buf.getvalue())
+                self.assertTrue(cli_ax["ok"])
+                self.assertEqual(cli_ax["declarations"]["Mod.Foo.absent_thm"]["found"], False)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+        # 3. Injectable `axioms_runner` hook works without external inbox/lake.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            seen_drivers: list[str] = []
+
+            def _fake_runner(ws_path: Path, driver_src: str, lean_home: Path, timeout_s: float, cpus: tuple[int, ...]):
+                seen_drivers.append(driver_src)
+                line = 'LK_AXIOMS_JSON:{"name": "foo", "found": true, "axioms": ["propext"]}\n'
+                return 0, line, ""
+
+            work_root = root / "srv-hook"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=work_root / "api.sock",
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                isolated=False,
+                cpus=(0,),
+            )
+            eng = CompileServerEngine(cfg, axioms_runner=_fake_runner)
+            try:
+                eng.sync_workspace(
+                    "ws-hook",
+                    toolchain="v4.36.0",
+                    base_layer="uwc-base",
+                    manifest={},
+                )
+                out = eng.inspect_axioms("ws-hook", "UWCommons.Base", ["foo"])
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["declarations"], {"foo": {"found": True, "axioms": ["propext"]}})
+                self.assertEqual(len(seen_drivers), 1)
+                self.assertIn("(loadExts := false)", seen_drivers[0])
+            finally:
+                eng.shutdown()
 
 
 if __name__ == "__main__":

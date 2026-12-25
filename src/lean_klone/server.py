@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 import uuid
 
 from .custodian import (
+    _MODULE_LIB_SUFFIXES,
     BuildJobInfo,
     ServerHealth,
     SyncResult,
@@ -48,6 +49,7 @@ from .custodian import (
     allocate_server_cpu_slices,
     assert_within_workspace,
     classify_worker_failure,
+    compute_reverse_import_closure,
     extract_lean_imports,
     file_uses_module_system,
     manifest_digest,
@@ -121,7 +123,121 @@ TRACE_INLINE_MANIFEST_MAX_FILES = 500
 _GIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _ALLOWED_BUILD_BINARIES = frozenset({"lake", "lean"})
 _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*$")
+_LEAN_DECL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
+_AXIOMS_JSON_PREFIX = "LK_AXIOMS_JSON:"
 _LAZY_LAYER_OK_SENTINEL = ".lk-layer.ok"
+
+
+def render_axioms_driver(module: str, declarations: Sequence[str]) -> str:
+    """Render a minimal Lean 4 driver that inspects kernel axioms via `importModules (loadExts := false)`.
+
+    Imports only `Lean` (never candidate modules directly) so candidate macros, notations,
+    and initializers are never executed during inspection.
+    """
+    if not isinstance(module, str) or not _LEAN_MODULE_RE.fullmatch(module):
+        raise ApiError(400, "invalid_request", f"invalid Lean module name: {module!r}")
+    if isinstance(declarations, (str, bytes)) or not isinstance(declarations, Sequence) or not declarations:
+        raise ApiError(400, "invalid_request", "declarations must be a non-empty list of Lean declaration names")
+    norm_decls: list[str] = []
+    seen: set[str] = set()
+    for decl in declarations:
+        if not isinstance(decl, str) or not _LEAN_DECL_RE.fullmatch(decl):
+            raise ApiError(400, "invalid_request", f"invalid Lean declaration name: {decl!r}")
+        if decl not in seen:
+            seen.add(decl)
+            norm_decls.append(decl)
+
+    def _lean_str_list(qualified: str) -> str:
+        return "[" + ", ".join(json.dumps(seg) for seg in qualified.split(".")) + "]"
+
+    mod_expr = f"lkNameOfParts {_lean_str_list(module)}"
+    target_lines = ",\n    ".join(f"lkNameOfParts {_lean_str_list(d)}" for d in norm_decls)
+    return (
+        "import Lean\n\n"
+        "open Lean\n\n"
+        "private def lkNameOfParts (parts : List String) : Name :=\n"
+        "  parts.foldl Name.mkStr Name.anonymous\n\n"
+        "private def lkInspectAxioms : IO Unit := do\n"
+        "  initSearchPath (← findSysroot)\n"
+        f"  let modName := {mod_expr}\n"
+        "  let env ← Lean.importModules #[{ module := modName }] {} 0 (loadExts := false)\n"
+        '  let coreCtx : Core.Context := { fileName := "<axioms>", fileMap := FileMap.ofString "" }\n'
+        "  let coreState : Core.State := { env := env }\n"
+        "  let targets : List Name := [\n"
+        f"    {target_lines}\n"
+        "  ]\n"
+        "  for decl in targets do\n"
+        "    if env.contains decl then\n"
+        "      let (axioms, _) ← (Lean.collectAxioms decl).toIO coreCtx coreState\n"
+        "      let obj := Json.mkObj [\n"
+        '        ("name", Json.str decl.toString),\n'
+        '        ("found", Json.bool true),\n'
+        '        ("axioms", Json.arr (axioms.map (fun n => Json.str n.toString)))\n'
+        "      ]\n"
+        f'      IO.println ({json.dumps(_AXIOMS_JSON_PREFIX)} ++ obj.compress)\n'
+        "    else\n"
+        "      let obj := Json.mkObj [\n"
+        '        ("name", Json.str decl.toString),\n'
+        '        ("found", Json.bool false),\n'
+        '        ("axioms", Json.arr #[])\n'
+        "      ]\n"
+        f'      IO.println ({json.dumps(_AXIOMS_JSON_PREFIX)} ++ obj.compress)\n\n'
+        "#eval lkInspectAxioms\n"
+    )
+
+
+def parse_axioms_output(stdout: str, requested_declarations: Sequence[str], *, module: str) -> dict[str, dict[str, Any]]:
+    """Parse sentinel-delimited JSON lines emitted by `render_axioms_driver`."""
+    parsed: dict[str, dict[str, Any]] = {}
+    for raw_line in stdout.splitlines():
+        if not raw_line.startswith(_AXIOMS_JSON_PREFIX):
+            continue
+        payload_txt = raw_line[len(_AXIOMS_JSON_PREFIX) :]
+        try:
+            obj = json.loads(payload_txt)
+        except json.JSONDecodeError as exc:
+            raise ApiError(
+                502,
+                "axioms_inspection_failed",
+                f"malformed JSON line in axiom inspection output for {module}: {exc}",
+                details={"module": module, "line": raw_line[:500]},
+            ) from exc
+        if not isinstance(obj, Mapping):
+            raise ApiError(
+                502,
+                "axioms_inspection_failed",
+                f"expected JSON object in axiom inspection output for {module}",
+                details={"module": module, "line": raw_line[:500]},
+            )
+        name = obj.get("name")
+        found = obj.get("found")
+        axioms = obj.get("axioms")
+        if (
+            not isinstance(name, str)
+            or not isinstance(found, bool)
+            or not isinstance(axioms, list)
+            or not all(isinstance(a, str) for a in axioms)
+        ):
+            raise ApiError(
+                502,
+                "axioms_inspection_failed",
+                f"invalid schema in axiom inspection output for {module}",
+                details={"module": module, "line": raw_line[:500]},
+            )
+        parsed[name] = {
+            "found": found,
+            "axioms": sorted(set(axioms)),
+        }
+
+    missing = [d for d in requested_declarations if d not in parsed]
+    if missing:
+        raise ApiError(
+            502,
+            "axioms_inspection_failed",
+            f"axiom inspection output for {module} missing declarations: {', '.join(missing[:10])}",
+            details={"module": module, "missing_declarations": missing, "stdout": stdout[-2000:]},
+        )
+    return {d: parsed[d] for d in requested_declarations}
 
 
 @dataclass(frozen=True)
@@ -263,6 +379,7 @@ class CompileServerEngine:
         limits_reader: Callable[[], HostResourceLimits] | None = None,
         session_pss_reader: Callable[[str, LeanLspSession], int] | None = None,
         env_builder: Callable[[Path, str, Sequence[Mapping[str, str]], Path, bool], None] | None = None,
+        axioms_runner: Callable[[Path, str, Path, float, tuple[int, ...]], tuple[int, str, str]] | None = None,
         on_drain: Callable[[], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
@@ -323,6 +440,7 @@ class CompileServerEngine:
         self._memory_reader = memory_reader
         self._limits_reader = limits_reader
         self._env_builder = env_builder
+        self._axioms_runner = axioms_runner
         self._on_drain = on_drain
         self._on_shutdown = on_shutdown
         self._memory_soft_limit_bytes: int | None = (
@@ -1287,34 +1405,80 @@ class CompileServerEngine:
                     metadata_changed = True
 
             desired = set(normalized_manifest.keys())
-            delete_candidates = normalized_deleted if is_delta else sorted(list(cur_files.keys()))
-            for rel in delete_candidates:
-                if rel in PROTECTED_METADATA_FILES or rel in desired or rel not in cur_files:
-                    continue
-                target = rec.path / rel
-                assert_within_workspace(rec.path, target)
-                target.unlink(missing_ok=True)
-                del cur_files[rel]
-                deleted_paths.append(rel)
-                purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
-                watched_changes.append((rel, WATCHED_FILE_DELETED))
+            if is_delta:
+                for rel in normalized_deleted:
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    was_tracked = rel in cur_files
+                    existed_on_disk = target.is_file() or target.is_symlink()
+                    if existed_on_disk:
+                        target.unlink(missing_ok=True)
+                    if was_tracked:
+                        del cur_files[rel]
+                    purged = purge_module_artifacts(rec.path, rel)
+                    if was_tracked or existed_on_disk or purged:
+                        deleted_paths.append(rel)
+                        purged_artifacts.extend(purged)
+                        watched_changes.append((rel, WATCHED_FILE_DELETED))
+            else:
+                for rel in sorted(list(cur_files.keys())):
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    target.unlink(missing_ok=True)
+                    del cur_files[rel]
+                    deleted_paths.append(rel)
+                    purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
+                    watched_changes.append((rel, WATCHED_FILE_DELETED))
 
-            # When recovering from a dirty/interrupted prior sync, also remove any untracked
-            # workspace files left behind on disk outside `.lake`/`.git`/protected metadata.
-            if was_dirty and not is_delta:
+                # Remove any untracked workspace files on disk outside `.git`/`.lake`/protected
+                # metadata (including base-layer files omitted from a full manifest or dirty leftovers)
+                # and purge their module artifacts.
                 for dirpath, dirnames, filenames in os.walk(rec.path):
                     cur_dir = Path(dirpath)
                     if cur_dir == rec.path:
-                        dirnames[:] = [dn for dn in dirnames if dn not in (".git", ".lake")]
-                    for fname in filenames:
+                        dirnames[:] = [dn for dn in sorted(dirnames) if dn not in (".git", ".lake")]
+                    else:
+                        dirnames[:] = sorted(dirnames)
+                    for fname in sorted(filenames):
                         fpath = cur_dir / fname
                         rel_disk = fpath.relative_to(rec.path).as_posix()
                         if rel_disk in desired or rel_disk in PROTECTED_METADATA_FILES:
                             continue
+                        assert_within_workspace(rec.path, fpath)
                         fpath.unlink(missing_ok=True)
                         deleted_paths.append(rel_disk)
                         purged_artifacts.extend(purge_module_artifacts(rec.path, rel_disk))
                         watched_changes.append((rel_disk, WATCHED_FILE_DELETED))
+
+                # Also purge ghost root-package `.olean`/`.ilean` artifacts inherited from the base
+                # layer whose corresponding `.lean` module is absent from the full manifest.
+                lib_base = rec.path / ".lake" / "build" / "lib" / "lean"
+                if lib_base.is_dir():
+                    ws_roots = project_source_roots(rec.path)
+                    desired_modules = {
+                        mod
+                        for rel in desired
+                        if rel.endswith(".lean")
+                        and (mod := lean_file_to_module(rec.path, rel, source_roots=ws_roots)) is not None
+                    }
+                    ghost_stems: set[str] = set()
+                    sorted_suffixes = sorted(_MODULE_LIB_SUFFIXES, key=len, reverse=True)
+                    for dirpath, _, filenames in os.walk(lib_base):
+                        cur_dir = Path(dirpath)
+                        for fname in filenames:
+                            rel_art = (cur_dir / fname).relative_to(lib_base).as_posix()
+                            for suf in sorted_suffixes:
+                                if rel_art.endswith(suf):
+                                    stem = rel_art[: -len(suf)]
+                                    if stem and stem.replace("/", ".") not in desired_modules:
+                                        ghost_stems.add(stem)
+                                    break
+                    for stem in sorted(ghost_stems):
+                        purged_artifacts.extend(purge_module_artifacts(rec.path, f"{stem}.lean"))
 
             for d in normalized_keep_dirs:
                 dir_path = rec.path / d
@@ -2408,6 +2572,203 @@ class CompileServerEngine:
             old = self._builds.pop(victim_id)
             old.log_path.unlink(missing_ok=True)
 
+    def _purge_reverse_import_closure_locked(
+        self,
+        rec: WorkspaceCustodian,
+        changed_files: Sequence[str],
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Compute reverse-import closure under `rec.fs_lock`, purge artifacts, and close warm LSP files."""
+        closure = compute_reverse_import_closure(rec.path, changed_files)
+        purge_targets: list[str] = []
+        seen_targets: set[str] = set()
+        for rel in (*closure["changed_files"], *closure["affected_files"]):
+            if rel not in seen_targets:
+                seen_targets.add(rel)
+                purge_targets.append(rel)
+        purged_artifacts: list[str] = []
+        for rel in purge_targets:
+            purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
+        watched = [
+            (rel, WATCHED_FILE_CHANGED if (rec.path / rel).is_file() else WATCHED_FILE_DELETED)
+            for rel in purge_targets
+        ]
+        if purged_artifacts or watched:
+            self._lsp_pool.notify_if_warm(rec.workspace_id, watched, close_open_files=True)
+        return closure, purged_artifacts
+
+    def query_dependents(
+        self,
+        workspace_id: str,
+        files: Sequence[str],
+        *,
+        purge_artifacts: bool = False,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Compute transitive reverse-import closure for `files`, optionally purging `.olean` artifacts."""
+        self._require_not_draining()
+        self._touch_activity()
+        if isinstance(files, (str, bytes)) or not isinstance(files, Sequence):
+            raise ApiError(400, "invalid_request", "files must be a list of workspace-relative paths")
+        rel_files = [validate_workspace_relpath(f) for f in files]
+        rec = self._require_workspace(workspace_id)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+
+        with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            if purge_artifacts:
+                closure, purged = self._purge_reverse_import_closure_locked(rec, rel_files)
+            else:
+                closure = compute_reverse_import_closure(rec.path, rel_files)
+                purged = []
+            rec.touch()
+            return {
+                "ok": True,
+                "workspace_id": workspace_id,
+                "changed_files": closure["changed_files"],
+                "affected_modules": closure["affected_modules"],
+                "affected_files": closure["affected_files"],
+                "purged_artifacts": purged,
+            }
+
+    def _run_axioms_driver(
+        self,
+        workspace_path: Path,
+        driver_source: str,
+        lean_home: Path,
+        timeout_s: float,
+        cpu_slice: tuple[int, ...],
+    ) -> tuple[int, str, str]:
+        if self._axioms_runner is not None:
+            return self._axioms_runner(workspace_path, driver_source, lean_home, timeout_s, cpu_slice)
+        extra_env = {
+            "LEAN_HOME": str(lean_home),
+            "LEAN_NUM_THREADS": "1",
+            "TZ": "UTC",
+        }
+        stdin_bytes = driver_source.encode("utf-8")
+        argv = ("lake", "env", "lean", "--stdin")
+        if self.config.inbox is not None:
+            runner = Runner(self.config.inbox, default_timeout=max(1, int(timeout_s)))
+            rc, out_b, err_b = runner.capture(
+                workspace_path,
+                *argv,
+                stdin_bytes=stdin_bytes,
+                timeout=timeout_s,
+                isolated=self.config.isolated,
+                rw_lake=False,
+                extra_env=extra_env,
+                cpus=cpu_slice,
+            )
+            return rc, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+
+        env = os.environ.copy()
+        env.update(extra_env)
+        with subprocess.Popen(
+            list(argv),
+            cwd=str(workspace_path),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
+        ) as proc:
+            try:
+                out_b, err_b = proc.communicate(input=stdin_bytes, timeout=timeout_s)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            return int(proc.returncode), out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
+
+    def inspect_axioms(
+        self,
+        workspace_id: str,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect raw kernel axioms for declarations in a prebuilt module without policy decisions.
+
+        Runs an isolated read-only `lake env lean --stdin` driver using
+        `Lean.importModules ... (loadExts := false)` + `Lean.collectAxioms`.
+        """
+        self._require_not_draining()
+        self._touch_activity()
+        if timeout_s <= 0:
+            raise ApiError(400, "invalid_request", "timeout_s must be positive")
+        driver_source = render_axioms_driver(module, declarations)
+        norm_decls = list(dict.fromkeys(declarations))
+        rec = self._require_workspace(workspace_id)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        t0 = time.monotonic()
+
+        with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            lean_home = self.get_toolchain_path(rec.layer.toolchain)
+            cpu_slice = self.lsp_cpu_slice[:1] if self.lsp_cpu_slice else (0,)
+            oom_before = self._current_oom_kills()
+            try:
+                rc, stdout, stderr = self._run_axioms_driver(
+                    rec.path,
+                    driver_source,
+                    lean_home,
+                    float(timeout_s),
+                    cpu_slice,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ApiError(
+                    504,
+                    "timeout",
+                    f"kernel axiom inspection timed out for {module}: {exc}",
+                    retryable=True,
+                    details={"module": module},
+                ) from exc
+            except OSError as exc:
+                raise ApiError(
+                    502,
+                    "axioms_inspection_failed",
+                    f"failed to launch axiom inspection for {module}: {exc}",
+                    retryable=True,
+                    details={"module": module},
+                ) from exc
+
+            oom_delta = max(0, self._current_oom_kills() - oom_before)
+            if rc != 0:
+                status_code, err_code, cause = classify_worker_failure(
+                    f"{stderr}\n{stdout}",
+                    oom_kill_delta=oom_delta,
+                    exit_code=rc,
+                )
+                if cause == "cgroup_oom_kill":
+                    with self._guard:
+                        self._worker_oom_kills_total += 1
+                if err_code == "worker_crashed":
+                    err_code = "axioms_inspection_failed"
+                raise ApiError(
+                    status_code,
+                    err_code,
+                    f"kernel axiom inspection failed for {module} (exit {rc})",
+                    retryable=status_code == 503,
+                    details={
+                        "module": module,
+                        "exit_code": rc,
+                        "cause": cause,
+                        "stderr": stderr[-2000:],
+                        "stdout": stdout[-2000:],
+                    },
+                )
+
+            decl_results = parse_axioms_output(stdout, norm_decls, module=module)
+            rec.touch()
+            return {
+                "ok": True,
+                "workspace_id": workspace_id,
+                "module": module,
+                "declarations": decl_results,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
     def submit_build(
         self,
         workspace_id: str,
@@ -2417,6 +2778,7 @@ class CompileServerEngine:
         old: bool = True,
         timeout_s: float | None = None,
         supersede: bool = False,
+        invalidate_dependents_of: Sequence[str] | None = None,
     ) -> BuildJobInfo:
         """Enqueue an asynchronous isolated build in the fair per-workspace scheduler."""
         self._require_not_draining()
@@ -2427,6 +2789,12 @@ class CompileServerEngine:
         eff_timeout = self.config.default_build_timeout_s if timeout_s is None else float(timeout_s)
         if eff_timeout <= 0:
             raise ApiError(400, "invalid_request", "timeout_s must be positive")
+
+        inv_files: list[str] = []
+        if invalidate_dependents_of is not None:
+            if isinstance(invalidate_dependents_of, (str, bytes)) or not isinstance(invalidate_dependents_of, Sequence):
+                raise ApiError(400, "invalid_request", "invalidate_dependents_of must be a list of workspace-relative paths")
+            inv_files = [validate_workspace_relpath(f) for f in invalidate_dependents_of]
 
         if argv is not None:
             cmd = tuple(str(a) for a in argv)
@@ -2447,6 +2815,27 @@ class CompileServerEngine:
 
         if supersede:
             self._cancel_workspace_builds(workspace_id, reason="superseded")
+
+        if inv_files:
+            with rec.fs_lock, self._scheduler.acquire_non_build_access(
+                workspace_id,
+                wait_s=self.config.default_busy_wait_s,
+            ):
+                closure, _ = self._purge_reverse_import_closure_locked(rec, inv_files)
+            if argv is None and closure["affected_modules"]:
+                merged: list[str] = list(norm_targets)
+                seen_targets = set(merged)
+                for mod in closure["affected_modules"]:
+                    try:
+                        val_mod = validate_build_target(mod)
+                    except ValidationError as exc:
+                        raise ApiError(400, "invalid_request", str(exc)) from exc
+                    if val_mod not in seen_targets:
+                        seen_targets.add(val_mod)
+                        merged.append(val_mod)
+                norm_targets = tuple(merged)
+                base_cmd = ["lake", "--old", "build", "--no-ansi"] if old else ["lake", "build", "--no-ansi"]
+                cmd = tuple([*base_cmd, *norm_targets])
 
         build_id = f"b-{uuid.uuid4().hex[:12]}"
         log_path = self.builds_dir / f"{build_id}.log"

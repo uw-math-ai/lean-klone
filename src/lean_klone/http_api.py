@@ -358,6 +358,40 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     }
                     _reply(200, analysis.to_dict())
                     return
+                if method == "POST" and action == "dependents":
+                    if "files" not in body:
+                        raise ApiError(400, "invalid_request", "missing required field 'files'")
+                    res_dep = engine.query_dependents(
+                        ws_id,
+                        body["files"],
+                        purge_artifacts=bool(body.get("purge_artifacts", False)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                    )
+                    trace_meta = {
+                        "files": list(res_dep["changed_files"]),
+                        "affected_count": len(res_dep["affected_modules"]),
+                        "purge_artifacts": bool(body.get("purge_artifacts", False)),
+                        "purged_count": len(res_dep["purged_artifacts"]),
+                    }
+                    _reply(200, res_dep)
+                    return
+                if method == "POST" and action == "axioms":
+                    for req_key in ("module", "declarations"):
+                        if req_key not in body:
+                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                    res_ax = engine.inspect_axioms(
+                        ws_id,
+                        str(body["module"]),
+                        body["declarations"],
+                        timeout_s=float(body.get("timeout_s", 60.0)),
+                        busy_wait_s=body.get("busy_wait_s"),
+                    )
+                    trace_meta = {
+                        "module": res_ax["module"],
+                        "declaration_count": len(res_ax["declarations"]),
+                    }
+                    _reply(200, res_ax)
+                    return
                 if method == "POST" and action == "promote-layer":
                     promoted = engine.promote_workspace_layer(
                         ws_id,
@@ -425,6 +459,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                     return
                 if method == "POST" and action == "builds":
+                    inv_of = body.get("invalidate_dependents_of")
                     info = engine.submit_build(
                         ws_id,
                         targets=body.get("targets") or (),
@@ -432,6 +467,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         old=bool(body.get("old", True)),
                         timeout_s=body.get("timeout_s"),
                         supersede=bool(body.get("supersede", False)),
+                        invalidate_dependents_of=inv_of,
                     )
                     trace_meta = {
                         "build_id": info.build_id,
@@ -440,6 +476,8 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         "old": bool(body.get("old", True)),
                         "supersede": bool(body.get("supersede", False)),
                     }
+                    if inv_of is not None:
+                        trace_meta["invalidate_dependents_of"] = list(inv_of)
                     _reply(202, info.to_dict())
                     return
 
@@ -572,6 +610,7 @@ class CompileHttpServer:
         limits_reader: Callable[[], HostResourceLimits] | None = None,
         session_pss_reader: Callable[[str, LeanLspSession], int] | None = None,
         env_builder: Callable[[Path, str, Sequence[Mapping[str, str]], Path, bool], None] | None = None,
+        axioms_runner: Callable[[Path, str, Path, float, tuple[int, ...]], tuple[int, str, str]] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -585,6 +624,7 @@ class CompileHttpServer:
             limits_reader=limits_reader,
             session_pss_reader=session_pss_reader,
             env_builder=env_builder,
+            axioms_runner=axioms_runner,
             on_drain=self._on_engine_drain,
             on_shutdown=self._on_engine_shutdown,
         )
