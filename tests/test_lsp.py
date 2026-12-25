@@ -979,6 +979,271 @@ while True:
         with self.assertRaises(ValidationError):
             summarize_check_results([r], severities="error")  # type: ignore[arg-type]
 
+    def test_goal_for_line_uses_utf16_code_units_for_non_bmp_unicode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj, argv = self._make_server(root)
+            line1 = "theorem f (x : 𝔽) (g : 𝔖) : 𝓖 := by trivial"
+            line2 = "theorem h (x : ℝ → 𝔽) : 𝓖 := by trivial"
+            utf16_line1 = len(line1.encode("utf-16-le")) // 2
+            utf16_line2 = len(line2.encode("utf-16-le")) // 2
+            # 𝔽, 𝔖, 𝓖 are non-BMP (2 UTF-16 code units each); ℝ and → are BMP (1 each).
+            self.assertEqual(utf16_line1, len(line1) + 3)
+            self.assertEqual(utf16_line2, len(line2) + 2)
+            (proj / "Unicode.lean").write_text(f"{line1}\n{line2}\n", encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=argv, init_timeout=10.0) as sess:
+                g1 = sess.goal_for_line("Unicode.lean", 1, timeout=10.0)
+                self.assertEqual(
+                    g1,
+                    {
+                        "before": ["⊢ ORIG (at 0:0)"],
+                        "after": [f"⊢ ORIG (at 0:{utf16_line1})"],
+                    },
+                )
+                g2 = sess.goal_for_line("Unicode.lean", 2, timeout=10.0)
+                self.assertEqual(
+                    g2,
+                    {
+                        "before": ["⊢ ORIG (at 1:0)"],
+                        "after": [f"⊢ ORIG (at 1:{utf16_line2})"],
+                    },
+                )
+
+    def test_read_rpcs_share_single_deadline_across_ensure_open_and_request(self) -> None:
+        slow_open_hang_rpc_lsp = r"""
+import json, sys, time
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, _ = docs[uri]
+        time.sleep(0.30)
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m in ("textDocument/hover", "$/lean/plainGoal"):
+        # Never reply so client must enforce the remaining shared deadline.
+        continue
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "Slow.lean").write_text("theorem t : True := trivial\n", encoding="utf-8")
+            srv = root / "slow_lsp.py"
+            srv.write_text(slow_open_hang_rpc_lsp, encoding="utf-8")
+
+            # 1. End-to-end timing check: _ensure_open takes 0.30s out of 0.45s total budget,
+            # so a hanging hover must time out at ~0.45s (not 0.30s + 0.45s = 0.75s).
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv)], init_timeout=10.0) as sess:
+                t0 = time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    sess.hover("Slow.lean", 1, 1, timeout=0.45)
+                elapsed = time.monotonic() - t0
+                self.assertGreaterEqual(elapsed, 0.35)
+                self.assertLess(elapsed, 0.70, f"timeout doubled instead of sharing deadline: {elapsed:.3f}s")
+
+            # 2. Exact budget propagation check across all 7 read RPCs using a deterministic clock.
+            proj2, argv2 = self._make_server(root / "sub" if (root / "sub").mkdir() is None else root / "sub")
+            (proj2 / "Main.lean").write_text("theorem t : True := trivial\n", encoding="utf-8")
+            with LeanLspSession(proj2, server_argv=argv2, init_timeout=10.0) as sess2:
+                _, rel, uri = sess2._resolve_file("Main.lean")
+                sess2._texts[uri] = "theorem t : True := trivial\n"
+                now = [100.0]
+
+                def _fake_monotonic() -> float:
+                    return now[0]
+
+                calls: list[tuple[str, float]] = []
+
+                def _fake_ensure_open(file_path, *, content=None, timeout=30.0, cancel_check=None):
+                    calls.append(("ensure_open", timeout))
+                    now[0] += 18.0
+                    return proj2 / "Main.lean", rel, uri
+
+                def _fake_request(method, params, *, timeout, cancel_check=None):
+                    calls.append((method, timeout))
+                    now[0] += 4.0
+                    return None
+
+                read_invocations = [
+                    ("$/lean/plainGoal", lambda: sess2.goal("Main.lean", 1, 1, timeout=30.0)),
+                    ("$/lean/plainTermGoal", lambda: sess2.term_goal("Main.lean", 1, 1, timeout=30.0)),
+                    ("textDocument/hover", lambda: sess2.hover("Main.lean", 1, 1, timeout=30.0)),
+                    ("textDocument/documentSymbol", lambda: sess2.document_symbols("Main.lean", timeout=30.0)),
+                    ("textDocument/definition", lambda: sess2.definition("Main.lean", 1, 1, timeout=30.0)),
+                    ("textDocument/codeAction", lambda: sess2.code_actions("Main.lean", 1, 1, timeout=30.0)),
+                ]
+                with (
+                    mock.patch("lean_klone.lsp.time.monotonic", side_effect=_fake_monotonic),
+                    mock.patch.object(sess2, "_ensure_open", side_effect=_fake_ensure_open),
+                    mock.patch.object(sess2, "_request", side_effect=_fake_request),
+                ):
+                    for expected_method, invoke in read_invocations:
+                        calls.clear()
+                        now[0] = 100.0
+                        invoke()
+                        self.assertEqual(
+                            calls,
+                            [("ensure_open", 30.0), (expected_method, 12.0)],
+                            f"shared deadline violated for {expected_method}",
+                        )
+
+                    # goal_for_line makes two _request calls sharing the same deadline.
+                    calls.clear()
+                    now[0] = 100.0
+                    sess2.goal_for_line("Main.lean", 1, timeout=30.0)
+                    self.assertEqual(
+                        calls,
+                        [
+                            ("ensure_open", 30.0),
+                            ("$/lean/plainGoal", 12.0),
+                            ("$/lean/plainGoal", 8.0),
+                        ],
+                    )
+
+    def test_definition_normalizes_symlinked_shared_packages_uris(self) -> None:
+        shared_def_lsp = r"""
+import json, pathlib, sys
+
+shared_file_uri = pathlib.Path(sys.argv[1]).resolve().as_uri()
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, _ = docs[uri]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m == "textDocument/definition":
+        pos = msg["params"]["position"]
+        if pos["line"] == 0:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "uri": shared_file_uri,
+                    "range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 12}},
+                },
+            })
+        elif pos["line"] == 1:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": [
+                    {
+                        "targetUri": shared_file_uri,
+                        "targetRange": {"start": {"line": 2, "character": 0}, "end": {"line": 4, "character": 0}},
+                        "targetSelectionRange": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 10}},
+                    }
+                ],
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "uri": "file:///opt/lean/Init/Prelude.lean",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                },
+            })
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shared_pkgs = root / "shared-packages" / "uwc-base-v4.36.0" / "packages"
+            pkg_file = shared_pkgs / "mathlib" / "Mathlib" / "Algebra" / "Group.lean"
+            pkg_file.parent.mkdir(parents=True)
+            pkg_file.write_text("theorem grp : True := trivial\n", encoding="utf-8")
+
+            proj = root / "proj"
+            (proj / ".lake").mkdir(parents=True)
+            os.symlink(shared_pkgs, proj / ".lake" / "packages")
+            (proj / "Main.lean").write_text("import Mathlib\n-- line 2\n-- line 3\n", encoding="utf-8")
+
+            srv = root / "shared_def_lsp.py"
+            srv.write_text(shared_def_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(pkg_file)], init_timeout=10.0) as sess:
+                loc = sess.definition("Main.lean", 1, 1, timeout=10.0)
+                self.assertEqual(len(loc), 1)
+                self.assertEqual(loc[0]["file"], ".lake/packages/mathlib/Mathlib/Algebra/Group.lean")
+                self.assertNotIn("shared-packages", loc[0]["file"])
+                self.assertEqual((loc[0]["line"], loc[0]["col"]), (10, 1))
+
+                loc_link = sess.definition("Main.lean", 2, 1, timeout=10.0)
+                self.assertEqual(len(loc_link), 1)
+                self.assertEqual(loc_link[0]["file"], ".lake/packages/mathlib/Mathlib/Algebra/Group.lean")
+                self.assertEqual((loc_link[0]["line"], loc_link[0]["col"]), (3, 5))
+
+                ext = sess.definition("Main.lean", 3, 1, timeout=10.0)
+                self.assertEqual(len(ext), 1)
+                self.assertEqual(ext[0]["file"], "file:///opt/lean/Init/Prelude.lean")
+
 
 if __name__ == "__main__":
     unittest.main()

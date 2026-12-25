@@ -2196,7 +2196,7 @@ class CompileServerEngine:
         deadline = time.monotonic() + max(0.0, timeout_s)
 
         with self._check_gate.acquire(deadline=deadline):
-            with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
                 if not (rec.path / rel).is_file():
                     raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
                 self._auto_materialize_for_files(rec, (rel,))

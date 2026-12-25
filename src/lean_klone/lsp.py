@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 from .runtime import read_process_tree_pss_bytes, scrub_container_env
 from .validation import ValidationError, validate_positive_int
@@ -593,7 +594,26 @@ class LeanLspSession:
 
     def _rel_from_uri(self, uri: str) -> str:
         prefix = self.project_dir.as_uri().rstrip("/") + "/"
-        return uri[len(prefix) :] if uri.startswith(prefix) else uri
+        if uri.startswith(prefix):
+            return unquote(uri[len(prefix) :])
+        parsed = urlparse(uri)
+        if parsed.scheme == "file" and parsed.netloc in ("", "localhost") and parsed.path:
+            try:
+                resolved = Path(unquote(parsed.path)).resolve()
+            except OSError:
+                return uri
+            if resolved.is_relative_to(self.project_dir):
+                return resolved.relative_to(self.project_dir).as_posix()
+            lake_pkgs = self.project_dir / ".lake" / "packages"
+            if lake_pkgs.exists() or lake_pkgs.is_symlink():
+                try:
+                    resolved_pkgs = lake_pkgs.resolve()
+                except OSError:
+                    resolved_pkgs = None
+                if resolved_pkgs is not None and resolved.is_relative_to(resolved_pkgs):
+                    rel_pkg = resolved.relative_to(resolved_pkgs).as_posix()
+                    return ".lake/packages" if rel_pkg == "." else f".lake/packages/{rel_pkg}"
+        return uri
 
     def _initialize(self, *, timeout: float) -> None:
         self._request(
@@ -805,11 +825,17 @@ class LeanLspSession:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
         if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         return _parse_plain_goal_result(res)
@@ -826,10 +852,16 @@ class LeanLspSession:
         """Query `$/lean/plainGoal` at the start and end of 1-indexed `line`."""
         if isinstance(line, bool) or line < 1:
             raise ValidationError(f"line must be >= 1, got {line}")
-        deadline = time.monotonic() + max(0.0, timeout)
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         lines = self._texts.get(uri, "").splitlines()
         line_text = lines[line - 1] if 1 <= line <= len(lines) else ""
+        end_char = len(line_text.encode("utf-16-le")) // 2
         rem_before = max(0.1, deadline - time.monotonic())
         res_before = self._request(
             "$/lean/plainGoal",
@@ -840,7 +872,7 @@ class LeanLspSession:
         rem_after = max(0.1, deadline - time.monotonic())
         res_after = self._request(
             "$/lean/plainGoal",
-            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": len(line_text)}},
+            {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": end_char}},
             timeout=rem_after,
             cancel_check=cancel_check,
         )
@@ -862,11 +894,17 @@ class LeanLspSession:
         """Query Lean's `$/lean/plainTermGoal` at 1-indexed `(line, col)`."""
         if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         res = self._request(
             "$/lean/plainTermGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         if not isinstance(res, Mapping):
@@ -890,11 +928,17 @@ class LeanLspSession:
         """Query `textDocument/hover` at 1-indexed `(line, col)`."""
         if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         res = self._request(
             "textDocument/hover",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         return _extract_hover_contents(res)
@@ -908,11 +952,17 @@ class LeanLspSession:
         cancel_check: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Query `textDocument/documentSymbol` and normalize entries to 1-indexed dicts."""
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         res = self._request(
             "textDocument/documentSymbol",
             {"textDocument": {"uri": uri}},
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         if not isinstance(res, list):
@@ -932,11 +982,17 @@ class LeanLspSession:
         """Query `textDocument/definition` and normalize `Location`/`LocationLink` entries."""
         if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         res = self._request(
             "textDocument/definition",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         if res is None:
@@ -1036,7 +1092,13 @@ class LeanLspSession:
                 f"end position ({eff_end_line}, {eff_end_col}) must be >= start position ({line}, {col})"
             )
 
-        _, _, uri = self._ensure_open(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
+        deadline = time.monotonic() + max(0.1, timeout)
+        _, _, uri = self._ensure_open(
+            file_path,
+            content=content,
+            timeout=max(0.1, deadline - time.monotonic()),
+            cancel_check=cancel_check,
+        )
         req_range = {
             "start": {"line": line - 1, "character": col - 1},
             "end": {"line": eff_end_line - 1, "character": eff_end_col - 1},
@@ -1053,7 +1115,7 @@ class LeanLspSession:
                 "range": req_range,
                 "context": {"diagnostics": relevant_diags},
             },
-            timeout=timeout,
+            timeout=max(0.1, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         if not isinstance(res, list):

@@ -2599,6 +2599,177 @@ while True:
                 srv.close()
                 t.join(timeout=5.0)
 
+    def test_lsp_read_rpc_holds_fs_lock_and_normalizes_shared_packages_definition(self) -> None:
+        audit_lsp = r"""
+import json, pathlib, sys, time
+from urllib.parse import unquote, urlparse
+
+marker_path = pathlib.Path(sys.argv[1])
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, _ = docs[uri]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        ws_file = pathlib.Path(unquote(urlparse(uri).path))
+        ws_root = ws_file.parent.parent
+        # Resolve symlinked .lake/packages/dep/Dep.lean to raw shared-packages path (like real Lean 4).
+        resolved_dep = (ws_root / ".lake" / "packages" / "dep" / "Dep.lean").resolve()
+        send({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [
+                {
+                    "uri": resolved_dep.as_uri(),
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                }
+            ],
+        })
+    elif m == "textDocument/hover":
+        uri = msg["params"]["textDocument"]["uri"]
+        disk_path = pathlib.Path(unquote(urlparse(uri).path))
+        before = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else None
+        marker_path.write_text("started\n", encoding="utf-8")
+        time.sleep(0.25)
+        after = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else None
+        status = "HOVER_OK" if (before is not None and before == after) else f"DISK_MUTATED:{before!r}->{after!r}"
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": status}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            marker = root / "hover_started.txt"
+            fake_lsp = root / "audit_lsp.py"
+            fake_lsp.write_text(audit_lsp, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(marker)),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons" / "Work.lean").write_text("module\ntheorem w : True := trivial\n", encoding="utf-8")
+
+                cli.sync("ws-audit", co, toolchain="v4.36.0", base_layer="uwc-base")
+                ws_pkgs = work_root / "workspaces" / "ws-audit" / ".lake" / "packages"
+                self.assertTrue(ws_pkgs.is_symlink())
+
+                # 1. Definition into symlinked shared-packages maps back to .lake/packages/<pkg>/...
+                defn = cli.definition("ws-audit", "UWCommons/Work.lean", 2, 1)
+                self.assertTrue(defn["ok"])
+                self.assertEqual(len(defn["locations"]), 1)
+                self.assertIn("shared-packages", defn["locations"][0]["uri"])
+                self.assertEqual(defn["locations"][0]["file"], ".lake/packages/dep/Dep.lean")
+
+                # 2. Concurrent sync_workspace cannot mutate file underneath an in-flight read RPC (fs_lock).
+                hover_res: dict[str, object] = {}
+                sync_res: dict[str, object] = {}
+                errors: list[Exception] = []
+
+                def _run_hover() -> None:
+                    try:
+                        hover_res["out"] = CompileServerClient(socket_path=sock).hover(
+                            "ws-audit", "UWCommons/Work.lean", 2, 1
+                        )
+                    except Exception as exc:
+                        errors.append(exc)
+
+                th = threading.Thread(target=_run_hover)
+                th.start()
+                for _ in range(100):
+                    if marker.exists():
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), "hover did not enter LSP read RPC")
+
+                (co / "UWCommons" / "Work.lean").write_text("module\ntheorem w2 : True := trivial\n", encoding="utf-8")
+                sync_res["out"] = cli.sync("ws-audit", co, toolchain="v4.36.0", base_layer="uwc-base")
+                th.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(hover_res["out"]["contents"], "HOVER_OK")  # type: ignore[index]
+                self.assertTrue(sync_res["out"]["applied"])  # type: ignore[index]
+
+                # 3. Concurrent delete_workspace (reclaim) blocks on fs_lock until in-flight read RPC finishes.
+                marker.unlink(missing_ok=True)
+                hover_res2: dict[str, object] = {}
+
+                def _run_hover2() -> None:
+                    try:
+                        hover_res2["out"] = CompileServerClient(socket_path=sock).hover(
+                            "ws-audit", "UWCommons/Work.lean", 2, 1
+                        )
+                    except Exception as exc:
+                        errors.append(exc)
+
+                th2 = threading.Thread(target=_run_hover2)
+                th2.start()
+                for _ in range(100):
+                    if marker.exists():
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists(), "second hover did not enter LSP read RPC")
+
+                del_out = cli.delete_workspace("ws-audit")
+                th2.join(timeout=5.0)
+                self.assertEqual(errors, [])
+                self.assertEqual(hover_res2["out"]["contents"], "HOVER_OK")  # type: ignore[index]
+                self.assertTrue(del_out["ok"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
