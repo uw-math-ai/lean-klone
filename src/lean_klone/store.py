@@ -323,6 +323,63 @@ class UntrustedDerivedLayer(LayerSpec):
     source_workspace: str | None = None
 
 
+@dataclass(frozen=True)
+class LazyLayerSpec:
+    """Registered lazy base layer backed by an archive that unpacks onto scratch on first demand."""
+
+    name: str
+    toolchain: str
+    archive_path: Path
+    unpack_dir: Path | None = None
+    sha256: str = ""
+    packages: Mapping[str, str] = field(default_factory=dict)
+    allow_metadata_overlay: bool = False
+    lake_config_file: Path | None = None
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.name, "layer.name")
+        validate_version_tag(self.toolchain)
+        archive = Path(self.archive_path)
+        if not archive.is_file():
+            raise ValidationError(f"lazy layer archive does not exist: {archive}")
+        object.__setattr__(self, "archive_path", archive)
+        if self.unpack_dir is not None:
+            object.__setattr__(self, "unpack_dir", Path(self.unpack_dir))
+        object.__setattr__(self, "packages", dict(self.packages))
+
+    def to_dict(
+        self,
+        *,
+        mounted: bool = False,
+        unpack_dir: Path | None = None,
+        materialized: LayerSpec | None = None,
+    ) -> dict[str, Any]:
+        if materialized is not None:
+            out = materialized.to_dict()
+            out["mounted"] = True
+            out["lazy"] = True
+            out["archive_path"] = str(self.archive_path)
+            return out
+        eff_dir = unpack_dir if unpack_dir is not None else self.unpack_dir
+        return {
+            "name": self.name,
+            "toolchain": self.toolchain,
+            "path": str(eff_dir) if eff_dir is not None else None,
+            "sha256": self.sha256,
+            "packages": dict(self.packages),
+            "allow_metadata_overlay": self.allow_metadata_overlay,
+            "trusted_for_materialize": True,
+            "layer_kind": "trusted_base",
+            "artifact_mode": None,
+            "lake_config_file": str(self.lake_config_file) if self.lake_config_file is not None else None,
+            "parent_layer": None,
+            "source_workspace": None,
+            "mounted": mounted,
+            "lazy": True,
+            "archive_path": str(self.archive_path),
+        }
+
+
 class BlobStore:
     """Content-addressed on-disk blob store for bounded chunked syncs (`POST /v1/blobs`)."""
 

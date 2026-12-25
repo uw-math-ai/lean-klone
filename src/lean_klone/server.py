@@ -14,7 +14,9 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict, deque
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +26,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -85,6 +88,7 @@ from .store import (
     ArtifactMode,
     BlobStore,
     LayerSpec,
+    LazyLayerSpec,
     TraceRecorder,
     TrustedBaseLayer,
     UntrustedDerivedLayer,
@@ -117,6 +121,7 @@ TRACE_INLINE_MANIFEST_MAX_FILES = 500
 _GIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _ALLOWED_BUILD_BINARIES = frozenset({"lake", "lean"})
 _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*$")
+_LAZY_LAYER_OK_SENTINEL = ".lk-layer.ok"
 
 
 @dataclass(frozen=True)
@@ -125,8 +130,8 @@ class ServerConfig:
 
     work_root: Path
     socket_path: Path
-    layers: tuple[LayerSpec, ...]
-    toolchains: Mapping[str, Path]
+    layers: tuple[LayerSpec, ...] = ()
+    toolchains: Mapping[str, Path] = field(default_factory=dict)
     inbox: Path | None = None
     isolated: bool = True
     lsp_server_argv: tuple[str, ...] | None = None
@@ -167,10 +172,14 @@ class ServerConfig:
     ensure_timeout_s: float = 1800.0
     max_ensure_mem_pct: int = 75
     min_ensure_scratch_free_bytes: int = 0
+    lazy_layers: tuple[LazyLayerSpec, ...] = ()
+    max_lazy_layers: int | None = None
 
     def __post_init__(self) -> None:
-        if not self.layers:
-            raise ValidationError("ServerConfig requires at least one registered base layer")
+        if not self.layers and not self.lazy_layers:
+            raise ValidationError("ServerConfig requires at least one registered base layer or lazy layer")
+        if not self.toolchains:
+            raise ValidationError("ServerConfig requires at least one registered toolchain")
         validate_positive_int(self.build_slots, "build_slots")
         validate_positive_int(self.max_lsp_sessions, "max_lsp_sessions")
         if self.lsp_threads_per_session is not None:
@@ -179,6 +188,8 @@ class ServerConfig:
             validate_positive_int(self.max_concurrent_checks, "max_concurrent_checks")
         if self.ephemeral_slots_per_layer is not None:
             validate_positive_int(self.ephemeral_slots_per_layer, "ephemeral_slots_per_layer")
+        if self.max_lazy_layers is not None:
+            validate_positive_int(self.max_lazy_layers, "max_lazy_layers")
         validate_positive_int(self.max_open_files, "max_open_files")
         validate_positive_int(self.max_queued_builds, "max_queued_builds")
         validate_positive_int(self.max_retained_builds, "max_retained_builds")
@@ -213,11 +224,31 @@ class ServerConfig:
             validate_version_tag(tag)
             if not Path(tc_path).is_dir():
                 raise ValidationError(f"toolchain directory does not exist for {tag}: {tc_path}")
+        eager_keys: set[tuple[str, str]] = set()
         for layer in self.layers:
             if layer.toolchain not in self.toolchains:
                 raise ValidationError(
                     f"layer {layer.name!r} requires toolchain {layer.toolchain!r}, which is not registered"
                 )
+            eager_keys.add((layer.toolchain, layer.name))
+        seen_lazy: set[tuple[str, str]] = set()
+        for lazy in self.lazy_layers:
+            if not isinstance(lazy, LazyLayerSpec):
+                raise ValidationError(f"lazy_layers entries must be LazyLayerSpec, got {type(lazy).__name__}")
+            if lazy.toolchain not in self.toolchains:
+                raise ValidationError(
+                    f"lazy layer {lazy.name!r} requires toolchain {lazy.toolchain!r}, which is not registered"
+                )
+            if not lazy.archive_path.is_file():
+                raise ValidationError(f"lazy layer archive does not exist: {lazy.archive_path}")
+            key = (lazy.toolchain, lazy.name)
+            if key in eager_keys:
+                raise ValidationError(
+                    f"layer ({lazy.toolchain}, {lazy.name}) cannot be registered as both eager and lazy"
+                )
+            if key in seen_lazy:
+                raise ValidationError(f"duplicate lazy layer ({lazy.toolchain}, {lazy.name})")
+            seen_lazy.add(key)
 
 
 class CompileServerEngine:
@@ -236,6 +267,9 @@ class CompileServerEngine:
         self.config = config
         self._toolchains: dict[str, Path] = {k: Path(v).resolve() for k, v in config.toolchains.items()}
         self._layers: dict[tuple[str, str], LayerSpec] = {(l.toolchain, l.name): l for l in config.layers}
+        self._lazy_layers: dict[tuple[str, str], LazyLayerSpec] = {
+            (l.toolchain, l.name): l for l in config.lazy_layers
+        }
         requested_cpus: Sequence[int] | None = config.cpus or None
         if requested_cpus is not None and hasattr(os, "sched_getaffinity"):
             allowed = os.sched_getaffinity(0)
@@ -254,6 +288,7 @@ class CompileServerEngine:
         self.envs_dir = self.work_root / "envs"
         self.promoted_layers_dir = self.work_root / "promoted-layers"
         self.dynamic_toolchains_dir = self.work_root / "toolchains"
+        self.lazy_layers_dir = self.work_root / "lazy-layers"
         for d in (
             self.workspaces_dir,
             self.builds_dir,
@@ -261,9 +296,21 @@ class CompileServerEngine:
             self.envs_dir,
             self.promoted_layers_dir,
             self.dynamic_toolchains_dir,
+            self.lazy_layers_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.work_root, 0o700)
+
+        self._lazy_unpack_dirs: dict[tuple[str, str], Path] = {}
+        for key, lazy_spec in self._lazy_layers.items():
+            if lazy_spec.unpack_dir is not None:
+                self._lazy_unpack_dirs[key] = lazy_spec.unpack_dir.resolve()
+            else:
+                tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", lazy_spec.toolchain)
+                self._lazy_unpack_dirs[key] = self.lazy_layers_dir / f"{lazy_spec.name}-{tc_slug}"
+        self._lazy_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._lazy_last_used: dict[tuple[str, str], float] = {}
+        self._lazy_pins: dict[tuple[str, str], int] = {}
 
         self._host = config.host or socket.gethostname()
         self._started_mono = time.monotonic()
@@ -429,19 +476,221 @@ class CompileServerEngine:
         with self._guard:
             return self._layers.get(key)
 
-    def _resolve_layer(self, toolchain: str, base_layer: str) -> LayerSpec:
-        with self._guard:
-            spec = self._layers.get((toolchain, base_layer))
-            avail = [l.to_dict() for l in self._layers.values()]
-            avail_names = sorted({l.name for l in self._layers.values()})
-        if spec is None:
-            raise ApiError(
-                404,
-                "unknown_layer",
-                f"layer ({toolchain}, {base_layer}) is not registered on this server",
-                details={"available_layers": avail_names, "available": avail},
+    def _layer_inventory_locked(self) -> tuple[list[dict[str, Any]], list[str]]:
+        items: list[dict[str, Any]] = []
+        names: set[str] = set()
+        for key, spec in self._layers.items():
+            if key in self._lazy_layers:
+                continue
+            row = spec.to_dict()
+            row["mounted"] = True
+            row["lazy"] = False
+            items.append(row)
+            names.add(spec.name)
+        for key, lazy_spec in self._lazy_layers.items():
+            mat = self._layers.get(key)
+            unpack_dir = self._lazy_unpack_dirs[key]
+            items.append(
+                lazy_spec.to_dict(
+                    mounted=mat is not None,
+                    unpack_dir=unpack_dir,
+                    materialized=mat,
+                )
             )
-        return spec
+            names.add(lazy_spec.name)
+        return items, sorted(names)
+
+    def _lazy_layer_in_use_keys_locked(self) -> set[tuple[str, str]]:
+        in_use: set[tuple[str, str]] = {k for k, cnt in self._lazy_pins.items() if cnt > 0}
+        for ws in self._workspaces.values():
+            in_use.add((ws.layer.toolchain, ws.layer.name))
+            if isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer is not None:
+                in_use.add(ws.layer.parent_layer)
+        for lyr in self._layers.values():
+            if isinstance(lyr, UntrustedDerivedLayer) and lyr.parent_layer is not None:
+                in_use.add(lyr.parent_layer)
+        return in_use
+
+    def _evict_lazy_layers_if_needed(self, *, exclude_key: tuple[str, str] | None = None) -> list[tuple[str, str]]:
+        cap = self.config.max_lazy_layers
+        if cap is None:
+            return []
+        evicted: list[tuple[str, str]] = []
+        skipped: set[tuple[str, str]] = set()
+        while True:
+            with self._guard:
+                mounted_lazy = [k for k in self._lazy_layers if k in self._layers]
+                if len(mounted_lazy) <= cap:
+                    break
+                in_use = self._lazy_layer_in_use_keys_locked()
+                if exclude_key is not None:
+                    in_use.add(exclude_key)
+                candidates = [k for k in mounted_lazy if k not in in_use and k not in skipped]
+                if not candidates:
+                    break
+                victim = min(candidates, key=lambda k: self._lazy_last_used.get(k, 0.0))
+                victim_lock = self._lazy_locks.setdefault(victim, threading.Lock())
+                unpack_dir = self._lazy_unpack_dirs[victim]
+
+            did_evict = False
+            shared_parent: Path | None = None
+            shared_lock: threading.Lock | None = None
+            with victim_lock:
+                with self._guard:
+                    mounted_lazy = [k for k in self._lazy_layers if k in self._layers]
+                    in_use = self._lazy_layer_in_use_keys_locked()
+                    if exclude_key is not None:
+                        in_use.add(exclude_key)
+                    if len(mounted_lazy) > cap and victim in self._layers and victim not in in_use:
+                        self._layers.pop(victim, None)
+                        self._lazy_last_used.pop(victim, None)
+                        shared_dir = self._shared_packages.pop(victim, None)
+                        if shared_dir is not None:
+                            shared_parent = shared_dir.parent
+                            shared_lock = self._shared_packages_locks.get(victim)
+                        did_evict = True
+
+                if did_evict:
+                    unpack_dir.parent.mkdir(parents=True, exist_ok=True)
+                    lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
+                    with lock_path.open("a+") as lock_fh:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                        try:
+                            if unpack_dir.exists():
+                                shutil.rmtree(unpack_dir, ignore_errors=True)
+                        finally:
+                            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    if shared_parent is not None:
+                        if shared_lock is not None:
+                            with shared_lock:
+                                shutil.rmtree(shared_parent, ignore_errors=True)
+                        else:
+                            shutil.rmtree(shared_parent, ignore_errors=True)
+                    evicted.append(victim)
+                else:
+                    skipped.add(victim)
+        return evicted
+
+    def _materialize_lazy_layer(self, key: tuple[str, str], *, pin: bool = False) -> LayerSpec:
+        with self._guard:
+            existing = self._layers.get(key)
+            if existing is not None:
+                if key in self._lazy_layers:
+                    self._lazy_last_used[key] = time.monotonic()
+                    if pin:
+                        self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
+                return existing
+            lazy_spec = self._lazy_layers.get(key)
+            if lazy_spec is None:
+                avail, avail_names = self._layer_inventory_locked()
+                raise ApiError(
+                    404,
+                    "unknown_layer",
+                    f"layer ({key[0]}, {key[1]}) is not registered on this server",
+                    details={"available_layers": avail_names, "available": avail},
+                )
+            layer_lock = self._lazy_locks.setdefault(key, threading.Lock())
+            unpack_dir = self._lazy_unpack_dirs[key]
+
+        did_materialize = False
+        with layer_lock:
+            with self._guard:
+                existing = self._layers.get(key)
+                if existing is not None:
+                    self._lazy_last_used[key] = time.monotonic()
+                    if pin:
+                        self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
+                    return existing
+
+            unpack_dir.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
+            sentinel = unpack_dir / _LAZY_LAYER_OK_SENTINEL
+            with lock_path.open("a+") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    if not sentinel.is_file():
+                        self._require_scratch_headroom()
+                        tmp_dir = Path(
+                            tempfile.mkdtemp(prefix=f".{unpack_dir.name}.unpack-", dir=unpack_dir.parent)
+                        )
+                        try:
+                            try:
+                                extract_archive_portable(lazy_spec.archive_path, tmp_dir)
+                            except ValidationError as exc:
+                                raise ApiError(400, "invalid_layer_archive", str(exc)) from exc
+                            except OSError as exc:
+                                if exc.errno == errno.ENOSPC:
+                                    raise ApiError(
+                                        507,
+                                        "scratch_full",
+                                        f"no space left on device while unpacking lazy layer {lazy_spec.name!r}: {exc}",
+                                        retryable=True,
+                                    ) from exc
+                                raise ApiError(
+                                    500,
+                                    "lazy_layer_unpack_failed",
+                                    f"failed to unpack lazy layer {lazy_spec.name!r}: {exc}",
+                                    retryable=True,
+                                ) from exc
+
+                            entries = list(tmp_dir.iterdir())
+                            if (
+                                not (tmp_dir / "lean-toolchain").is_file()
+                                and len(entries) == 1
+                                and entries[0].is_dir()
+                                and not entries[0].is_symlink()
+                            ):
+                                extracted_root = entries[0]
+                            else:
+                                extracted_root = tmp_dir
+                            (extracted_root / _LAZY_LAYER_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
+                            if unpack_dir.exists():
+                                shutil.rmtree(unpack_dir)
+                            extracted_root.rename(unpack_dir)
+                        finally:
+                            if tmp_dir.exists():
+                                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                    materialized = TrustedBaseLayer(
+                        name=lazy_spec.name,
+                        toolchain=lazy_spec.toolchain,
+                        path=unpack_dir,
+                        sha256=lazy_spec.sha256,
+                        packages=lazy_spec.packages,
+                        allow_metadata_overlay=lazy_spec.allow_metadata_overlay,
+                        lake_config_file=lazy_spec.lake_config_file,
+                    )
+                    with self._guard:
+                        self._layers[key] = materialized
+                        self._lazy_last_used[key] = time.monotonic()
+                        if pin:
+                            self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
+                    did_materialize = True
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+        if did_materialize:
+            self._evict_lazy_layers_if_needed(exclude_key=key)
+        return materialized
+
+    @contextlib.contextmanager
+    def _pinned_layer(self, toolchain: str, base_layer: str) -> Any:
+        key = (toolchain, base_layer)
+        spec = self._materialize_lazy_layer(key, pin=True)
+        is_lazy = key in self._lazy_layers
+        try:
+            yield spec
+        finally:
+            if is_lazy:
+                with self._guard:
+                    cur = self._lazy_pins.get(key, 0)
+                    if cur <= 1:
+                        self._lazy_pins.pop(key, None)
+                    else:
+                        self._lazy_pins[key] = cur - 1
+
+    def _resolve_layer(self, toolchain: str, base_layer: str) -> LayerSpec:
+        return self._materialize_lazy_layer((toolchain, base_layer), pin=False)
 
     def store_blobs(self, blobs: Mapping[str, str]) -> dict[str, Any]:
         """Stage base64-encoded content-addressed blobs for subsequent chunked workspace syncs."""
@@ -576,7 +825,8 @@ class CompileServerEngine:
 
     def layers(self) -> list[dict[str, Any]]:
         with self._guard:
-            return [l.to_dict() for l in self._layers.values()]
+            items, _ = self._layer_inventory_locked()
+            return items
 
     def list_workspaces(self) -> list[WorkspaceInfo]:
         """Non-blocking workspace inventory (never waits on running builds or LSP checks)."""
@@ -674,54 +924,54 @@ class CompileServerEngine:
             validate_identifier(workspace_id, "workspace_id")
         except ValidationError as exc:
             raise ApiError(400, "invalid_workspace_id", str(exc)) from exc
-        layer = self._resolve_layer(toolchain, base_layer)
-        with self._guard:
-            existing = self._lookup_existing_workspace_locked(workspace_id, layer)
-            if existing is not None:
-                return existing
+        with self._pinned_layer(toolchain, base_layer) as layer:
+            with self._guard:
+                existing = self._lookup_existing_workspace_locked(workspace_id, layer)
+                if existing is not None:
+                    return existing
 
-        shared_pkgs = self._ensure_shared_packages(layer)
-        self._require_scratch_headroom()
-        with self._guard:
-            existing = self._lookup_existing_workspace_locked(workspace_id, layer)
-            if existing is not None:
-                return existing
+            shared_pkgs = self._ensure_shared_packages(layer)
+            self._require_scratch_headroom()
+            with self._guard:
+                existing = self._lookup_existing_workspace_locked(workspace_id, layer)
+                if existing is not None:
+                    return existing
 
-            ws_dir = self.workspaces_dir / workspace_id
-            if ws_dir.exists():
-                shutil.rmtree(ws_dir)
-            empty_proj = self.work_root / f".empty-init-{uuid.uuid4().hex[:8]}"
-            empty_proj.mkdir(parents=True, exist_ok=True)
-            try:
+                ws_dir = self.workspaces_dir / workspace_id
+                if ws_dir.exists():
+                    shutil.rmtree(ws_dir)
+                empty_proj = self.work_root / f".empty-init-{uuid.uuid4().hex[:8]}"
+                empty_proj.mkdir(parents=True, exist_ok=True)
+                try:
+                    for meta_name in PROTECTED_METADATA_FILES:
+                        src_meta = layer.path / meta_name
+                        if src_meta.is_file():
+                            shutil.copy2(src_meta, empty_proj / meta_name)
+                    compose_layered_workspace(
+                        layer.path,
+                        empty_proj,
+                        ws_dir,
+                        strict_manifest=False,
+                        private_lake=True,
+                        shared_packages_dir=shared_pkgs,
+                    )
+                finally:
+                    shutil.rmtree(empty_proj, ignore_errors=True)
+
+                base_meta: dict[str, str] = {}
                 for meta_name in PROTECTED_METADATA_FILES:
-                    src_meta = layer.path / meta_name
-                    if src_meta.is_file():
-                        shutil.copy2(src_meta, empty_proj / meta_name)
-                compose_layered_workspace(
-                    layer.path,
-                    empty_proj,
-                    ws_dir,
-                    strict_manifest=False,
-                    private_lake=True,
-                    shared_packages_dir=shared_pkgs,
+                    p = ws_dir / meta_name
+                    if p.is_file():
+                        base_meta[meta_name] = sha256_file(p)
+
+                rec = WorkspaceCustodian(
+                    workspace_id=workspace_id,
+                    layer=layer,
+                    path=ws_dir,
+                    base_metadata_hashes=base_meta,
                 )
-            finally:
-                shutil.rmtree(empty_proj, ignore_errors=True)
-
-            base_meta: dict[str, str] = {}
-            for meta_name in PROTECTED_METADATA_FILES:
-                p = ws_dir / meta_name
-                if p.is_file():
-                    base_meta[meta_name] = sha256_file(p)
-
-            rec = WorkspaceCustodian(
-                workspace_id=workspace_id,
-                layer=layer,
-                path=ws_dir,
-                base_metadata_hashes=base_meta,
-            )
-            self._workspaces[workspace_id] = rec
-            return rec
+                self._workspaces[workspace_id] = rec
+                return rec
 
     def _require_workspace(self, workspace_id: str, *, allow_dirty: bool = False) -> WorkspaceCustodian:
         with self._guard:
@@ -1967,24 +2217,29 @@ class CompileServerEngine:
         if toolchain is not None:
             return self._resolve_layer(toolchain, base_layer)
         with self._guard:
-            matches = [spec for (_, name), spec in self._layers.items() if name == base_layer]
-            avail = [l.to_dict() for l in self._layers.values()]
-            avail_names = sorted({l.name for l in self._layers.values()})
-        if not matches:
+            matched_keys = sorted(
+                {
+                    *(k for k in self._layers if k[1] == base_layer),
+                    *(k for k in self._lazy_layers if k[1] == base_layer),
+                }
+            )
+            avail, avail_names = self._layer_inventory_locked()
+        if not matched_keys:
             raise ApiError(
                 404,
                 "unknown_layer",
                 f"no registered layer named {base_layer!r}",
                 details={"available_layers": avail_names, "available": avail},
             )
-        if len(matches) > 1:
-            tcs = ", ".join(sorted(m.toolchain for m in matches))
+        if len(matched_keys) > 1:
+            tcs = ", ".join(sorted(tc for tc, _ in matched_keys))
             raise ApiError(
                 400,
                 "ambiguous_layer",
                 f"layer {base_layer!r} is registered for multiple toolchains ({tcs}); pass toolchain explicitly",
             )
-        return matches[0]
+        tc, name = matched_keys[0]
+        return self._resolve_layer(tc, name)
 
     def _prepare_ephemeral_file(self, rec: WorkspaceCustodian, file_name: str, content: str) -> str:
         rel = validate_workspace_relpath(file_name)
@@ -2289,6 +2544,7 @@ class CompileServerEngine:
         finally:
             with self._guard:
                 self._deleting_workspaces.discard(workspace_id)
+        self._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": workspace_id}
 
     def drain(self) -> dict[str, Any]:

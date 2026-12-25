@@ -12,12 +12,14 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
-from lean_klone.cli import build_parser, main as cli_main
+from lean_klone.cli import _parse_lazy_layer_binding, build_parser, main as cli_main
 from lean_klone.client import (
     ClientApiError,
     CompileServerClient,
@@ -41,6 +43,7 @@ from lean_klone.custodian import (
 from lean_klone.http_api import CompileHttpServer
 from lean_klone.server import CompileServerEngine, ServerConfig
 from lean_klone.store import (
+    LazyLayerSpec,
     TrustedBaseLayer,
     find_missing_upstream_imports,
     publish_package_build_artifacts,
@@ -146,6 +149,29 @@ def _make_fake_layer(root: Path, name: str = "uwc-base", toolchain: str = "v4.36
     (layer_dir / "UWCommons" / "Base.lean").write_text("module\ntheorem base_thm : True := trivial\n", encoding="utf-8")
     (layer_dir / ".lake" / "packages" / "dep" / "Dep.lean").write_text("def d := 1\n", encoding="utf-8")
     return tc_dir, layer_dir
+
+
+def _make_fake_layer_archive(
+    root: Path,
+    name: str,
+    toolchain: str = "v4.36.0",
+    *,
+    wrapped: bool = True,
+    ext: str = ".tar.gz",
+) -> tuple[Path, Path, Path]:
+    tc_dir, layer_dir = _make_fake_layer(root, name=name, toolchain=toolchain)
+    archives_dir = root / "archives"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = archives_dir / f"{name}{ext}"
+    mode = "w:gz" if ext.endswith(".gz") else "w"
+    with tarfile.open(archive_path, mode) as tf:
+        if wrapped:
+            tf.add(layer_dir, arcname=name)
+        else:
+            for entry in sorted(layer_dir.iterdir()):
+                tf.add(entry, arcname=entry.name)
+    return tc_dir, layer_dir, archive_path
+
 
 
 def _make_fake_inbox(root: Path) -> Path:
@@ -1990,6 +2016,355 @@ while True:
             finally:
                 srv.close()
                 t.join(timeout=5.0)
+
+
+    def test_lazy_layer_cli_and_config_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, eager_dir, archive_a = _make_fake_layer_archive(root, "lazy-a")
+            missing_archive = root / "does-not-exist.tar"
+
+            # CLI parser accepts --lazy-layer without --layer and optional --max-lazy-layers.
+            parser = build_parser()
+            args = parser.parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "srv"),
+                    "--socket",
+                    str(root / "srv" / "api.sock"),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--lazy-layer",
+                    f"lazy-a:v4.36.0={archive_a}",
+                    "--max-lazy-layers",
+                    "2",
+                ]
+            )
+            self.assertEqual(args.layer, [])
+            self.assertEqual(args.lazy_layer, [f"lazy-a:v4.36.0={archive_a}"])
+            self.assertEqual(args.max_lazy_layers, 2)
+            parsed = _parse_lazy_layer_binding(args.lazy_layer[0])
+            self.assertEqual(parsed.name, "lazy-a")
+            self.assertEqual(parsed.toolchain, "v4.36.0")
+            self.assertEqual(parsed.archive_path, archive_a)
+
+            with self.assertRaises(ValidationError):
+                _parse_lazy_layer_binding("bad-spec-without-colon-or-eq")
+            with self.assertRaises(ValidationError):
+                LazyLayerSpec(name="missing", toolchain="v4.36.0", archive_path=missing_archive)
+
+            # ServerConfig rejects empty layers + empty lazy_layers, unregistered toolchain,
+            # duplicate eager+lazy, and non-positive max_lazy_layers.
+            with self.assertRaises(ValidationError):
+                ServerConfig(
+                    work_root=root / "w0",
+                    socket_path=root / "w0" / "api.sock",
+                    toolchains={"v4.36.0": tc_dir},
+                    isolated=False,
+                )
+            with self.assertRaises(ValidationError):
+                ServerConfig(
+                    work_root=root / "w1",
+                    socket_path=root / "w1" / "api.sock",
+                    toolchains={"v4.36.0": tc_dir},
+                    lazy_layers=(LazyLayerSpec(name="lazy-a", toolchain="v4.37.0", archive_path=archive_a),),
+                    isolated=False,
+                )
+            with self.assertRaises(ValidationError):
+                ServerConfig(
+                    work_root=root / "w2",
+                    socket_path=root / "w2" / "api.sock",
+                    layers=(TrustedBaseLayer(name="lazy-a", toolchain="v4.36.0", path=eager_dir),),
+                    lazy_layers=(LazyLayerSpec(name="lazy-a", toolchain="v4.36.0", archive_path=archive_a),),
+                    toolchains={"v4.36.0": tc_dir},
+                    isolated=False,
+                )
+            with self.assertRaises(ValidationError):
+                ServerConfig(
+                    work_root=root / "w3",
+                    socket_path=root / "w3" / "api.sock",
+                    lazy_layers=(LazyLayerSpec(name="lazy-a", toolchain="v4.36.0", archive_path=archive_a),),
+                    toolchains={"v4.36.0": tc_dir},
+                    max_lazy_layers=0,
+                    isolated=False,
+                )
+
+    def test_lazy_layer_only_startup_concurrent_unpack_once_and_ephemeral(self) -> None:
+        import lean_klone.server as server_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, src_a, archive_a = _make_fake_layer_archive(root, "repo-a", wrapped=True, ext=".tar.gz")
+            _, src_b, archive_b = _make_fake_layer_archive(root, "repo-b", wrapped=False, ext=".tar")
+            _, eager_dir = _make_fake_layer(root, name="eager-base")
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            # 1. Server starting with ONLY lazy layers: zero upfront unpack on startup.
+            work_root = root / "srv-lazy-only"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                toolchains={"v4.36.0": tc_dir},
+                lazy_layers=(
+                    LazyLayerSpec(name="repo-a", toolchain="v4.36.0", archive_path=archive_a),
+                    LazyLayerSpec(name="repo-b", toolchain="v4.36.0", archive_path=archive_b),
+                ),
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                # Zero directories unpacked on startup.
+                self.assertEqual(list((work_root / "lazy-layers").iterdir()), [])
+                layers_before = {row["name"]: row for row in cli.layers()}
+                self.assertEqual(sorted(layers_before.keys()), ["repo-a", "repo-b"])
+                self.assertFalse(layers_before["repo-a"]["mounted"])
+                self.assertTrue(layers_before["repo-a"]["lazy"])
+                self.assertEqual(layers_before["repo-a"]["archive_path"], str(archive_a))
+                self.assertFalse(layers_before["repo-b"]["mounted"])
+                self.assertTrue(layers_before["repo-b"]["lazy"])
+
+                # 404 unknown_layer includes lazy layer names in available_layers.
+                with self.assertRaises(ClientApiError) as unk_ctx:
+                    cli.ephemeral_check("no-such-layer", "theorem t : True := trivial\n")
+                self.assertEqual(unk_ctx.exception.status, 404)
+                self.assertEqual(unk_ctx.exception.code, "unknown_layer")
+                self.assertEqual(unk_ctx.exception.details.get("available_layers"), ["repo-a", "repo-b"])
+
+                # 2. Concurrent callers targeting repo-a serialize on per-layer lock + flock
+                # and unpack the archive exactly ONCE (never double-unpacking).
+                extract_calls: list[Path] = []
+                orig_extract = server_mod.extract_archive_portable
+
+                def _slow_extract(archive_path: Path | str, dest_dir: Path | str, **kwargs: object) -> Path:
+                    extract_calls.append(Path(archive_path))
+                    time.sleep(0.15)
+                    return orig_extract(archive_path, dest_dir, **kwargs)
+
+                co_a = root / "co-a"
+                (co_a / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co_a / meta).write_text((src_a / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co_a / "UWCommons" / "Work.lean").write_text("module\ntheorem ok : True := trivial\n", encoding="utf-8")
+
+                results: dict[int, dict] = {}
+                errors: dict[int, Exception] = {}
+
+                def _sync_worker(idx: int) -> None:
+                    try:
+                        c = CompileServerClient(socket_path=sock)
+                        results[idx] = c.sync(f"ws-a-{idx}", co_a, toolchain="v4.36.0", base_layer="repo-a")
+                    except Exception as exc:
+                        errors[idx] = exc
+
+                with mock.patch.object(server_mod, "extract_archive_portable", side_effect=_slow_extract):
+                    threads = [threading.Thread(target=_sync_worker, args=(i,)) for i in range(4)]
+                    for th in threads:
+                        th.start()
+                    for th in threads:
+                        th.join(timeout=15.0)
+
+                self.assertEqual(errors, {})
+                self.assertEqual(len(results), 4)
+                for i in range(4):
+                    self.assertTrue(results[i]["applied"])
+                self.assertEqual(len(extract_calls), 1, f"expected single unpack, got {len(extract_calls)}")
+
+                unpack_a = work_root / "lazy-layers" / "repo-a-v4_36_0"
+                self.assertTrue((unpack_a / ".lk-layer.ok").is_file())
+                self.assertTrue((work_root / "lazy-layers" / "repo-a-v4_36_0.lock").is_file())
+
+                layers_mid = {row["name"]: row for row in cli.layers()}
+                self.assertTrue(layers_mid["repo-a"]["mounted"])
+                self.assertTrue(layers_mid["repo-a"]["lazy"])
+                self.assertFalse(layers_mid["repo-b"]["mounted"])
+
+                # 3. Ephemeral check against flat/unwrapped archive repo-b unpacks on demand once.
+                with mock.patch.object(server_mod, "extract_archive_portable", side_effect=_slow_extract):
+                    eph1 = cli.ephemeral_check("repo-b", "theorem ok : True := trivial\n")
+                    eph2 = cli.ephemeral_check("repo-b", "theorem ok2 : True := trivial\n")
+                self.assertTrue(eph1["ok"])
+                self.assertTrue(eph2["ok"])
+                self.assertEqual(len(extract_calls), 2)
+                self.assertTrue((work_root / "lazy-layers" / "repo-b-v4_36_0" / ".lk-layer.ok").is_file())
+                self.assertTrue({r["name"]: r for r in cli.layers()}["repo-b"]["mounted"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+            # 4. Restarting a server pointing at an already-unpacked unpack_dir with .lk-layer.ok
+            # reuses it with ZERO unpack work, and mixed eager+lazy listings report flags accurately.
+            work_root2 = root / "srv-mixed"
+            sock2 = work_root2 / "api.sock"
+            pre_unpacked = work_root / "lazy-layers" / "repo-a-v4_36_0"
+            cfg2 = ServerConfig(
+                work_root=work_root2,
+                socket_path=sock2,
+                layers=(TrustedBaseLayer(name="eager-base", toolchain="v4.36.0", path=eager_dir),),
+                lazy_layers=(
+                    LazyLayerSpec(
+                        name="repo-a",
+                        toolchain="v4.36.0",
+                        archive_path=archive_a,
+                        unpack_dir=pre_unpacked,
+                    ),
+                ),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp2.jsonl")),
+                cpus=(0, 1),
+            )
+            srv2 = CompileHttpServer(cfg2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                cli2 = CompileServerClient(socket_path=sock2)
+                inv = {r["name"]: r for r in cli2.layers()}
+                self.assertTrue(inv["eager-base"]["mounted"])
+                self.assertFalse(inv["eager-base"]["lazy"])
+                self.assertFalse(inv["repo-a"]["mounted"])
+                self.assertTrue(inv["repo-a"]["lazy"])
+                with self.assertRaises(ClientApiError) as unk2:
+                    cli2.ephemeral_check("nope", "theorem t : True := trivial\n")
+                self.assertEqual(unk2.exception.details.get("available_layers"), ["eager-base", "repo-a"])
+
+                with mock.patch.object(
+                    server_mod,
+                    "extract_archive_portable",
+                    side_effect=AssertionError("sentinel should skip archive extraction"),
+                ):
+                    res = cli2.ephemeral_check("repo-a", "theorem ok : True := trivial\n")
+                self.assertTrue(res["ok"])
+                self.assertTrue({r["name"]: r for r in cli2.layers()}["repo-a"]["mounted"])
+            finally:
+                srv2.close()
+                t2.join(timeout=5.0)
+
+    def test_lazy_layer_lru_eviction_respects_active_workspaces_and_scratch_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, src_a, archive_a = _make_fake_layer_archive(root, "repo-a")
+            _, src_b, archive_b = _make_fake_layer_archive(root, "repo-b")
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            work_root = root / "srv-lru"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                toolchains={"v4.36.0": tc_dir},
+                lazy_layers=(
+                    LazyLayerSpec(name="repo-a", toolchain="v4.36.0", archive_path=archive_a),
+                    LazyLayerSpec(name="repo-b", toolchain="v4.36.0", archive_path=archive_b),
+                ),
+                max_lazy_layers=1,
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co_a = root / "co-a"
+                (co_a / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co_a / meta).write_text((src_a / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co_a / "UWCommons" / "A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+
+                co_b = root / "co-b"
+                (co_b / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co_b / meta).write_text((src_b / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co_b / "UWCommons" / "B.lean").write_text("module\ntheorem b : True := trivial\n", encoding="utf-8")
+
+                unpack_a = work_root / "lazy-layers" / "repo-a-v4_36_0"
+                unpack_b = work_root / "lazy-layers" / "repo-b-v4_36_0"
+
+                # 1. Sync ws-a on repo-a -> repo-a is mounted and pinned by ws-a.
+                self.assertTrue(cli.sync("ws-a", co_a, toolchain="v4.36.0", base_layer="repo-a")["applied"])
+                self.assertTrue(unpack_a.is_dir())
+                self.assertTrue({r["name"]: r for r in cli.layers()}["repo-a"]["mounted"])
+
+                # 2. Request repo-b while ws-a is STILL active -> MUST NOT evict pinned repo-a!
+                self.assertTrue(cli.sync("ws-b", co_b, toolchain="v4.36.0", base_layer="repo-b")["applied"])
+                self.assertTrue(unpack_a.is_dir(), "pinned lazy layer must never be deleted while workspace active")
+                self.assertTrue(unpack_b.is_dir())
+                inv = {r["name"]: r for r in cli.layers()}
+                self.assertTrue(inv["repo-a"]["mounted"])
+                self.assertTrue(inv["repo-b"]["mounted"])
+                # ws-a continues to work cleanly.
+                self.assertTrue(cli.check("ws-a", ["UWCommons/A.lean"])["ok"])
+
+                # 3. Delete ws-a -> repo-a now has 0 active workspaces (and is LRU relative to repo-b),
+                # so eviction removes unpack_a and returns repo-a to mounted=False!
+                cli.delete_workspace("ws-a")
+                self.assertFalse(unpack_a.exists())
+                inv2 = {r["name"]: r for r in cli.layers()}
+                self.assertFalse(inv2["repo-a"]["mounted"])
+                self.assertTrue(inv2["repo-b"]["mounted"])
+
+                # 4. Delete ws-b -> repo-b stays mounted (1 <= max_lazy_layers=1) until repo-a is requested again,
+                # at which point repo-a re-unpacks cleanly and evicts unused repo-b!
+                cli.delete_workspace("ws-b")
+                self.assertTrue(unpack_b.is_dir())
+                self.assertTrue({r["name"]: r for r in cli.layers()}["repo-b"]["mounted"])
+
+                self.assertTrue(cli.sync("ws-a2", co_a, toolchain="v4.36.0", base_layer="repo-a")["applied"])
+                self.assertTrue(unpack_a.is_dir())
+                self.assertFalse(unpack_b.exists(), "unused LRU lazy layer should be evicted on second layer mount")
+                inv3 = {r["name"]: r for r in cli.layers()}
+                self.assertTrue(inv3["repo-a"]["mounted"])
+                self.assertFalse(inv3["repo-b"]["mounted"])
+                self.assertTrue(cli.check("ws-a2", ["UWCommons/A.lean"])["ok"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+            # 5. Scratch headroom floor rejects lazy layer unpack with 507 scratch_full before unpacking.
+            work_root_full = root / "srv-full"
+            sock_full = work_root_full / "api.sock"
+            cfg_full = ServerConfig(
+                work_root=work_root_full,
+                socket_path=sock_full,
+                toolchains={"v4.36.0": tc_dir},
+                lazy_layers=(LazyLayerSpec(name="repo-a", toolchain="v4.36.0", archive_path=archive_a),),
+                min_scratch_free_bytes=10**18,
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-full.jsonl")),
+                cpus=(0, 1),
+            )
+            srv_full = CompileHttpServer(cfg_full)
+            t_full = threading.Thread(target=srv_full.serve_forever, daemon=True)
+            t_full.start()
+            try:
+                cli_full = CompileServerClient(socket_path=sock_full)
+                with self.assertRaises(ClientApiError) as full_ctx:
+                    cli_full.ephemeral_check("repo-a", "theorem ok : True := trivial\n")
+                self.assertEqual(full_ctx.exception.status, 507)
+                self.assertEqual(full_ctx.exception.code, "scratch_full")
+                self.assertFalse((work_root_full / "lazy-layers" / "repo-a-v4_36_0").exists())
+            finally:
+                srv_full.close()
+                t_full.join(timeout=5.0)
 
 
 if __name__ == "__main__":

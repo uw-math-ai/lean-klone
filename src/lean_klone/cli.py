@@ -35,7 +35,7 @@ from .packs import (
 )
 from .server import ServerConfig
 from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
-from .store import TrustedBaseLayer
+from .store import LazyLayerSpec, TrustedBaseLayer
 from .validation import ValidationError, is_login_node, require_compute_node
 
 
@@ -257,10 +257,19 @@ def _parse_layer_binding(raw: str) -> TrustedBaseLayer:
     return TrustedBaseLayer(name=name.strip(), toolchain=toolchain.strip(), path=Path(path_str.strip()))
 
 
+def _parse_lazy_layer_binding(raw: str) -> LazyLayerSpec:
+    if "=" not in raw or ":" not in raw.split("=", 1)[0]:
+        raise ValidationError(f"--lazy-layer must be NAME:TOOLCHAIN=/path/to/archive.tar, got {raw!r}")
+    left, path_str = raw.split("=", 1)
+    name, toolchain = left.split(":", 1)
+    return LazyLayerSpec(name=name.strip(), toolchain=toolchain.strip(), archive_path=Path(path_str.strip()))
+
+
 def _cmd_server_run(args: argparse.Namespace) -> int:
     require_compute_node()
     toolchains = dict(_parse_toolchain_binding(item) for item in args.toolchain)
-    layers = tuple(_parse_layer_binding(item) for item in args.layer)
+    layers = tuple(_parse_layer_binding(item) for item in (args.layer or ()))
+    lazy_layers = tuple(_parse_lazy_layer_binding(item) for item in (args.lazy_layer or ()))
     cfg = ServerConfig(
         work_root=args.work_root,
         socket_path=args.socket,
@@ -296,6 +305,8 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         toolchain_packs_dir=args.toolchain_packs_dir,
         max_ensure_mem_pct=args.max_ensure_mem_pct,
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
+        lazy_layers=lazy_layers,
+        max_lazy_layers=args.max_lazy_layers,
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -780,7 +791,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--work-root", type=Path, required=True)
     p_srun.add_argument("--socket", type=Path, required=True)
     p_srun.add_argument("--toolchain", action="append", required=True, help="TAG=/path/to/lean_home (repeatable).")
-    p_srun.add_argument("--layer", action="append", required=True, help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
+    p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
+    p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
+    p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
