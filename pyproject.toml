@@ -32,3 +32,10 @@ lean-klone = "lean_klone.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+lean_klone = [
+    "eval/verifier/lakefile.toml",
+    "eval/verifier/*.lean",
+    "eval/verifier/Verifier/*.lean",
+]

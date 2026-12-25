@@ -26,12 +26,22 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                             alias.name == "lean_klone.tasks" or alias.name.startswith("lean_klone.tasks."),
                             f"core module {py_file.name} must not import {alias.name}",
                         )
+                        if py_file.name != "cli.py":
+                            self.assertFalse(
+                                alias.name == "lean_klone.eval" or alias.name.startswith("lean_klone.eval."),
+                                f"core runtime module {py_file.name} must not import {alias.name}",
+                            )
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
                     self.assertFalse(
                         mod == "tasks" or mod.startswith("tasks.") or "lean_klone.tasks" in mod,
                         f"core module {py_file.name} must not import from {mod!r}",
                     )
+                    if py_file.name != "cli.py":
+                        self.assertFalse(
+                            mod == "eval" or mod.startswith("eval.") or "lean_klone.eval" in mod,
+                            f"core runtime module {py_file.name} must not import from {mod!r}",
+                        )
                     for alias in node.names:
                         if node.level > 0 and mod == "":
                             self.assertNotEqual(
@@ -39,6 +49,12 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                                 "tasks",
                                 f"core module {py_file.name} must not relative-import tasks",
                             )
+                            if py_file.name != "cli.py":
+                                self.assertNotEqual(
+                                    alias.name,
+                                    "eval",
+                                    f"core runtime module {py_file.name} must not relative-import eval",
+                                )
 
     def test_importing_core_and_cli_never_loads_tasks_at_runtime(self) -> None:
         code = (
