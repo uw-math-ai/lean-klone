@@ -25,7 +25,7 @@ import threading
 import time
 import tomllib
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from .packs import lean_file_to_module, manifest_pins_are_subset, read_manifest_package_pins
 from .validation import ValidationError
@@ -348,6 +348,28 @@ class CompileServerClient:
     def layers(self) -> list[dict[str, Any]]:
         return list(self._request("GET", "/v1/layers").get("layers", []))
 
+    def delete_layer(self, name: str, *, toolchain: str | None = None) -> dict[str, Any]:
+        """Delete an unreferenced promoted/derived layer on the server."""
+        path = f"/v1/layers/{quote(name, safe='')}"
+        if toolchain is not None:
+            path = f"{path}?{urlencode({'toolchain': toolchain})}"
+        return self._request("DELETE", path)
+
+    def list_layer_aliases(self) -> list[dict[str, Any]]:
+        """List registered moving layer aliases."""
+        return list(self._request("GET", "/v1/layer-aliases").get("aliases", []))
+
+    def set_layer_alias(self, alias: str, layer: str, *, toolchain: str | None = None) -> dict[str, Any]:
+        """Create or atomically move a layer alias to an immutable concrete layer."""
+        payload: dict[str, Any] = {"layer": layer}
+        if toolchain is not None:
+            payload["toolchain"] = toolchain
+        return self._request("PUT", f"/v1/layer-aliases/{quote(alias, safe='')}", payload)
+
+    def delete_layer_alias(self, alias: str) -> dict[str, Any]:
+        """Delete a layer alias without deleting the target snapshot layer."""
+        return self._request("DELETE", f"/v1/layer-aliases/{quote(alias, safe='')}")
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         return list(self._request("GET", "/v1/workspaces").get("workspaces", []))
 
@@ -648,6 +670,25 @@ class CompileServerClient:
         return self._request(
             "POST",
             f"/v1/workspaces/{workspace_id}/promote-layer",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
+    def fork_workspace(
+        self,
+        source_workspace_id: str,
+        target_workspace_id: str,
+        *,
+        busy_wait_s: float | None = None,
+        timeout_s: float = 300.0,
+    ) -> dict[str, Any]:
+        """Create an independent copy-on-write fork of `source_workspace_id`."""
+        payload: dict[str, Any] = {"target_workspace_id": target_workspace_id}
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{quote(source_workspace_id, safe='')}/fork",
             payload,
             timeout=timeout_s + 30.0,
         )
@@ -1130,6 +1171,12 @@ class WorkClient:
     def promote_layer(self, *, name: str | None = None) -> dict[str, Any]:
         return self._call_with_retry(
             lambda: self.client.promote_layer(self.context.workspace_id, name=name),
+            allow_resync=False,
+        )
+
+    def fork(self, target_workspace_id: str) -> dict[str, Any]:
+        return self._call_with_retry(
+            lambda: self.client.fork_workspace(self.context.workspace_id, target_workspace_id),
             allow_resync=False,
         )
 

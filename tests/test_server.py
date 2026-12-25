@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -43,15 +44,19 @@ from lean_klone.custodian import (
 from lean_klone.http_api import CompileHttpServer
 from lean_klone.server import CompileServerEngine, ServerConfig
 from lean_klone.store import (
+    BlobStore,
     LazyLayerSpec,
     TrustedBaseLayer,
+    UntrustedDerivedLayer,
     find_missing_upstream_imports,
     publish_package_build_artifacts,
+    sha256_bytes,
 )
 from lean_klone.validation import ValidationError
 from lean_klone.slurm import render_job_script
 
 FAKE_SERVER_LSP = r"""
+import base64
 import contextlib
 import importlib.util
 import io
@@ -2365,6 +2370,622 @@ while True:
             finally:
                 srv_full.close()
                 t_full.join(timeout=5.0)
+
+    def test_promote_layer_is_strictly_immutable_and_rejects_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "UWCommons" / "Snap.lean").write_text("module\ndef v := 1\n", encoding="utf-8")
+
+                self.assertTrue(cli.sync("ws-prom", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                prom1 = cli.promote_layer("ws-prom", name="snap-v1")
+                self.assertTrue(prom1["ok"])
+                snap_dir = work_root / "promoted-layers" / "snap-v1"
+                self.assertTrue(snap_dir.is_dir())
+                sentinel = snap_dir / ".immutable-sentinel"
+                sentinel.write_text("do-not-overwrite\n", encoding="utf-8")
+                orig_ino = snap_dir.stat().st_ino
+
+                # Mutating workspace and promoting under the same name MUST fail with 409 layer_already_exists
+                # and leave the existing snapshot directory completely untouched.
+                (proj / "UWCommons" / "Snap.lean").write_text("module\ndef v := 2\n", encoding="utf-8")
+                self.assertTrue(cli.sync("ws-prom", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                with self.assertRaises(ClientApiError) as dup_err:
+                    cli.promote_layer("ws-prom", name="snap-v1")
+                self.assertEqual(dup_err.exception.status, 409)
+                self.assertEqual(dup_err.exception.code, "layer_already_exists")
+                self.assertIn("immutable", dup_err.exception.message)
+                self.assertTrue(sentinel.is_file())
+                self.assertEqual(snap_dir.stat().st_ino, orig_ino)
+                self.assertIn("def v := 1", (snap_dir / "UWCommons" / "Snap.lean").read_text(encoding="utf-8"))
+
+                # Colliding with an existing base layer name also fails with 409 layer_already_exists.
+                with self.assertRaises(ClientApiError) as base_err:
+                    cli.promote_layer("ws-prom", name="uwc-base")
+                self.assertEqual(base_err.exception.status, 409)
+                self.assertEqual(base_err.exception.code, "layer_already_exists")
+
+                # Pre-existing directory on disk under promoted-layers must never be deleted either.
+                preexisting = work_root / "promoted-layers" / "preexisting-dir"
+                preexisting.mkdir(parents=True)
+                marker = preexisting / "keep.txt"
+                marker.write_text("keep", encoding="utf-8")
+                with self.assertRaises(ClientApiError) as disk_err:
+                    cli.promote_layer("ws-prom", name="preexisting-dir")
+                self.assertEqual(disk_err.exception.status, 409)
+                self.assertEqual(disk_err.exception.code, "layer_already_exists")
+                self.assertTrue(marker.is_file())
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_moving_layer_aliases_isolate_active_workspaces_and_route_new_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=3,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                self.assertEqual(cli.list_layer_aliases(), [])
+
+                # Build two distinct promoted snapshots: cfsg-v1 and cfsg-v2.
+                proj = root / "proj"
+                (proj / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "UWCommons" / "Snap.lean").write_text("module\ndef ver := 1\n", encoding="utf-8")
+                self.assertTrue(cli.sync("ws-builder", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                ws_builder_dir = work_root / "workspaces" / "ws-builder"
+                v1_olean = ws_builder_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "V1.olean"
+                v1_olean.parent.mkdir(parents=True, exist_ok=True)
+                v1_olean.write_bytes(b"v1-artifact")
+                cli.promote_layer("ws-builder", name="cfsg-v1")
+
+                (proj / "UWCommons" / "Snap.lean").write_text("module\ndef ver := 2\n", encoding="utf-8")
+                self.assertTrue(cli.sync("ws-builder", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                v2_olean = ws_builder_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "V2.olean"
+                v2_olean.write_bytes(b"v2-artifact")
+                cli.promote_layer("ws-builder", name="cfsg-v2")
+
+                # Reject alias colliding with concrete layer, unknown target, or bad identifier.
+                with self.assertRaises(ClientApiError) as col_err:
+                    cli.set_layer_alias("cfsg-v1", "cfsg-v2")
+                self.assertEqual(col_err.exception.status, 409)
+                self.assertEqual(col_err.exception.code, "alias_conflicts_with_layer")
+
+                with self.assertRaises(ClientApiError) as unk_err:
+                    cli.set_layer_alias("cfsg-latest", "no-such-layer")
+                self.assertEqual(unk_err.exception.status, 404)
+                self.assertEqual(unk_err.exception.code, "unknown_layer")
+
+                with self.assertRaises(ClientApiError) as bad_err:
+                    cli.set_layer_alias("bad alias!", "cfsg-v1")
+                self.assertEqual(bad_err.exception.status, 400)
+
+                # Set cfsg-latest -> cfsg-v1.
+                set1 = cli.set_layer_alias("cfsg-latest", "cfsg-v1")
+                self.assertEqual(set1, {"ok": True, "alias": "cfsg-latest", "layer": "cfsg-v1", "toolchain": "v4.36.0"})
+                self.assertEqual(
+                    cli.list_layer_aliases(),
+                    [{"alias": "cfsg-latest", "layer": "cfsg-v1", "toolchain": "v4.36.0"}],
+                )
+
+                # Promoting a concrete layer with an active alias name is rejected.
+                with self.assertRaises(ClientApiError) as prom_alias_err:
+                    cli.promote_layer("ws-builder", name="cfsg-latest")
+                self.assertEqual(prom_alias_err.exception.status, 409)
+                self.assertEqual(prom_alias_err.exception.code, "alias_conflicts_with_layer")
+
+                # Active workspace created via alias resolves and pins to immutable cfsg-v1.
+                self.assertTrue(cli.sync("ws-v1-worker", proj, toolchain="v4.36.0", base_layer="cfsg-latest")["applied"])
+                ws_map = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertEqual(ws_map["ws-v1-worker"]["base_layer"], "cfsg-v1")
+                self.assertTrue(
+                    (work_root / "workspaces" / "ws-v1-worker" / ".lake/build/lib/lean/UWCommons/V1.olean").is_file()
+                )
+                self.assertFalse(
+                    (work_root / "workspaces" / "ws-v1-worker" / ".lake/build/lib/lean/UWCommons/V2.olean").exists()
+                )
+                eph1 = cli.ephemeral_check("cfsg-latest", "theorem ok : True := trivial\n")
+                self.assertEqual(eph1["base_layer"], "cfsg-v1")
+
+                # Move alias cfsg-latest -> cfsg-v2.
+                set2 = cli.set_layer_alias("cfsg-latest", "cfsg-v2", toolchain="v4.36.0")
+                self.assertEqual(set2["layer"], "cfsg-v2")
+
+                # Existing workspace pinned to cfsg-v1 stays completely untouched!
+                ws_map2 = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertEqual(ws_map2["ws-v1-worker"]["base_layer"], "cfsg-v1")
+                self.assertTrue(cli.check("ws-v1-worker", ["UWCommons/Snap.lean"])["ok"])
+                self.assertTrue(
+                    (work_root / "workspaces" / "ws-v1-worker" / ".lake/build/lib/lean/UWCommons/V1.olean").is_file()
+                )
+
+                # New workspace and ephemeral requests via cfsg-latest land on cfsg-v2!
+                self.assertTrue(cli.sync("ws-v2-worker", proj, toolchain="v4.36.0", base_layer="cfsg-latest")["applied"])
+                ws_map3 = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertEqual(ws_map3["ws-v2-worker"]["base_layer"], "cfsg-v2")
+                self.assertTrue(
+                    (work_root / "workspaces" / "ws-v2-worker" / ".lake/build/lib/lean/UWCommons/V2.olean").is_file()
+                )
+                eph2 = cli.ephemeral_check("cfsg-latest", "theorem ok2 : True := trivial\n")
+                self.assertEqual(eph2["base_layer"], "cfsg-v2")
+                goal2 = cli.ephemeral_goal("cfsg-latest", "theorem ok2 : True := trivial\n", 1, 1)
+                self.assertEqual(goal2["base_layer"], "cfsg-v2")
+
+                # CLI alias commands work end-to-end.
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc_list = cli_main(["work", "layer-aliases", "--socket", str(sock)])
+                self.assertEqual(rc_list, 0)
+                self.assertEqual(json.loads(out_buf.getvalue())["aliases"][0]["layer"], "cfsg-v2")
+
+                out_buf2 = io.StringIO()
+                with contextlib.redirect_stdout(out_buf2):
+                    rc_set = cli_main(
+                        ["work", "set-layer-alias", "--socket", str(sock), "--json", "cfsg-stable", "cfsg-v1"]
+                    )
+                self.assertEqual(rc_set, 0)
+                self.assertEqual(json.loads(out_buf2.getvalue())["layer"], "cfsg-v1")
+
+                # Delete aliases (including via CLI).
+                out_del_alias = io.StringIO()
+                with contextlib.redirect_stdout(out_del_alias):
+                    rc_da = cli_main(
+                        ["work", "delete-layer-alias", "--socket", str(sock), "--json", "cfsg-stable"]
+                    )
+                self.assertEqual(rc_da, 0)
+                self.assertEqual(json.loads(out_del_alias.getvalue()), {"ok": True, "deleted": "cfsg-stable"})
+                self.assertEqual(cli.delete_layer_alias("cfsg-latest"), {"ok": True, "deleted": "cfsg-latest"})
+                self.assertEqual(cli.list_layer_aliases(), [])
+                with self.assertRaises(ClientApiError) as del_missing:
+                    cli.delete_layer_alias("cfsg-latest")
+                self.assertEqual(del_missing.exception.status, 404)
+                self.assertEqual(del_missing.exception.code, "unknown_layer_alias")
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_delete_layer_refcounting_and_max_promoted_layers_lru_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_promoted_layers=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "UWCommons" / "M.lean").write_text("module\ndef m := 1\n", encoding="utf-8")
+                self.assertTrue(cli.sync("ws-src", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+
+                # 1. Refuses deleting trusted base layer with 403 and unknown layer with 404.
+                with self.assertRaises(ClientApiError) as base_del:
+                    cli.delete_layer("uwc-base")
+                self.assertEqual(base_del.exception.status, 403)
+                self.assertEqual(base_del.exception.code, "cannot_delete_base_layer")
+
+                with self.assertRaises(ClientApiError) as unk_del:
+                    cli.delete_layer("does-not-exist")
+                self.assertEqual(unk_del.exception.status, 404)
+                self.assertEqual(unk_del.exception.code, "unknown_layer")
+
+                # 2. Refcount enforcement: workspace ref, alias ref, and derived-layer dependency ref.
+                cli.promote_layer("ws-src", name="p1")
+                self.assertTrue(cli.sync("ws-hold", proj, toolchain="v4.36.0", base_layer="p1")["applied"])
+                cli.set_layer_alias("active-alias", "p1")
+
+                with self.assertRaises(ClientApiError) as in_use_both:
+                    cli.delete_layer("p1")
+                self.assertEqual(in_use_both.exception.status, 409)
+                self.assertEqual(in_use_both.exception.code, "layer_in_use")
+                self.assertIn("ws-hold", in_use_both.exception.details["workspaces"])
+                self.assertIn("active-alias", in_use_both.exception.details["aliases"])
+
+                cli.delete_workspace("ws-hold")
+                with self.assertRaises(ClientApiError) as in_use_alias:
+                    cli.delete_layer("p1")
+                self.assertEqual(in_use_alias.exception.status, 409)
+                self.assertEqual(in_use_alias.exception.code, "layer_in_use")
+
+                # Add a derived layer whose parent_layer points directly to p1.
+                child_dir = work_root / "promoted-layers" / "p1-child"
+                child_dir.mkdir(parents=True)
+                srv.engine.register_layer(
+                    UntrustedDerivedLayer(
+                        name="p1-child",
+                        toolchain="v4.36.0",
+                        path=child_dir,
+                        parent_layer=("v4.36.0", "p1"),
+                    )
+                )
+                cli.delete_layer_alias("active-alias")
+                with self.assertRaises(ClientApiError) as in_use_child:
+                    cli.delete_layer("p1")
+                self.assertEqual(in_use_child.exception.status, 409)
+                self.assertEqual(in_use_child.exception.code, "layer_in_use")
+                self.assertIn("p1-child", in_use_child.exception.details["derived_layers"])
+
+                # Once dependent child is deleted, p1 can be deleted cleanly (including via CLI).
+                self.assertEqual(cli.delete_layer("p1-child", toolchain="v4.36.0")["deleted"], "p1-child")
+                self.assertFalse(child_dir.exists())
+                out_dl = io.StringIO()
+                with contextlib.redirect_stdout(out_dl):
+                    rc_dl = cli_main(["work", "delete-layer", "--socket", str(sock), "--json", "p1"])
+                self.assertEqual(rc_dl, 0)
+                self.assertEqual(json.loads(out_dl.getvalue())["deleted"], "p1")
+                self.assertFalse((work_root / "promoted-layers" / "p1").exists())
+                self.assertNotIn("p1", {r["name"] for r in cli.layers()})
+
+                # 3. Automatic LRU GC above max_promoted_layers=2, never evicting referenced layers.
+                cli.promote_layer("ws-src", name="lru-1")
+                time.sleep(0.01)
+                cli.promote_layer("ws-src", name="lru-2")
+                time.sleep(0.01)
+                cli.promote_layer("ws-src", name="lru-3")
+                names = {r["name"] for r in cli.layers()}
+                self.assertNotIn("lru-1", names)
+                self.assertFalse((work_root / "promoted-layers" / "lru-1").exists())
+                self.assertIn("lru-2", names)
+                self.assertIn("lru-3", names)
+
+                # Pin lru-2 via workspace and lru-3 via alias; promoting lru-4 must NOT evict them.
+                self.assertTrue(cli.sync("ws-pin-2", proj, toolchain="v4.36.0", base_layer="lru-2")["applied"])
+                cli.set_layer_alias("pin-3", "lru-3")
+                time.sleep(0.01)
+                cli.promote_layer("ws-src", name="lru-4")
+                names2 = {r["name"] for r in cli.layers()}
+                self.assertTrue({"lru-2", "lru-3", "lru-4"}.issubset(names2))
+
+                # Promoting lru-5 evicts unreferenced lru-4 while preserving pinned lru-2 and lru-3.
+                time.sleep(0.01)
+                cli.promote_layer("ws-src", name="lru-5")
+                names3 = {r["name"] for r in cli.layers()}
+                self.assertNotIn("lru-4", names3)
+                self.assertFalse((work_root / "promoted-layers" / "lru-4").exists())
+                self.assertTrue({"lru-2", "lru-3", "lru-5"}.issubset(names3))
+
+                # Releasing workspace and alias allows watchdog / GC to trim back to max_promoted_layers=2.
+                cli.delete_workspace("ws-pin-2")
+                cli.delete_layer_alias("pin-3")
+                srv.engine.run_watchdog_tick()
+                promoted_remaining = [
+                    r["name"] for r in cli.layers() if r.get("layer_kind") == "untrusted_derived"
+                ]
+                self.assertEqual(len(promoted_remaining), 2)
+                self.assertIn("lru-5", promoted_remaining)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_cow_workspace_fork_isolates_edits_and_shares_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=3,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "UWCommons" / "Work.lean").write_text("module\ntheorem ok : True := trivial\n", encoding="utf-8")
+
+                s1 = cli.sync("ws-src", proj, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(s1["applied"])
+                src_dir = work_root / "workspaces" / "ws-src"
+                src_olean = src_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Work.olean"
+                src_olean.parent.mkdir(parents=True, exist_ok=True)
+                src_olean.write_bytes(b"compiled-work-olean")
+
+                # Fork ws-src -> ws-fork.
+                fork_res = cli.fork_workspace("ws-src", "ws-fork")
+                self.assertTrue(fork_res["ok"])
+                self.assertEqual(fork_res["source_workspace_id"], "ws-src")
+                self.assertEqual(fork_res["workspace_id"], "ws-fork")
+                self.assertEqual(fork_res["workspace"]["base_layer"], "uwc-base")
+                self.assertEqual(fork_res["workspace"]["manifest_sha256"], s1["manifest_sha256"])
+
+                fork_dir = work_root / "workspaces" / "ws-fork"
+                fork_olean = fork_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Work.olean"
+                self.assertTrue(fork_olean.is_file())
+                self.assertEqual(fork_olean.read_bytes(), b"compiled-work-olean")
+                self.assertTrue((fork_dir / ".lake" / "packages").is_symlink())
+                self.assertEqual(
+                    (fork_dir / ".lake" / "packages").resolve(),
+                    (src_dir / ".lake" / "packages").resolve(),
+                )
+
+                # Reject duplicate target ID and missing source ID.
+                with self.assertRaises(ClientApiError) as exists_err:
+                    cli.fork_workspace("ws-src", "ws-fork")
+                self.assertEqual(exists_err.exception.status, 409)
+                self.assertEqual(exists_err.exception.code, "workspace_exists")
+
+                with self.assertRaises(ClientApiError) as missing_err:
+                    cli.fork_workspace("ws-missing", "ws-fork-2")
+                self.assertEqual(missing_err.exception.status, 404)
+                self.assertEqual(missing_err.exception.code, "workspace_not_found")
+
+                # Mutating fork does NOT touch source, and mutating source does NOT touch fork.
+                proj_fork = root / "proj-fork"
+                (proj_fork / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj_fork / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj_fork / "UWCommons" / "Work.lean").write_text(
+                    "module\ntheorem ok_fork : True := trivial\n", encoding="utf-8"
+                )
+                self.assertTrue(cli.sync("ws-fork", proj_fork, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                fork_olean.write_bytes(b"fork-modified-olean")
+
+                self.assertIn("theorem ok :", (src_dir / "UWCommons" / "Work.lean").read_text(encoding="utf-8"))
+                self.assertEqual(src_olean.read_bytes(), b"compiled-work-olean")
+                self.assertIn("theorem ok_fork :", (fork_dir / "UWCommons" / "Work.lean").read_text(encoding="utf-8"))
+
+                # Independent checks succeed on both source and fork.
+                self.assertTrue(cli.check("ws-src", ["UWCommons/Work.lean"])["ok"])
+                self.assertTrue(cli.check("ws-fork", ["UWCommons/Work.lean"])["ok"])
+
+                # CLI `work fork` works end-to-end.
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc_fork = cli_main(
+                        ["work", "fork", "--socket", str(sock), "--workspace", "ws-src", "--json", "ws-fork-cli"]
+                    )
+                self.assertEqual(rc_fork, 0)
+                self.assertEqual(json.loads(out_buf.getvalue())["workspace_id"], "ws-fork-cli")
+
+                # Forking a workspace on a promoted layer shares its immutable layer and preserves refcounting.
+                cli.promote_layer("ws-src", name="prom-fork-base")
+                self.assertTrue(
+                    cli.sync("ws-prom-src", proj, toolchain="v4.36.0", base_layer="prom-fork-base")["applied"]
+                )
+                prom_fork = cli.fork_workspace("ws-prom-src", "ws-prom-child")
+                self.assertEqual(prom_fork["workspace"]["base_layer"], "prom-fork-base")
+                with self.assertRaises(ClientApiError) as ref_err:
+                    cli.delete_layer("prom-fork-base")
+                self.assertEqual(ref_err.exception.status, 409)
+                self.assertEqual(ref_err.exception.code, "layer_in_use")
+                self.assertEqual(
+                    sorted(ref_err.exception.details["workspaces"]),
+                    ["ws-prom-child", "ws-prom-src"],
+                )
+                cli.delete_workspace("ws-prom-src")
+                with self.assertRaises(ClientApiError) as ref_err2:
+                    cli.delete_layer("prom-fork-base")
+                self.assertEqual(ref_err2.exception.status, 409)
+                self.assertEqual(ref_err2.exception.details["workspaces"], ["ws-prom-child"])
+                cli.delete_workspace("ws-prom-child")
+                self.assertEqual(cli.delete_layer("prom-fork-base")["deleted"], "prom-fork-base")
+
+                # Forking is rejected while draining.
+                cli.drain()
+                with self.assertRaises(ClientApiError) as drain_err:
+                    cli.fork_workspace("ws-src", "ws-after-drain")
+                self.assertEqual(drain_err.exception.status, 503)
+                self.assertEqual(drain_err.exception.code, "backend_draining")
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_blob_store_prune_by_age_and_max_bytes_and_watchdog(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = BlobStore(root / "blobs")
+            b1 = b"a" * 100
+            b2 = b"b" * 200
+            b3 = b"c" * 300
+            h1, h2, h3 = sha256_bytes(b1), sha256_bytes(b2), sha256_bytes(b3)
+            store.store_base64_blobs(
+                {
+                    h1: base64.b64encode(b1).decode("ascii"),
+                    h2: base64.b64encode(b2).decode("ascii"),
+                    h3: base64.b64encode(b3).decode("ascii"),
+                }
+            )
+            # In-flight temp file must never be pruned.
+            inflight = store.path_for(h1).parent / ".tmp-inflight"
+            inflight.write_bytes(b"x" * 50)
+
+            now = time.time()
+            os.utime(store.path_for(h1), (now - 500, now - 500))
+            os.utime(store.path_for(h2), (now - 100, now - 100))
+            os.utime(store.path_for(h3), (now - 10, now - 10))
+            os.utime(inflight, (now - 9999, now - 9999))
+
+            # Reading b1 updates its mtime so it stays hot.
+            self.assertEqual(store.read_blob(h1), b1)
+            self.assertGreater(store.path_for(h1).stat().st_mtime, now - 50)
+
+            # Re-uploading an existing blob also refreshes its mtime.
+            os.utime(store.path_for(h1), (now - 500, now - 500))
+            store.store_base64_blobs({h1: base64.b64encode(b1).decode("ascii")})
+            self.assertGreater(store.path_for(h1).stat().st_mtime, now - 50)
+
+            # Age-based pruning removes only blobs >= max_age_s old.
+            os.utime(store.path_for(h1), (now - 500, now - 500))
+            removed_age, freed_age = store.prune(max_age_s=200.0, now=now)
+            self.assertEqual((removed_age, freed_age), (1, 100))
+            self.assertFalse(store.has_blob(h1))
+            self.assertTrue(store.has_blob(h2))
+            self.assertTrue(store.has_blob(h3))
+            self.assertTrue(inflight.is_file())
+
+            # Byte-cap pruning removes oldest remaining blob (h2) first until <= max_bytes.
+            removed_sz, freed_sz = store.prune(max_bytes=350, now=now)
+            self.assertEqual((removed_sz, freed_sz), (1, 200))
+            self.assertFalse(store.has_blob(h2))
+            self.assertTrue(store.has_blob(h3))
+
+            # Watchdog integration: server prunes blobs via blob_ttl_s and max_blob_store_bytes.
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv-blob"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-blob.jsonl")),
+                cpus=(0, 1),
+                blob_ttl_s=60.0,
+                max_blob_store_bytes=350,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                cli.upload_blobs(
+                    {
+                        h1: base64.b64encode(b1).decode("ascii"),
+                        h2: base64.b64encode(b2).decode("ascii"),
+                        h3: base64.b64encode(b3).decode("ascii"),
+                    }
+                )
+                bs = srv.engine._blob_store
+                now2 = time.time()
+                os.utime(bs.path_for(h1), (now2 - 120, now2 - 120))  # expired by TTL
+                os.utime(bs.path_for(h2), (now2 - 20, now2 - 20))    # exceeds max_blob_store_bytes
+                os.utime(bs.path_for(h3), (now2 - 2, now2 - 2))      # newest survivor (300B <= 350B)
+
+                srv.engine.run_watchdog_tick()
+                self.assertFalse(bs.has_blob(h1))
+                self.assertFalse(bs.has_blob(h2))
+                self.assertTrue(bs.has_blob(h3))
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+            # CLI parser flags for server run.
+            parser = build_parser()
+            ns = parser.parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "w"),
+                    "--socket",
+                    str(root / "s.sock"),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--layer",
+                    f"uwc-base:v4.36.0={layer_dir}",
+                    "--max-promoted-layers",
+                    "4",
+                    "--blob-ttl",
+                    "3600",
+                    "--max-blob-store-gb",
+                    "2.5",
+                ]
+            )
+            self.assertEqual(ns.max_promoted_layers, 4)
+            self.assertEqual(ns.blob_ttl, 3600.0)
+            self.assertEqual(ns.max_blob_store_gb, 2.5)
+
+            # ServerConfig rejects invalid GC bounds.
+            for bad_kwargs in (
+                {"max_promoted_layers": 0},
+                {"blob_ttl_s": -1.0},
+                {"max_blob_store_bytes": -10},
+            ):
+                with self.assertRaises(ValidationError):
+                    ServerConfig(
+                        work_root=root / "bad-cfg",
+                        socket_path=root / "bad.sock",
+                        layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                        toolchains={"v4.36.0": tc_dir},
+                        isolated=False,
+                        **bad_kwargs,
+                    )
 
 
 if __name__ == "__main__":

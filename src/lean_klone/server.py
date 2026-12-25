@@ -175,6 +175,9 @@ class ServerConfig:
     min_ensure_scratch_free_bytes: int = 0
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
+    max_promoted_layers: int | None = None
+    blob_ttl_s: float = 0.0
+    max_blob_store_bytes: int = 0
 
     def __post_init__(self) -> None:
         if not self.layers and not self.lazy_layers:
@@ -191,6 +194,12 @@ class ServerConfig:
             validate_positive_int(self.ephemeral_slots_per_layer, "ephemeral_slots_per_layer")
         if self.max_lazy_layers is not None:
             validate_positive_int(self.max_lazy_layers, "max_lazy_layers")
+        if self.max_promoted_layers is not None:
+            validate_positive_int(self.max_promoted_layers, "max_promoted_layers")
+        if self.blob_ttl_s < 0:
+            raise ValidationError("blob_ttl_s must be non-negative")
+        if self.max_blob_store_bytes < 0:
+            raise ValidationError("max_blob_store_bytes must be non-negative")
         validate_positive_int(self.max_open_files, "max_open_files")
         validate_positive_int(self.max_queued_builds, "max_queued_builds")
         validate_positive_int(self.max_retained_builds, "max_retained_builds")
@@ -313,11 +322,18 @@ class CompileServerEngine:
         self._lazy_locks: dict[tuple[str, str], threading.Lock] = {}
         self._lazy_last_used: dict[tuple[str, str], float] = {}
         self._lazy_pins: dict[tuple[str, str], int] = {}
+        self._layer_aliases: dict[str, tuple[str, str]] = {}
+        self._promoted_last_used: dict[tuple[str, str], float] = {}
+        self._promoted_pins: dict[tuple[str, str], int] = {}
+        self._promoting_layer_names: set[str] = set()
 
         self._host = config.host or socket.gethostname()
         self._started_mono = time.monotonic()
         self._started_utc = utc_now()
         self._last_activity_mono = self._started_mono
+        for lyr in config.layers:
+            if isinstance(lyr, UntrustedDerivedLayer):
+                self._promoted_last_used[(lyr.toolchain, lyr.name)] = self._started_mono
         self._draining = False
         self._stopped = False
         self._memory_reader = memory_reader
@@ -347,6 +363,7 @@ class CompileServerEngine:
         self._ephemeral_cond = threading.Condition()
         self._ephemeral_busy_slots: dict[tuple[str, str], set[int]] = {}
         self._workspaces: dict[str, WorkspaceCustodian] = {}
+        self._creating_workspaces: set[str] = set()
         self._deleting_workspaces: set[str] = set()
         self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
         self._shared_packages: dict[tuple[str, str], Path] = {}
@@ -472,7 +489,10 @@ class CompileServerEngine:
                 raise ValidationError(
                     f"layer {spec.name!r} requires unregistered toolchain {spec.toolchain!r}"
                 )
-            self._layers[(spec.toolchain, spec.name)] = spec
+            key = (spec.toolchain, spec.name)
+            self._layers[key] = spec
+            if isinstance(spec, UntrustedDerivedLayer):
+                self._promoted_last_used.setdefault(key, time.monotonic())
         return spec
 
     def _get_layer_optional(self, key: tuple[str, str]) -> LayerSpec | None:
@@ -676,24 +696,356 @@ class CompileServerEngine:
             self._evict_lazy_layers_if_needed(exclude_key=key)
         return materialized
 
+    def _resolve_alias_key_locked(self, toolchain: str, base_layer: str) -> tuple[str, str]:
+        target = self._layer_aliases.get(base_layer)
+        if target is not None:
+            target_tc, target_name = target
+            if target_tc != toolchain:
+                raise ApiError(
+                    404,
+                    "unknown_layer",
+                    f"layer alias {base_layer!r} targets toolchain {target_tc!r}, not {toolchain!r}",
+                    details={
+                        "alias": base_layer,
+                        "target_toolchain": target_tc,
+                        "target_layer": target_name,
+                    },
+                )
+            return target
+        return (toolchain, base_layer)
+
+    def list_layer_aliases(self) -> list[dict[str, Any]]:
+        """List registered moving layer aliases sorted by alias name."""
+        with self._guard:
+            return [
+                {"alias": alias, "layer": target_name, "toolchain": target_tc}
+                for alias, (target_tc, target_name) in sorted(self._layer_aliases.items())
+            ]
+
+    def set_layer_alias(
+        self,
+        alias: str,
+        target_layer: str,
+        *,
+        toolchain: str | None = None,
+    ) -> dict[str, Any]:
+        """Create or atomically repoint a moving alias to an existing concrete snapshot layer."""
+        self._require_not_draining()
+        self._touch_activity()
+        try:
+            validate_identifier(alias, "alias")
+            validate_identifier(target_layer, "layer")
+            if toolchain is not None:
+                validate_version_tag(toolchain)
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+
+        with self._guard:
+            if (
+                any(name == alias for _, name in self._layers)
+                or any(name == alias for _, name in self._lazy_layers)
+                or alias in self._promoting_layer_names
+            ):
+                raise ApiError(
+                    409,
+                    "alias_conflicts_with_layer",
+                    f"alias {alias!r} conflicts with an existing concrete layer",
+                    details={"alias": alias},
+                )
+            avail, avail_names = self._layer_inventory_locked()
+            if toolchain is not None:
+                target_key = (toolchain, target_layer)
+                if target_key not in self._layers and target_key not in self._lazy_layers:
+                    raise ApiError(
+                        404,
+                        "unknown_layer",
+                        f"layer ({toolchain}, {target_layer}) is not registered on this server",
+                        details={"available_layers": avail_names, "available": avail},
+                    )
+                resolved_tc, resolved_name = target_key
+            else:
+                matched_keys = sorted(
+                    {
+                        *(k for k in self._layers if k[1] == target_layer),
+                        *(k for k in self._lazy_layers if k[1] == target_layer),
+                    }
+                )
+                if not matched_keys:
+                    raise ApiError(
+                        404,
+                        "unknown_layer",
+                        f"no registered layer named {target_layer!r}",
+                        details={"available_layers": avail_names, "available": avail},
+                    )
+                if len(matched_keys) > 1:
+                    tcs = ", ".join(sorted(tc for tc, _ in matched_keys))
+                    raise ApiError(
+                        400,
+                        "ambiguous_layer",
+                        f"layer {target_layer!r} is registered for multiple toolchains ({tcs}); pass toolchain explicitly",
+                    )
+                resolved_tc, resolved_name = matched_keys[0]
+
+            self._layer_aliases[alias] = (resolved_tc, resolved_name)
+            target_spec = self._layers.get((resolved_tc, resolved_name))
+            if isinstance(target_spec, UntrustedDerivedLayer):
+                self._promoted_last_used[(resolved_tc, resolved_name)] = time.monotonic()
+
+        self._evict_promoted_layers_if_needed()
+        return {
+            "ok": True,
+            "alias": alias,
+            "layer": resolved_name,
+            "toolchain": resolved_tc,
+        }
+
+    def delete_layer_alias(self, alias: str) -> dict[str, Any]:
+        """Remove a layer alias without deleting its target snapshot layer."""
+        self._touch_activity()
+        try:
+            validate_identifier(alias, "alias")
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+        with self._guard:
+            if alias not in self._layer_aliases:
+                raise ApiError(
+                    404,
+                    "unknown_layer_alias",
+                    f"layer alias {alias!r} is not registered on this server",
+                )
+            del self._layer_aliases[alias]
+        self._evict_promoted_layers_if_needed()
+        return {"ok": True, "deleted": alias}
+
+    def _promoted_layer_refs_locked(
+        self,
+        key: tuple[str, str],
+    ) -> tuple[list[str], list[str], list[str], int]:
+        ws_refs = sorted(
+            ws.workspace_id
+            for ws in self._workspaces.values()
+            if (ws.layer.toolchain, ws.layer.name) == key
+            or (isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer == key)
+        )
+        alias_refs = sorted(alias for alias, target in self._layer_aliases.items() if target == key)
+        derived_refs = sorted(
+            other.name
+            for k2, other in self._layers.items()
+            if k2 != key and isinstance(other, UntrustedDerivedLayer) and other.parent_layer == key
+        )
+        pins = self._promoted_pins.get(key, 0)
+        return ws_refs, alias_refs, derived_refs, pins
+
+    def _promoted_layer_in_use_keys_locked(self) -> set[tuple[str, str]]:
+        in_use: set[tuple[str, str]] = {k for k, cnt in self._promoted_pins.items() if cnt > 0}
+        for ws in self._workspaces.values():
+            in_use.add((ws.layer.toolchain, ws.layer.name))
+            if isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer is not None:
+                in_use.add(ws.layer.parent_layer)
+        for target_key in self._layer_aliases.values():
+            in_use.add(target_key)
+        for lyr in self._layers.values():
+            if isinstance(lyr, UntrustedDerivedLayer) and lyr.parent_layer is not None:
+                in_use.add(lyr.parent_layer)
+        return in_use
+
+    def _cleanup_promoted_layer_files(
+        self,
+        spec: UntrustedDerivedLayer,
+        own_shared_parent: Path | None,
+        shared_lock: threading.Lock | None,
+    ) -> None:
+        promoted_root = self.promoted_layers_dir.resolve()
+        try:
+            resolved_layer = spec.path.resolve()
+        except OSError:
+            resolved_layer = spec.path
+        if resolved_layer != promoted_root and resolved_layer.is_relative_to(promoted_root):
+            shutil.rmtree(spec.path, ignore_errors=True)
+        if own_shared_parent is not None:
+            if shared_lock is not None:
+                with shared_lock:
+                    shutil.rmtree(own_shared_parent, ignore_errors=True)
+            else:
+                shutil.rmtree(own_shared_parent, ignore_errors=True)
+
+    def _pop_promoted_layer_locked(
+        self,
+        key: tuple[str, str],
+    ) -> tuple[UntrustedDerivedLayer, Path | None, threading.Lock | None]:
+        spec = self._layers.pop(key)
+        assert isinstance(spec, UntrustedDerivedLayer)
+        self._promoted_last_used.pop(key, None)
+        shared_dir = self._shared_packages.pop(key, None)
+        own_shared_parent: Path | None = None
+        shared_lock: threading.Lock | None = None
+        expected_parent = (self.work_root / "shared-packages" / f"{spec.name}-{spec.toolchain}").resolve()
+        if shared_dir is not None:
+            try:
+                if shared_dir.parent.resolve() == expected_parent:
+                    own_shared_parent = shared_dir.parent
+                    shared_lock = self._shared_packages_locks.get(key)
+            except OSError:
+                pass
+        return spec, own_shared_parent, shared_lock
+
+    def _evict_promoted_layers_if_needed(
+        self,
+        *,
+        exclude_key: tuple[str, str] | None = None,
+    ) -> list[tuple[str, str]]:
+        cap = self.config.max_promoted_layers
+        if cap is None:
+            return []
+        evicted: list[tuple[str, str]] = []
+        while True:
+            with self._guard:
+                promoted_keys = [
+                    k for k, lyr in self._layers.items() if isinstance(lyr, UntrustedDerivedLayer)
+                ]
+                if len(promoted_keys) <= cap:
+                    break
+                in_use = self._promoted_layer_in_use_keys_locked()
+                if exclude_key is not None:
+                    in_use.add(exclude_key)
+                candidates = [k for k in promoted_keys if k not in in_use]
+                if not candidates:
+                    break
+                victim = min(candidates, key=lambda k: (self._promoted_last_used.get(k, 0.0), k))
+                spec, own_shared_parent, shared_lock = self._pop_promoted_layer_locked(victim)
+            self._cleanup_promoted_layer_files(spec, own_shared_parent, shared_lock)
+            evicted.append(victim)
+        if evicted:
+            self._evict_lazy_layers_if_needed()
+        return evicted
+
+    def delete_layer(self, name: str, *, toolchain: str | None = None) -> dict[str, Any]:
+        """Delete an unreferenced promoted (`UntrustedDerivedLayer`) layer from memory and scratch."""
+        self._touch_activity()
+        try:
+            validate_identifier(name, "layer.name")
+            if toolchain is not None:
+                validate_version_tag(toolchain)
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+
+        with self._guard:
+            if toolchain is not None:
+                key = (toolchain, name)
+                if key in self._lazy_layers and key not in self._layers:
+                    raise ApiError(
+                        403,
+                        "cannot_delete_base_layer",
+                        f"layer {name!r} is a trusted base layer and cannot be deleted",
+                        details={"layer": name, "toolchain": toolchain},
+                    )
+                spec = self._layers.get(key)
+                if spec is None:
+                    avail, avail_names = self._layer_inventory_locked()
+                    raise ApiError(
+                        404,
+                        "unknown_layer",
+                        f"layer ({toolchain}, {name}) is not registered on this server",
+                        details={"available_layers": avail_names, "available": avail},
+                    )
+            else:
+                matched_keys = sorted(
+                    {
+                        *(k for k in self._layers if k[1] == name),
+                        *(k for k in self._lazy_layers if k[1] == name),
+                    }
+                )
+                if not matched_keys:
+                    avail, avail_names = self._layer_inventory_locked()
+                    raise ApiError(
+                        404,
+                        "unknown_layer",
+                        f"no registered layer named {name!r}",
+                        details={"available_layers": avail_names, "available": avail},
+                    )
+                if len(matched_keys) > 1:
+                    tcs = ", ".join(sorted(tc for tc, _ in matched_keys))
+                    raise ApiError(
+                        400,
+                        "ambiguous_layer",
+                        f"layer {name!r} is registered for multiple toolchains ({tcs}); pass toolchain explicitly",
+                    )
+                key = matched_keys[0]
+                if key in self._lazy_layers and key not in self._layers:
+                    raise ApiError(
+                        403,
+                        "cannot_delete_base_layer",
+                        f"layer {name!r} is a trusted base layer and cannot be deleted",
+                        details={"layer": name, "toolchain": key[0]},
+                    )
+                spec = self._layers[key]
+
+            if not isinstance(spec, UntrustedDerivedLayer):
+                raise ApiError(
+                    403,
+                    "cannot_delete_base_layer",
+                    f"layer {spec.name!r} is a trusted base layer and cannot be deleted",
+                    details={"layer": spec.name, "toolchain": spec.toolchain},
+                )
+
+            ws_refs, alias_refs, derived_refs, pins = self._promoted_layer_refs_locked(key)
+            if ws_refs or alias_refs or derived_refs or pins > 0:
+                raise ApiError(
+                    409,
+                    "layer_in_use",
+                    f"layer {spec.name!r} is still referenced and cannot be deleted",
+                    details={
+                        "layer": spec.name,
+                        "toolchain": spec.toolchain,
+                        "workspaces": ws_refs,
+                        "aliases": alias_refs,
+                        "derived_layers": derived_refs,
+                        "active_pins": pins,
+                    },
+                )
+
+            popped, own_shared_parent, shared_lock = self._pop_promoted_layer_locked(key)
+
+        self._cleanup_promoted_layer_files(popped, own_shared_parent, shared_lock)
+        self._evict_lazy_layers_if_needed()
+        return {"ok": True, "deleted": popped.name, "toolchain": popped.toolchain}
+
     @contextlib.contextmanager
     def _pinned_layer(self, toolchain: str, base_layer: str) -> Any:
-        key = (toolchain, base_layer)
+        with self._guard:
+            key = self._resolve_alias_key_locked(toolchain, base_layer)
         spec = self._materialize_lazy_layer(key, pin=True)
         is_lazy = key in self._lazy_layers
+        is_promoted = isinstance(spec, UntrustedDerivedLayer)
+        if is_promoted:
+            with self._guard:
+                self._promoted_last_used[key] = time.monotonic()
+                self._promoted_pins[key] = self._promoted_pins.get(key, 0) + 1
         try:
             yield spec
         finally:
-            if is_lazy:
-                with self._guard:
+            with self._guard:
+                if is_lazy:
                     cur = self._lazy_pins.get(key, 0)
                     if cur <= 1:
                         self._lazy_pins.pop(key, None)
                     else:
                         self._lazy_pins[key] = cur - 1
+                if is_promoted:
+                    cur_p = self._promoted_pins.get(key, 0)
+                    if cur_p <= 1:
+                        self._promoted_pins.pop(key, None)
+                    else:
+                        self._promoted_pins[key] = cur_p - 1
 
     def _resolve_layer(self, toolchain: str, base_layer: str) -> LayerSpec:
-        return self._materialize_lazy_layer((toolchain, base_layer), pin=False)
+        with self._guard:
+            key = self._resolve_alias_key_locked(toolchain, base_layer)
+        spec = self._materialize_lazy_layer(key, pin=False)
+        if isinstance(spec, UntrustedDerivedLayer):
+            with self._guard:
+                self._promoted_last_used[key] = time.monotonic()
+        return spec
 
     def store_blobs(self, blobs: Mapping[str, str]) -> dict[str, Any]:
         """Stage base64-encoded content-addressed blobs for subsequent chunked workspace syncs."""
@@ -909,6 +1261,14 @@ class CompileServerEngine:
                 409,
                 "workspace_busy",
                 f"workspace {workspace_id!r} is currently being deleted; retry shortly",
+                retryable=True,
+                details={"workspace_id": workspace_id},
+            )
+        if workspace_id in self._creating_workspaces:
+            raise ApiError(
+                409,
+                "workspace_busy",
+                f"workspace {workspace_id!r} is currently being created; retry shortly",
                 retryable=True,
                 details={"workspace_id": workspace_id},
             )
@@ -1266,6 +1626,7 @@ class CompileServerEngine:
                     if sha in decoded_blobs:
                         tmp_file.write_bytes(decoded_blobs[sha])
                     else:
+                        self._blob_store.touch_blob(sha)
                         shutil.copyfile(self._blob_store.path_for(sha), tmp_file)
                     replace_file(tmp_file, target)
                 finally:
@@ -1468,7 +1829,10 @@ class CompileServerEngine:
                 if base_candidate.is_file() and not base_candidate.is_symlink() and sha256_file(base_candidate) == sha:
                     to_copy_from_base.append((rel, sha))
                     continue
-                if sha in decoded_blobs or self._blob_store.has_blob(sha):
+                if sha in decoded_blobs:
+                    to_write.append((rel, sha))
+                elif self._blob_store.has_blob(sha):
+                    self._blob_store.touch_blob(sha)
                     to_write.append((rel, sha))
                 elif sha not in need_blobs_set:
                     need_blobs_set.add(sha)
@@ -2030,7 +2394,7 @@ class CompileServerEngine:
         name: str | None = None,
         busy_wait_s: float | None = None,
     ) -> dict[str, Any]:
-        """Promote a warm workspace's built `.lake/build` into a reusable read-only `UntrustedDerivedLayer`."""
+        """Promote a warm workspace's built `.lake/build` into a strictly immutable `UntrustedDerivedLayer`."""
         self._require_not_draining()
         self._require_scratch_headroom()
         self._touch_activity()
@@ -2046,57 +2410,260 @@ class CompileServerEngine:
             except ValidationError as exc:
                 raise ApiError(400, "invalid_request", str(exc)) from exc
 
-            trusted_parent = self._materializer.resolve_trusted_layer(rec.layer)
-            parent_key = (trusted_parent.toolchain, trusted_parent.name) if trusted_parent is not None else None
-            shared_pkgs = self._ensure_shared_packages(rec.layer)
-
+            key = (rec.layer.toolchain, layer_name)
             dst = self.promoted_layers_dir / layer_name
-            stage = self.promoted_layers_dir / f".stage-{layer_name}-{uuid.uuid4().hex[:8]}"
-            stage.mkdir(parents=True, exist_ok=True)
+            with self._guard:
+                if (
+                    key in self._layers
+                    or key in self._lazy_layers
+                    or layer_name in self._promoting_layer_names
+                    or dst.exists()
+                ):
+                    raise ApiError(
+                        409,
+                        "layer_already_exists",
+                        f"layer {layer_name!r} already exists; layers are immutable — choose a new snapshot name and update an alias instead",
+                        details={"layer": layer_name, "toolchain": rec.layer.toolchain},
+                    )
+                if layer_name in self._layer_aliases:
+                    raise ApiError(
+                        409,
+                        "alias_conflicts_with_layer",
+                        f"layer name {layer_name!r} conflicts with an existing layer alias",
+                        details={"layer": layer_name},
+                    )
+                self._promoting_layer_names.add(layer_name)
+
             try:
-                for entry in sorted(rec.path.iterdir()):
-                    if entry.name in (".git", ".lake"):
-                        continue
-                    target = stage / entry.name
-                    if entry.is_dir():
-                        _reflink_copy(entry, target)
-                    elif entry.is_file():
-                        shutil.copy2(entry, target)
-                dst_lake = stage / ".lake"
-                dst_lake.mkdir(exist_ok=True)
-                src_build = rec.path / ".lake" / "build"
-                if src_build.is_dir():
-                    _reflink_copy(src_build, dst_lake / "build")
-                if shared_pkgs is not None:
-                    os.symlink(shared_pkgs, dst_lake / "packages")
-                elif (rec.path / ".lake" / "packages").is_dir():
-                    populate_shared_packages_dir(rec.path / ".lake" / "packages", dst_lake / "packages")
+                trusted_parent = self._materializer.resolve_trusted_layer(rec.layer)
+                parent_key = (trusted_parent.toolchain, trusted_parent.name) if trusted_parent is not None else None
+                shared_pkgs = self._ensure_shared_packages(rec.layer)
 
-                if dst.exists():
-                    shutil.rmtree(dst)
-                os.replace(stage, dst)
+                stage = self.promoted_layers_dir / f".stage-{layer_name}-{uuid.uuid4().hex[:8]}"
+                stage.mkdir(parents=True, exist_ok=True)
+                try:
+                    for entry in sorted(rec.path.iterdir()):
+                        if entry.name in (".git", ".lake"):
+                            continue
+                        target = stage / entry.name
+                        if entry.is_dir():
+                            _reflink_copy(entry, target)
+                        elif entry.is_file():
+                            shutil.copy2(entry, target)
+                    dst_lake = stage / ".lake"
+                    dst_lake.mkdir(exist_ok=True)
+                    src_build = rec.path / ".lake" / "build"
+                    if src_build.is_dir():
+                        _reflink_copy(src_build, dst_lake / "build")
+                    if shared_pkgs is not None:
+                        os.symlink(shared_pkgs, dst_lake / "packages")
+                    elif (rec.path / ".lake" / "packages").is_dir():
+                        populate_shared_packages_dir(rec.path / ".lake" / "packages", dst_lake / "packages")
+
+                    if dst.exists():
+                        raise ApiError(
+                            409,
+                            "layer_already_exists",
+                            f"layer {layer_name!r} already exists; layers are immutable — choose a new snapshot name and update an alias instead",
+                            details={"layer": layer_name, "toolchain": rec.layer.toolchain},
+                        )
+                    try:
+                        os.rename(stage, dst)
+                    except OSError as exc:
+                        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                            raise ApiError(
+                                409,
+                                "layer_already_exists",
+                                f"layer {layer_name!r} already exists; layers are immutable — choose a new snapshot name and update an alias instead",
+                                details={"layer": layer_name, "toolchain": rec.layer.toolchain},
+                            ) from exc
+                        raise
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage, ignore_errors=True)
+
+                pins = read_manifest_package_pins(dst) or dict(rec.layer.packages)
+                spec = UntrustedDerivedLayer(
+                    name=layer_name,
+                    toolchain=rec.layer.toolchain,
+                    path=dst,
+                    sha256=manifest_sha,
+                    packages=pins,
+                    allow_metadata_overlay=True,
+                    parent_layer=parent_key,
+                    source_workspace=workspace_id,
+                    artifact_mode=rec.layer.artifact_mode,
+                )
+                with self._guard:
+                    self._layers[key] = spec
+                    now_mono = time.monotonic()
+                    self._promoted_last_used[key] = now_mono
+                    if isinstance(rec.layer, UntrustedDerivedLayer):
+                        self._promoted_last_used[(rec.layer.toolchain, rec.layer.name)] = now_mono
             finally:
-                if stage.exists():
-                    shutil.rmtree(stage, ignore_errors=True)
+                with self._guard:
+                    self._promoting_layer_names.discard(layer_name)
 
-            pins = read_manifest_package_pins(dst) or dict(rec.layer.packages)
-            spec = UntrustedDerivedLayer(
-                name=layer_name,
-                toolchain=rec.layer.toolchain,
-                path=dst,
-                sha256=manifest_sha,
-                packages=pins,
-                allow_metadata_overlay=True,
-                parent_layer=parent_key,
-                source_workspace=workspace_id,
-                artifact_mode=rec.layer.artifact_mode,
-            )
-            self.register_layer(spec)
-            return {
-                "ok": True,
-                "layer": spec.to_dict(),
-                "elapsed_s": round(time.monotonic() - t0, 3),
-            }
+        self._evict_promoted_layers_if_needed(exclude_key=key)
+        return {
+            "ok": True,
+            "layer": spec.to_dict(),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+
+    def fork_workspace(
+        self,
+        source_workspace_id: str,
+        target_workspace_id: str,
+        *,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Create an independent copy-on-write workspace fork sharing `.lake/packages` and cloning `.lake/build`."""
+        self._require_not_draining()
+        self._require_scratch_headroom()
+        self._touch_activity()
+        try:
+            validate_identifier(target_workspace_id, "target_workspace_id")
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_workspace_id", str(exc)) from exc
+
+        src = self._require_workspace(source_workspace_id)
+        layer_key = (src.layer.toolchain, src.layer.name)
+        is_lazy = layer_key in self._lazy_layers
+        is_promoted = isinstance(src.layer, UntrustedDerivedLayer)
+
+        with self._guard:
+            if target_workspace_id in self._workspaces or target_workspace_id in self._creating_workspaces:
+                raise ApiError(
+                    409,
+                    "workspace_exists",
+                    f"workspace {target_workspace_id!r} already exists",
+                    details={"workspace_id": target_workspace_id},
+                )
+            if target_workspace_id in self._deleting_workspaces:
+                raise ApiError(
+                    409,
+                    "workspace_busy",
+                    f"workspace {target_workspace_id!r} is currently being deleted; retry shortly",
+                    retryable=True,
+                    details={"workspace_id": target_workspace_id},
+                )
+            self._creating_workspaces.add(target_workspace_id)
+            if is_lazy:
+                self._lazy_pins[layer_key] = self._lazy_pins.get(layer_key, 0) + 1
+            if is_promoted:
+                self._promoted_pins[layer_key] = self._promoted_pins.get(layer_key, 0) + 1
+
+        t0 = time.monotonic()
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        try:
+            with src.fs_lock, self._scheduler.acquire_non_build_access(source_workspace_id, wait_s=eff_wait):
+                with src.meta_lock:
+                    if src.reclaimed:
+                        raise ApiError(
+                            404,
+                            "workspace_not_found",
+                            f"workspace {source_workspace_id!r} was deleted during fork",
+                            retryable=True,
+                        )
+                    if src.dirty:
+                        raise ApiError(
+                            409,
+                            "workspace_dirty",
+                            f"workspace {source_workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                            retryable=True,
+                            details={"workspace_id": source_workspace_id},
+                        )
+                    copied_files = dict(src.files)
+                    copied_base_meta = dict(src.base_metadata_hashes)
+                    copied_scanned_initial = src.scanned_initial_imports
+
+                shared_pkgs = self._ensure_shared_packages(src.layer)
+                self._require_scratch_headroom()
+
+                dst = self.workspaces_dir / target_workspace_id
+                stage = self.workspaces_dir / f".fork-{target_workspace_id}-{uuid.uuid4().hex[:8]}"
+                stage.mkdir(parents=True, exist_ok=True)
+                try:
+                    for entry in sorted(src.path.iterdir()):
+                        if entry.name in (".git", ".lake"):
+                            continue
+                        target_entry = stage / entry.name
+                        if entry.is_symlink():
+                            os.symlink(os.readlink(entry), target_entry)
+                        elif entry.is_dir():
+                            _reflink_copy(entry, target_entry)
+                        elif entry.is_file():
+                            shutil.copy2(entry, target_entry)
+
+                    dst_lake = stage / ".lake"
+                    dst_lake.mkdir(exist_ok=True)
+                    src_lake = src.path / ".lake"
+                    if src_lake.is_dir():
+                        src_build = src_lake / "build"
+                        if src_build.is_dir():
+                            _reflink_copy(src_build, dst_lake / "build")
+                        for sub in sorted(src_lake.iterdir()):
+                            if sub.name in ("build", "packages"):
+                                continue
+                            dst_sub = dst_lake / sub.name
+                            if sub.is_symlink():
+                                os.symlink(os.readlink(sub), dst_sub)
+                            elif sub.is_dir():
+                                _reflink_copy(sub, dst_sub)
+                            elif sub.is_file():
+                                shutil.copy2(sub, dst_sub)
+
+                    if shared_pkgs is not None:
+                        os.symlink(shared_pkgs, dst_lake / "packages")
+                    elif (src.path / ".lake" / "packages").is_symlink():
+                        os.symlink(os.readlink(src.path / ".lake" / "packages"), dst_lake / "packages")
+                    elif (src.path / ".lake" / "packages").is_dir():
+                        populate_shared_packages_dir(src.path / ".lake" / "packages", dst_lake / "packages")
+
+                    if dst.exists():
+                        shutil.rmtree(dst)
+                    stage.rename(dst)
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage, ignore_errors=True)
+
+                fork_rec = WorkspaceCustodian(
+                    workspace_id=target_workspace_id,
+                    layer=src.layer,
+                    path=dst,
+                    files=copied_files,
+                    base_metadata_hashes=copied_base_meta,
+                    scanned_initial_imports=copied_scanned_initial,
+                )
+                with self._guard:
+                    self._workspaces[target_workspace_id] = fork_rec
+                    if is_promoted:
+                        self._promoted_last_used[layer_key] = time.monotonic()
+                src.touch()
+        finally:
+            with self._guard:
+                self._creating_workspaces.discard(target_workspace_id)
+                if is_lazy:
+                    cur = self._lazy_pins.get(layer_key, 0)
+                    if cur <= 1:
+                        self._lazy_pins.pop(layer_key, None)
+                    else:
+                        self._lazy_pins[layer_key] = cur - 1
+                if is_promoted:
+                    cur_p = self._promoted_pins.get(layer_key, 0)
+                    if cur_p <= 1:
+                        self._promoted_pins.pop(layer_key, None)
+                    else:
+                        self._promoted_pins[layer_key] = cur_p - 1
+
+        return {
+            "ok": True,
+            "source_workspace_id": source_workspace_id,
+            "workspace_id": target_workspace_id,
+            "workspace": fork_rec.snapshot_info(lsp_warm=False).to_dict(),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
 
     def _run_lsp_call(self, rec: WorkspaceCustodian, op_label: str, rel: str, fn: Callable[[], Any]) -> Any:
         oom_before = self._current_oom_kills()
@@ -2217,6 +2784,22 @@ class CompileServerEngine:
 
     def _resolve_layer_for_ephemeral(self, base_layer: str, toolchain: str | None = None) -> LayerSpec:
         validate_identifier(base_layer, "base_layer")
+        with self._guard:
+            alias_target = self._layer_aliases.get(base_layer)
+        if alias_target is not None:
+            target_tc, target_name = alias_target
+            if toolchain is not None and toolchain != target_tc:
+                raise ApiError(
+                    404,
+                    "unknown_layer",
+                    f"layer alias {base_layer!r} targets toolchain {target_tc!r}, not {toolchain!r}",
+                    details={
+                        "alias": base_layer,
+                        "target_toolchain": target_tc,
+                        "target_layer": target_name,
+                    },
+                )
+            return self._resolve_layer(target_tc, target_name)
         if toolchain is not None:
             return self._resolve_layer(toolchain, base_layer)
         with self._guard:
@@ -2532,6 +3115,16 @@ class CompileServerEngine:
             if rec is None:
                 raise ApiError(404, "workspace_not_found", f"workspace {workspace_id!r} not found")
             self._deleting_workspaces.add(workspace_id)
+            layer_key = (rec.layer.toolchain, rec.layer.name)
+            is_promoted = isinstance(rec.layer, UntrustedDerivedLayer)
+            if is_promoted:
+                self._promoted_pins[layer_key] = self._promoted_pins.get(layer_key, 0) + 1
+                with rec.meta_lock:
+                    ws_last_mono = rec.last_used_mono
+                self._promoted_last_used[layer_key] = max(
+                    self._promoted_last_used.get(layer_key, 0.0),
+                    ws_last_mono,
+                )
         try:
             rec.reclaim(
                 cancel_builds=lambda ws, r: self._cancel_workspace_builds(ws, reason=r),
@@ -2547,6 +3140,13 @@ class CompileServerEngine:
         finally:
             with self._guard:
                 self._deleting_workspaces.discard(workspace_id)
+                if is_promoted:
+                    cur_p = self._promoted_pins.get(layer_key, 0)
+                    if cur_p <= 1:
+                        self._promoted_pins.pop(layer_key, None)
+                    else:
+                        self._promoted_pins[layer_key] = cur_p - 1
+        self._evict_promoted_layers_if_needed()
         self._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": workspace_id}
 
@@ -2762,9 +3362,19 @@ class CompileServerEngine:
                 with contextlib.suppress(ApiError):
                     self.delete_workspace(ws_id)
 
+        self._evict_promoted_layers_if_needed()
+        self._prune_blob_store_if_needed()
+
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()
             _, busy_lsp = self._lsp_pool.stats()
             if active_builds == 0 and queued_builds == 0 and busy_lsp == 0:
                 if (now - self._last_activity_mono) >= self.config.idle_timeout_s:
                     self.shutdown()
+
+    def _prune_blob_store_if_needed(self) -> tuple[int, int]:
+        max_age = self.config.blob_ttl_s if self.config.blob_ttl_s > 0 else None
+        max_bytes = self.config.max_blob_store_bytes if self.config.max_blob_store_bytes > 0 else None
+        if max_age is None and max_bytes is None:
+            return 0, 0
+        return self._blob_store.prune(max_age_s=max_age, max_bytes=max_bytes)

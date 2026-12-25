@@ -309,6 +309,9 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
         lazy_layers=lazy_layers,
         max_lazy_layers=args.max_lazy_layers,
+        max_promoted_layers=args.max_promoted_layers,
+        blob_ttl_s=args.blob_ttl,
+        max_blob_store_bytes=int(args.max_blob_store_gb * (1024**3)),
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -425,6 +428,53 @@ def _cmd_work_health(args: argparse.Namespace) -> int:
 
 def _cmd_work_layers(args: argparse.Namespace) -> int:
     _print_json({"ok": True, "layers": _make_client(args).layers()})
+    return 0
+
+
+def _cmd_work_delete_layer(args: argparse.Namespace) -> int:
+    res = _make_client(args).delete_layer(args.name, toolchain=args.toolchain)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"deleted layer {res.get('deleted')} ({res.get('toolchain')})")
+    return 0
+
+
+def _cmd_work_layer_aliases(args: argparse.Namespace) -> int:
+    _print_json({"ok": True, "aliases": _make_client(args).list_layer_aliases()})
+    return 0
+
+
+def _cmd_work_set_layer_alias(args: argparse.Namespace) -> int:
+    res = _make_client(args).set_layer_alias(args.alias, args.layer, toolchain=args.toolchain)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"alias {res.get('alias')} -> {res.get('layer')} ({res.get('toolchain')})")
+    return 0
+
+
+def _cmd_work_delete_layer_alias(args: argparse.Namespace) -> int:
+    res = _make_client(args).delete_layer_alias(args.alias)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"deleted layer alias {res.get('deleted')}")
+    return 0
+
+
+def _cmd_work_fork(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        res = _make_client(args).fork_workspace(args.workspace, args.target)
+    else:
+        res = _make_work_client(args).fork(args.target)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(
+        f"forked {res.get('source_workspace_id')} -> {res.get('workspace_id')} "
+        f"in {float(res.get('elapsed_s', 0.0)):.2f}s"
+    )
     return 0
 
 
@@ -809,6 +859,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
     p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
+    p_srun.add_argument("--max-promoted-layers", type=int, help="Optional LRU cap on retained promoted layers on scratch (default: unlimited).")
+    p_srun.add_argument("--blob-ttl", type=float, default=0.0, help="Prune cached sync blobs older than this many seconds (0 disables).")
+    p_srun.add_argument("--max-blob-store-gb", type=float, default=0.0, help="Cap on-disk sync blob store size in GiB, pruning oldest blobs first (0 disables).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
@@ -905,11 +958,33 @@ def build_parser() -> argparse.ArgumentParser:
     for wname, wfn, whelp in (
         ("health", _cmd_work_health, "Query compile-server health and capacity counters."),
         ("layers", _cmd_work_layers, "List registered base layers on the compile server."),
+        ("layer-aliases", _cmd_work_layer_aliases, "List registered moving layer aliases on the compile server."),
         ("workspaces", _cmd_work_workspaces, "List active workspaces on the compile server."),
     ):
         sp = work_sub.add_parser(wname, help=whelp)
         _add_conn_args(sp)
         sp.set_defaults(func=wfn)
+
+    p_wsla = work_sub.add_parser("set-layer-alias", help="Create or repoint a moving layer alias to an immutable layer.")
+    _add_conn_args(p_wsla)
+    p_wsla.add_argument("alias", help="Alias name to create or move.")
+    p_wsla.add_argument("layer", help="Target concrete immutable layer name.")
+    p_wsla.add_argument("--toolchain", help="Optional toolchain tag when multiple layers share a name.")
+    p_wsla.add_argument("--json", action="store_true")
+    p_wsla.set_defaults(func=_cmd_work_set_layer_alias)
+
+    p_wdla = work_sub.add_parser("delete-layer-alias", help="Delete a moving layer alias.")
+    _add_conn_args(p_wdla)
+    p_wdla.add_argument("alias", help="Alias name to delete.")
+    p_wdla.add_argument("--json", action="store_true")
+    p_wdla.set_defaults(func=_cmd_work_delete_layer_alias)
+
+    p_wdl = work_sub.add_parser("delete-layer", help="Delete an unreferenced promoted layer from the server.")
+    _add_conn_args(p_wdl)
+    p_wdl.add_argument("name", help="Promoted layer name to delete.")
+    p_wdl.add_argument("--toolchain", help="Optional toolchain tag when multiple layers share a name.")
+    p_wdl.add_argument("--json", action="store_true")
+    p_wdl.set_defaults(func=_cmd_work_delete_layer)
 
     p_wstat = work_sub.add_parser("status", help="Show resolved project, workspace, layer, and compile-server status.")
     _add_work_args(p_wstat)
@@ -969,6 +1044,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_work_args(p_wprom)
     p_wprom.add_argument("--name", help="Optional registered layer name.")
     p_wprom.set_defaults(func=_cmd_work_promote_layer)
+
+    p_wfork = work_sub.add_parser("fork", help="Create an independent copy-on-write fork of an existing remote workspace.")
+    _add_work_args(p_wfork)
+    p_wfork.add_argument("target", help="New target workspace ID.")
+    p_wfork.set_defaults(func=_cmd_work_fork)
 
     p_wens = work_sub.add_parser("ensure-env", help="Ensure a dependency base layer exists for a toolchain + manifest packages.")
     _add_conn_args(p_wens)

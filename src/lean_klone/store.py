@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -387,20 +388,32 @@ class BlobStore:
         self.root_dir = root_dir
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def _touch_path(path: Path) -> None:
+        with contextlib.suppress(OSError):
+            os.utime(path, None)
+
     def path_for(self, sha256_hex: str) -> Path:
         return self.root_dir / sha256_hex[:2] / sha256_hex
 
     def has_blob(self, sha256_hex: str) -> bool:
         return self.path_for(sha256_hex).is_file()
 
+    def touch_blob(self, sha256_hex: str) -> None:
+        p = self.path_for(sha256_hex)
+        if p.is_file():
+            self._touch_path(p)
+
     def read_blob(self, sha256_hex: str) -> bytes | None:
         p = self.path_for(sha256_hex)
         if not p.is_file():
             return None
         try:
-            return p.read_bytes()
+            data = p.read_bytes()
         except OSError:
             return None
+        self._touch_path(p)
+        return data
 
     def store_base64_blobs(
         self,
@@ -432,11 +445,93 @@ class BlobStore:
                     os.replace(tmp, dst)
                 finally:
                     tmp.unlink(missing_ok=True)
+            else:
+                self._touch_path(dst)
             if on_blob is not None:
                 on_blob(key, raw)
             stored += 1
             total_bytes += len(raw)
         return stored, total_bytes
+
+    def prune(
+        self,
+        *,
+        max_age_s: float | None = None,
+        max_bytes: int | None = None,
+        now: float | None = None,
+    ) -> tuple[int, int]:
+        """Prune blobs older than `max_age_s` and oldest-first above `max_bytes`.
+
+        Returns `(removed_files, freed_bytes)`. Skips dot-prefixed temp files so
+        in-flight uploads are never removed.
+        """
+        if max_age_s is not None and max_age_s < 0:
+            raise ValidationError("max_age_s must be non-negative")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValidationError("max_bytes must be non-negative")
+        if max_age_s is None and max_bytes is None:
+            return 0, 0
+        if not self.root_dir.is_dir():
+            return 0, 0
+
+        eff_now = time.time() if now is None else float(now)
+        entries: list[tuple[float, int, Path]] = []
+        for bucket in self.root_dir.iterdir():
+            if not bucket.is_dir() or bucket.name.startswith("."):
+                continue
+            try:
+                children = list(bucket.iterdir())
+            except OSError:
+                continue
+            for entry in children:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                entries.append((st.st_mtime, st.st_size, entry))
+
+        removed_files = 0
+        freed_bytes = 0
+        survivors: list[tuple[float, int, Path]] = []
+
+        if max_age_s is not None:
+            for mtime, size, path in entries:
+                if (eff_now - mtime) >= max_age_s:
+                    try:
+                        path.unlink()
+                        removed_files += 1
+                        freed_bytes += size
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        survivors.append((mtime, size, path))
+                else:
+                    survivors.append((mtime, size, path))
+        else:
+            survivors = entries
+
+        if max_bytes is not None:
+            total_bytes = sum(size for _, size, _ in survivors)
+            if total_bytes > max_bytes:
+                survivors.sort(key=lambda item: (item[0], str(item[2])))
+                for _mtime, size, path in survivors:
+                    if total_bytes <= max_bytes:
+                        break
+                    try:
+                        path.unlink()
+                        removed_files += 1
+                        freed_bytes += size
+                        total_bytes -= size
+                    except FileNotFoundError:
+                        total_bytes -= size
+                    except OSError:
+                        continue
+
+        return removed_files, freed_bytes
 
 
 class TraceRecorder:

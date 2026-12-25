@@ -159,6 +159,38 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and parts == ["v1", "layers"]:
                 _reply(200, {"ok": True, "layers": engine.layers()})
                 return
+            if method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "layers"]:
+                tc_vals = qs.get("toolchain")
+                tc_arg = tc_vals[0] if tc_vals and tc_vals[0] else None
+                res_del_layer = engine.delete_layer(parts[2], toolchain=tc_arg)
+                trace_meta = {"layer": parts[2], "toolchain": res_del_layer.get("toolchain")}
+                _reply(200, res_del_layer)
+                return
+            if method == "GET" and parts == ["v1", "layer-aliases"]:
+                _reply(200, {"ok": True, "aliases": engine.list_layer_aliases()})
+                return
+            if len(parts) == 3 and parts[:2] == ["v1", "layer-aliases"]:
+                alias_name = parts[2]
+                if method == "PUT":
+                    body = self._read_json_body()
+                    raw_layer = body.get("layer")
+                    if not isinstance(raw_layer, str) or not raw_layer.strip():
+                        raise ApiError(400, "invalid_request", "missing required field 'layer'")
+                    raw_tc = body.get("toolchain")
+                    tc_arg = str(raw_tc) if raw_tc is not None else None
+                    res_alias = engine.set_layer_alias(alias_name, raw_layer.strip(), toolchain=tc_arg)
+                    trace_meta = {
+                        "alias": alias_name,
+                        "layer": res_alias.get("layer"),
+                        "toolchain": res_alias.get("toolchain"),
+                    }
+                    _reply(200, res_alias)
+                    return
+                if method == "DELETE":
+                    res_del_alias = engine.delete_layer_alias(alias_name)
+                    trace_meta = {"alias": alias_name}
+                    _reply(200, res_del_alias)
+                    return
             if method == "GET" and parts == ["v1", "workspaces"]:
                 _reply(200, {"ok": True, "workspaces": [w.to_dict() for w in engine.list_workspaces()]})
                 return
@@ -367,6 +399,18 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
                     _reply(201, promoted)
                     return
+                if method == "POST" and action == "fork":
+                    raw_target = body.get("target_workspace_id")
+                    if not isinstance(raw_target, str) or not raw_target.strip():
+                        raise ApiError(400, "invalid_request", "missing required field 'target_workspace_id'")
+                    forked = engine.fork_workspace(
+                        ws_id,
+                        raw_target.strip(),
+                        busy_wait_s=body.get("busy_wait_s"),
+                    )
+                    trace_meta = {"target_workspace_id": forked.get("workspace_id")}
+                    _reply(201, forked)
+                    return
                 if method == "POST" and action == "materialize":
                     res_mat = engine.materialize_workspace_imports(
                         ws_id,
@@ -476,6 +520,9 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
 
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
