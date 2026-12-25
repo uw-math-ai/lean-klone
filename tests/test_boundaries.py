@@ -46,7 +46,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             "lean_klone.packs, lean_klone.scratch, lean_klone.slurm, "
             "lean_klone.runtime, lean_klone.hashing, lean_klone.config, "
             "lean_klone.store, lean_klone.custodian, lean_klone.server, "
-            "lean_klone.client, lean_klone.http_api\n"
+            "lean_klone.client, lean_klone.http_api, lean_klone.proxy\n"
             "print('BOUNDARY_OK')\n"
         )
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}

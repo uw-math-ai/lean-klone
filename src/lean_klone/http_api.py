@@ -508,8 +508,61 @@ def write_ready_metadata(config: ServerConfig, engine: CompileServerEngine) -> P
         tmp.unlink(missing_ok=True)
 
 
+def _pointer_matches_owner(pointer_file: Path, *, job_id: str, socket_path: str) -> bool:
+    """Return True if `pointer_file` currently points to `(job_id, socket_path)`."""
+    try:
+        data = json.loads(pointer_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("job_id") == job_id and data.get("socket_path") == socket_path
+
+
+def write_pointer_metadata(
+    config: ServerConfig,
+    engine: CompileServerEngine,
+    *,
+    state: str = "ready",
+    only_if_owner: bool = False,
+) -> Path | None:
+    """Atomically write a zero-secret `0600` active-server pointer file.
+
+    When `only_if_owner=True` (used on drain/shutdown), the file is updated only if its
+    current `job_id` and `socket_path` match this server so an exiting server never
+    clobbers a newer replacement server's pointer.
+    """
+    if config.pointer_file is None:
+        return None
+    sock_str = str(config.socket_path)
+    if only_if_owner and not _pointer_matches_owner(
+        config.pointer_file, job_id=config.job_id, socket_path=sock_str
+    ):
+        return None
+    payload = {
+        "schema": 1,
+        "state": state,
+        "job_id": config.job_id,
+        "host": engine.health().host,
+        "socket_path": sock_str,
+        "started_utc": engine.started_utc,
+        "walltime_s": config.walltime_s,
+        "layers": engine.layers(),
+        "toolchains": engine.registered_toolchains(),
+    }
+    tmp = config.work_root / f".pointer-{uuid.uuid4().hex[:8]}.json"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        published = atomic_publish_file(tmp, config.pointer_file)
+        os.chmod(published, 0o600)
+        return published
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class CompileHttpServer:
-    """Lifecycle wrapper combining `CompileServerEngine`, Unix-socket HTTP server, and `.ready.json`."""
+    """Lifecycle wrapper combining `CompileServerEngine`, Unix-socket HTTP server, and discovery files."""
 
     def __init__(
         self,
@@ -523,16 +576,43 @@ class CompileHttpServer:
     ) -> None:
         self.config = config
         self._httpd: _ThreadingUnixHTTPServer | None = None
+        self._user_on_shutdown = on_shutdown
+        self._pointer_lock = threading.Lock()
+        self._pointer_stopped = False
         self.engine = CompileServerEngine(
             config,
             memory_reader=memory_reader,
             limits_reader=limits_reader,
             session_pss_reader=session_pss_reader,
             env_builder=env_builder,
-            on_shutdown=on_shutdown or self._request_http_shutdown,
+            on_drain=self._on_engine_drain,
+            on_shutdown=self._on_engine_shutdown,
         )
         self._httpd = _ThreadingUnixHTTPServer(config.socket_path, self.engine)
         self._ready_published = write_ready_metadata(config, self.engine)
+        self._pointer_published = write_pointer_metadata(config, self.engine, state="ready")
+
+    def _on_engine_drain(self) -> None:
+        with self._pointer_lock:
+            if self._pointer_stopped:
+                return
+            with contextlib.suppress(Exception):
+                write_pointer_metadata(self.config, self.engine, state="draining", only_if_owner=True)
+
+    def _mark_pointer_stopped(self) -> None:
+        with self._pointer_lock:
+            if self._pointer_stopped:
+                return
+            self._pointer_stopped = True
+            with contextlib.suppress(Exception):
+                write_pointer_metadata(self.config, self.engine, state="stopped", only_if_owner=True)
+
+    def _on_engine_shutdown(self) -> None:
+        self._mark_pointer_stopped()
+        if self._user_on_shutdown is not None:
+            self._user_on_shutdown()
+        else:
+            self._request_http_shutdown()
 
     def _request_http_shutdown(self) -> None:
         httpd = self._httpd
@@ -556,6 +636,7 @@ class CompileHttpServer:
             self.close()
 
     def close(self) -> None:
+        self._mark_pointer_stopped()
         self.engine.shutdown()
         if self._httpd is not None:
             with contextlib.suppress(Exception):

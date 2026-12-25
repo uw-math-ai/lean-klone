@@ -35,7 +35,7 @@ from .custodian import (
     purge_module_artifacts,
 )
 from .hashing import content_sha, layered_content_sha
-from .http_api import CompileHttpServer, write_ready_metadata
+from .http_api import CompileHttpServer, write_pointer_metadata, write_ready_metadata
 from .lsp import (
     WATCHED_FILE_CHANGED,
     WATCHED_FILE_CREATED,
@@ -81,6 +81,7 @@ from .packs import (
     verify_base_layer_tar,
     verify_pack_tar,
 )
+from .proxy import PointerTarget, RolloverProxyServer
 from .runtime import (
     HostResourceLimits,
     Runner,
@@ -152,9 +153,11 @@ __all__ = [
     "PackReceipt",
     "PackVerificationReport",
     "PackagePin",
+    "PointerTarget",
     "RepoPackVerifier",
     "RepoPin",
     "ResourceProfile",
+    "RolloverProxyServer",
     "Runner",
     "ServerConfig",
     "ServerHealth",
@@ -210,5 +213,6 @@ __all__ = [
     "validate_version_tag",
     "verify_base_layer_tar",
     "verify_pack_tar",
+    "write_pointer_metadata",
     "write_ready_metadata",
 ]

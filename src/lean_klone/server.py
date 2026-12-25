@@ -136,6 +136,7 @@ class ServerConfig:
     isolated: bool = True
     lsp_server_argv: tuple[str, ...] | None = None
     ready_file: Path | None = None
+    pointer_file: Path | None = None
     job_id: str = "local"
     host: str = ""
     walltime_s: int | None = None
@@ -262,6 +263,7 @@ class CompileServerEngine:
         limits_reader: Callable[[], HostResourceLimits] | None = None,
         session_pss_reader: Callable[[str, LeanLspSession], int] | None = None,
         env_builder: Callable[[Path, str, Sequence[Mapping[str, str]], Path, bool], None] | None = None,
+        on_drain: Callable[[], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -321,6 +323,7 @@ class CompileServerEngine:
         self._memory_reader = memory_reader
         self._limits_reader = limits_reader
         self._env_builder = env_builder
+        self._on_drain = on_drain
         self._on_shutdown = on_shutdown
         self._memory_soft_limit_bytes: int | None = (
             int(config.mem_gb * (1024**3) * config.memory_soft_limit_pct / 100) if config.mem_gb is not None else None
@@ -2550,6 +2553,9 @@ class CompileServerEngine:
     def drain(self) -> dict[str, Any]:
         with self._guard:
             self._draining = True
+        if self._on_drain is not None:
+            with contextlib.suppress(Exception):
+                self._on_drain()
         return {"ok": True, "state": "draining"}
 
     def shutdown(self) -> None:
