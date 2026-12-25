@@ -417,12 +417,190 @@ while True:
                 pass
             with LeanLspSession(proj, inbox=fake_inbox, isolated=True, old=False, init_timeout=10.0):
                 pass
+            with LeanLspSession(
+                proj,
+                inbox=fake_inbox,
+                isolated=True,
+                report_delay_ms=None,
+                init_timeout=10.0,
+            ):
+                pass
+            with LeanLspSession(
+                proj,
+                inbox=fake_inbox,
+                isolated=True,
+                report_delay_ms=25,
+                max_memory_mb=4096,
+                max_heartbeats=250000,
+                init_timeout=10.0,
+            ):
+                pass
 
             lines = argv_log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 2)
-            self.assertTrue(lines[0].endswith(" lake --old serve"), lines[0])
-            self.assertTrue(lines[1].endswith(" lake serve"), lines[1])
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(lines[0].endswith(" lake --old serve -- -Dserver.reportDelayMs=0"), lines[0])
+            self.assertTrue(lines[1].endswith(" lake serve -- -Dserver.reportDelayMs=0"), lines[1])
             self.assertNotIn("--old", lines[1])
+            self.assertTrue(lines[2].endswith(" lake --old serve"), lines[2])
+            self.assertTrue(
+                lines[3].endswith(
+                    " lake --old serve -- -Dserver.reportDelayMs=25 -M 4096 -DmaxHeartbeats=250000"
+                ),
+                lines[3],
+            )
+
+            # Validation errors for invalid latency/memory/heartbeat/frame/dependency options.
+            for kwargs in (
+                {"report_delay_ms": -1},
+                {"report_delay_ms": True},
+                {"max_memory_mb": 0},
+                {"max_memory_mb": False},
+                {"max_heartbeats": 0},
+                {"max_frame_bytes": 0},
+                {"dependency_build_mode": "invalid"},
+            ):
+                with self.assertRaises(ValidationError, msg=f"expected ValidationError for {kwargs}"):
+                    LeanLspSession(proj, server_argv=argv, **kwargs)
+
+    def test_init_options_dependency_build_mode_frame_guard_and_idle_did_close(self) -> None:
+        inspect_lsp = r"""
+import json, pathlib, sys
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        log({"op": "init", "initializationOptions": msg["params"].get("initializationOptions")})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], td["text"])
+        log({
+            "op": "open",
+            "uri": td["uri"],
+            "has_dep_mode": "dependencyBuildMode" in msg["params"],
+            "dependencyBuildMode": msg["params"].get("dependencyBuildMode"),
+        })
+    elif m == "textDocument/didChange":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], msg["params"]["contentChanges"][0]["text"])
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "OVERSIZED_FRAME" in text:
+            # Emit a header claiming more bytes than max_frame_bytes without sending huge payload.
+            sys.stdout.buffer.write(b"Content-Length: 999999\r\n\r\n")
+            sys.stdout.buffer.flush()
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m == "$/lean/plainGoal":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"goals": ["⊢ True"]}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "A.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+            (proj / "B.lean").write_text("theorem b : True := trivial\n", encoding="utf-8")
+            (proj / "Big.lean").write_text("-- OVERSIZED_FRAME\n", encoding="utf-8")
+            srv = root / "inspect_lsp.py"
+            srv.write_text(inspect_lsp, encoding="utf-8")
+
+            # 1. Verify editDelay=0, hasWidgets=False, explicit dependencyBuildMode, and close_idle_files.
+            ev1 = root / "ev1.jsonl"
+            with LeanLspSession(
+                proj,
+                server_argv=[sys.executable, str(srv), str(ev1)],
+                dependency_build_mode="never",
+            ) as sess:
+                self.assertTrue(sess.check("A.lean").ok)
+                self.assertTrue(sess.check("B.lean").ok)
+                self.assertEqual(sess.open_files, ("A.lean", "B.lean"))
+
+                # Backdate A.lean only; refresh B.lean via goal().
+                uri_a = (proj / "A.lean").resolve().as_uri()
+                now = time.monotonic()
+                sess._uri_last_used[uri_a] = now - 60.0
+                self.assertEqual(sess.goal("B.lean", 1, 1), ["⊢ True"])
+
+                self.assertEqual(sess.close_idle_files(0.0, now=now), [])
+                closed = sess.close_idle_files(30.0, now=now)
+                self.assertEqual(closed, ["A.lean"])
+                self.assertEqual(sess.open_files, ("B.lean",))
+                self.assertTrue(sess.is_alive())
+
+            events1 = [json.loads(ln) for ln in ev1.read_text(encoding="utf-8").splitlines()]
+            init_ev = next(e for e in events1 if e["op"] == "init")
+            self.assertEqual(init_ev["initializationOptions"], {"editDelay": 0, "hasWidgets": False})
+            open_evs = [e for e in events1 if e["op"] == "open"]
+            self.assertTrue(all(e["has_dep_mode"] and e["dependencyBuildMode"] == "never" for e in open_evs))
+            close_evs = [e for e in events1 if e["op"] == "close"]
+            self.assertEqual(len(close_evs), 1)
+            self.assertTrue(close_evs[0]["uri"].endswith("/A.lean"))
+
+            # 2. Default dependencyBuildMode: "never" when isolated and not rw_lake, omitted when rw_lake=True.
+            ev2 = root / "ev2.jsonl"
+            fake_inbox = root / "fake-inbox"
+            fake_inbox.write_text(
+                f"#!/usr/bin/env bash\nexec {sys.executable} {srv} {ev2}\n",
+                encoding="utf-8",
+            )
+            fake_inbox.chmod(0o755)
+            with LeanLspSession(proj, inbox=fake_inbox, isolated=True, rw_lake=False) as sess_ro:
+                self.assertTrue(sess_ro.check("A.lean").ok)
+            with LeanLspSession(proj, inbox=fake_inbox, isolated=True, rw_lake=True) as sess_rw:
+                self.assertTrue(sess_rw.check("A.lean").ok)
+            events2 = [json.loads(ln) for ln in ev2.read_text(encoding="utf-8").splitlines()]
+            opens2 = [e for e in events2 if e["op"] == "open"]
+            self.assertEqual(len(opens2), 2)
+            self.assertEqual(opens2[0]["dependencyBuildMode"], "never")
+            self.assertFalse(opens2[1]["has_dep_mode"])
+
+            # 3. Oversized frame rejection raises RuntimeError without allocating huge buffer.
+            ev3 = root / "ev3.jsonl"
+            with LeanLspSession(
+                proj,
+                server_argv=[sys.executable, str(srv), str(ev3)],
+                max_frame_bytes=1024,
+            ) as sess_big:
+                with self.assertRaises(RuntimeError) as ctx:
+                    sess_big.check("Big.lean", retry_on_crash=False, timeout=5.0)
+                self.assertIn("exceeds limit 1024", str(ctx.exception))
 
     def test_file_progress_fatal_error_forces_reopen_and_timeout_sends_cancel(self) -> None:
         watchdog_lsp = r"""

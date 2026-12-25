@@ -111,6 +111,7 @@ from .validation import (
     ValidationError,
     validate_build_target,
     validate_identifier,
+    validate_non_negative_int,
     validate_positive_int,
     validate_version_tag,
 )
@@ -161,6 +162,11 @@ class ServerConfig:
     idle_timeout_s: float = 0.0
     workspace_ttl_s: float = 1800.0
     lsp_idle_ttl_s: float = 0.0
+    file_idle_ttl_s: float = 0.0
+    lsp_max_memory_mb: int | None = None
+    lsp_max_heartbeats: int | None = None
+    max_pending_checks_per_workspace: int | None = None
+    ephemeral_cache_size: int = 256
     lsp_init_timeout_s: float = 180.0
     watchdog_interval_s: float = 2.0
     auto_materialize_imports: bool = False
@@ -191,6 +197,13 @@ class ServerConfig:
             validate_positive_int(self.ephemeral_slots_per_layer, "ephemeral_slots_per_layer")
         if self.max_lazy_layers is not None:
             validate_positive_int(self.max_lazy_layers, "max_lazy_layers")
+        if self.lsp_max_memory_mb is not None:
+            validate_positive_int(self.lsp_max_memory_mb, "lsp_max_memory_mb")
+        if self.lsp_max_heartbeats is not None:
+            validate_positive_int(self.lsp_max_heartbeats, "lsp_max_heartbeats")
+        if self.max_pending_checks_per_workspace is not None:
+            validate_positive_int(self.max_pending_checks_per_workspace, "max_pending_checks_per_workspace")
+        validate_non_negative_int(self.ephemeral_cache_size, "ephemeral_cache_size")
         validate_positive_int(self.max_open_files, "max_open_files")
         validate_positive_int(self.max_queued_builds, "max_queued_builds")
         validate_positive_int(self.max_retained_builds, "max_retained_builds")
@@ -214,6 +227,7 @@ class ServerConfig:
             self.idle_timeout_s < 0
             or self.workspace_ttl_s < 0
             or self.lsp_idle_ttl_s < 0
+            or self.file_idle_ttl_s < 0
             or self.default_busy_wait_s < 0
             or self.default_build_timeout_s <= 0
             or self.materialize_timeout_s <= 0
@@ -344,6 +358,10 @@ class CompileServerEngine:
 
         self._guard = threading.RLock()
         self._ensure_lock = threading.Lock()
+        self._ws_pending_lock = threading.Lock()
+        self._ws_pending_checks: dict[str, int] = {}
+        self._ephemeral_cache_lock = threading.Lock()
+        self._ephemeral_cache: OrderedDict[tuple[str, str, str, str, str], LspCheckResult] = OrderedDict()
         self._ephemeral_cond = threading.Condition()
         self._ephemeral_busy_slots: dict[tuple[str, str], set[int]] = {}
         self._workspaces: dict[str, WorkspaceCustodian] = {}
@@ -466,6 +484,12 @@ class CompileServerEngine:
             self._toolchains[tag] = resolved
         return resolved
 
+    def _invalidate_ephemeral_cache_for_layer(self, key: tuple[str, str]) -> None:
+        with self._ephemeral_cache_lock:
+            stale_keys = [ck for ck in self._ephemeral_cache if (ck[0], ck[1]) == key]
+            for ck in stale_keys:
+                self._ephemeral_cache.pop(ck, None)
+
     def register_layer(self, spec: LayerSpec) -> LayerSpec:
         with self._guard:
             if spec.toolchain not in self._toolchains:
@@ -473,6 +497,7 @@ class CompileServerEngine:
                     f"layer {spec.name!r} requires unregistered toolchain {spec.toolchain!r}"
                 )
             self._layers[(spec.toolchain, spec.name)] = spec
+        self._invalidate_ephemeral_cache_for_layer((spec.toolchain, spec.name))
         return spec
 
     def _get_layer_optional(self, key: tuple[str, str]) -> LayerSpec | None:
@@ -569,6 +594,7 @@ class CompileServerEngine:
                                 shutil.rmtree(shared_parent, ignore_errors=True)
                         else:
                             shutil.rmtree(shared_parent, ignore_errors=True)
+                    self._invalidate_ephemeral_cache_for_layer(victim)
                     evicted.append(victim)
                 else:
                     skipped.add(victim)
@@ -717,6 +743,8 @@ class CompileServerEngine:
             lean_num_threads=self._lsp_threads_per_session,
             cpus=self.lsp_cpu_slice,
             max_open_files=self.config.max_open_files,
+            max_memory_mb=self.config.lsp_max_memory_mb,
+            max_heartbeats=self.config.lsp_max_heartbeats,
         )
 
     def _current_memory_bytes(self) -> int:
@@ -2129,6 +2157,37 @@ class CompileServerEngine:
                 details={"cause": reason, "file": rel},
             ) from exc
 
+    @contextlib.contextmanager
+    def _acquire_workspace_check_mailbox(self, workspace_id: str) -> Any:
+        cap = self.config.max_pending_checks_per_workspace
+        if cap is None:
+            yield
+            return
+        with self._ws_pending_lock:
+            cur = self._ws_pending_checks.get(workspace_id, 0)
+            if cur >= cap:
+                raise ApiError(
+                    503,
+                    "server_overloaded",
+                    f"workspace {workspace_id!r} already has {cur} pending check/goal requests (limit {cap}); retry shortly",
+                    retryable=True,
+                    details={
+                        "workspace_id": workspace_id,
+                        "pending_checks": cur,
+                        "max_pending_checks_per_workspace": cap,
+                    },
+                )
+            self._ws_pending_checks[workspace_id] = cur + 1
+        try:
+            yield
+        finally:
+            with self._ws_pending_lock:
+                rem = self._ws_pending_checks.get(workspace_id, 0) - 1
+                if rem <= 0:
+                    self._ws_pending_checks.pop(workspace_id, None)
+                else:
+                    self._ws_pending_checks[workspace_id] = rem
+
     def check_files(
         self,
         workspace_id: str,
@@ -2147,36 +2206,37 @@ class CompileServerEngine:
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
 
-        with self._check_gate.acquire(deadline=deadline):
-            with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
-                for rel in rel_files:
-                    if not (rec.path / rel).is_file():
-                        raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
-                self._auto_materialize_for_files(rec, rel_files)
-                rem_acquire = max(0.1, deadline - time.monotonic())
-                with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
-                    results: list[LspCheckResult] = []
+        with self._acquire_workspace_check_mailbox(workspace_id):
+            with self._check_gate.acquire(deadline=deadline):
+                with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
                     for rel in rel_files:
-                        rem_call = max(0.1, deadline - time.monotonic())
-                        res = self._run_lsp_call(
-                            rec,
-                            "check",
-                            rel,
-                            lambda r=rel, t=rem_call: sess.check(
-                                r,
-                                timeout=t,
-                                retry_on_crash=True,
-                                cancel_check=cancel_check,
-                            ),
-                        )
-                        if res.recovered:
-                            with rec.meta_lock:
-                                rec.lsp_recoveries += 1
-                            with self._guard:
-                                self._lsp_recoveries_total += 1
-                        results.append(res)
-                rec.touch()
-                return results
+                        if not (rec.path / rel).is_file():
+                            raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
+                    self._auto_materialize_for_files(rec, rel_files)
+                    rem_acquire = max(0.1, deadline - time.monotonic())
+                    with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                        results: list[LspCheckResult] = []
+                        for rel in rel_files:
+                            rem_call = max(0.1, deadline - time.monotonic())
+                            res = self._run_lsp_call(
+                                rec,
+                                "check",
+                                rel,
+                                lambda r=rel, t=rem_call: sess.check(
+                                    r,
+                                    timeout=t,
+                                    retry_on_crash=True,
+                                    cancel_check=cancel_check,
+                                ),
+                            )
+                            if res.recovered:
+                                with rec.meta_lock:
+                                    rec.lsp_recoveries += 1
+                                with self._guard:
+                                    self._lsp_recoveries_total += 1
+                            results.append(res)
+                    rec.touch()
+                    return results
 
     def query_goal(
         self,
@@ -2198,22 +2258,23 @@ class CompileServerEngine:
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
 
-        with self._check_gate.acquire(deadline=deadline):
-            with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
-                if not (rec.path / rel).is_file():
-                    raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
-                self._auto_materialize_for_files(rec, (rel,))
-                rem_acquire = max(0.1, deadline - time.monotonic())
-                with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
-                    rem_call = max(0.1, deadline - time.monotonic())
-                    goals = self._run_lsp_call(
-                        rec,
-                        "goal",
-                        rel,
-                        lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check),
-                    )
-                rec.touch()
-                return goals
+        with self._acquire_workspace_check_mailbox(workspace_id):
+            with self._check_gate.acquire(deadline=deadline):
+                with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+                    if not (rec.path / rel).is_file():
+                        raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
+                    self._auto_materialize_for_files(rec, (rel,))
+                    rem_acquire = max(0.1, deadline - time.monotonic())
+                    with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                        rem_call = max(0.1, deadline - time.monotonic())
+                        goals = self._run_lsp_call(
+                            rec,
+                            "goal",
+                            rel,
+                            lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check),
+                        )
+                    rec.touch()
+                    return goals
 
     def _resolve_layer_for_ephemeral(self, base_layer: str, toolchain: str | None = None) -> LayerSpec:
         validate_identifier(base_layer, "base_layer")
@@ -2244,12 +2305,29 @@ class CompileServerEngine:
         tc, name = matched_keys[0]
         return self._resolve_layer(tc, name)
 
-    def _prepare_ephemeral_file(self, rec: WorkspaceCustodian, file_name: str, content: str) -> str:
+    @staticmethod
+    def _validate_ephemeral_relpath(file_name: str) -> str:
         rel = validate_workspace_relpath(file_name)
         if not rel.endswith(".lean"):
             raise ApiError(400, "invalid_request", f"ephemeral file must end with '.lean': {file_name!r}")
         if rel in PROTECTED_METADATA_FILES or Path(rel).name in PROTECTED_METADATA_FILES:
             raise ApiError(400, "invalid_request", f"cannot overwrite protected project metadata file: {rel!r}")
+        return rel
+
+    @staticmethod
+    def _ephemeral_layer_identity(layer: LayerSpec) -> str:
+        if layer.sha256:
+            return layer.sha256
+        sentinel = layer.path / _LAZY_LAYER_OK_SENTINEL
+        target = sentinel if sentinel.is_file() else layer.path
+        try:
+            st = target.stat()
+            return f"{layer.path}:{st.st_ino}:{st.st_mtime_ns}"
+        except OSError:
+            return str(layer.path)
+
+    def _prepare_ephemeral_file(self, rec: WorkspaceCustodian, file_name: str, content: str) -> str:
+        rel = self._validate_ephemeral_relpath(file_name)
         target = rec.path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -2319,7 +2397,32 @@ class CompileServerEngine:
         """Statelessly check raw Lean file content against a warm base layer without workspace sync."""
         self._require_not_draining()
         self._touch_activity()
+        rel = self._validate_ephemeral_relpath(file_name)
         layer = self._resolve_layer_for_ephemeral(base_layer, toolchain)
+        cache_cap = self.config.ephemeral_cache_size
+        content_sha: str | None = None
+        if cache_cap > 0:
+            content_sha = sha256_bytes(content.encode("utf-8"))
+            cache_key = (
+                layer.toolchain,
+                layer.name,
+                self._ephemeral_layer_identity(layer),
+                rel,
+                content_sha,
+            )
+            with self._ephemeral_cache_lock:
+                cached = self._ephemeral_cache.get(cache_key)
+                if cached is not None:
+                    self._ephemeral_cache.move_to_end(cache_key)
+                    return layer, LspCheckResult(
+                        file=cached.file,
+                        ok=cached.ok,
+                        diagnostics=cached.diagnostics,
+                        elapsed_s=0.0,
+                        recovered=False,
+                        cache_hit=True,
+                    )
+
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
 
@@ -2349,7 +2452,20 @@ class CompileServerEngine:
                             with self._guard:
                                 self._lsp_recoveries_total += 1
                     rec.touch()
-                    return layer, res
+                    if content_sha is not None and cache_cap > 0 and not res.recovered:
+                        store_key = (
+                            rec.layer.toolchain,
+                            rec.layer.name,
+                            self._ephemeral_layer_identity(rec.layer),
+                            rel,
+                            content_sha,
+                        )
+                        with self._ephemeral_cache_lock:
+                            self._ephemeral_cache[store_key] = res
+                            self._ephemeral_cache.move_to_end(store_key)
+                            while len(self._ephemeral_cache) > cache_cap:
+                                self._ephemeral_cache.popitem(last=False)
+                    return rec.layer, res
 
     def query_goal_ephemeral(
         self,
@@ -2747,6 +2863,8 @@ class CompileServerEngine:
         now = time.monotonic()
         if self.config.lsp_idle_ttl_s > 0:
             self._lsp_pool.evict_idle_older_than(self.config.lsp_idle_ttl_s, now=now)
+        if self.config.file_idle_ttl_s > 0:
+            self._lsp_pool.close_idle_files_older_than(self.config.file_idle_ttl_s, now=now)
 
         if self.config.workspace_ttl_s > 0:
             running_map, queued_map = self._scheduler.workspace_counts()

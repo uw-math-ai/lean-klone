@@ -209,10 +209,12 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
                 trace_meta["toolchain"] = layer.toolchain
                 trace_meta["recovered"] = res.recovered
+                trace_meta["cache_hit"] = res.cache_hit
                 payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
                 payload["base_layer"] = layer.name
                 payload["toolchain"] = layer.toolchain
                 payload["file"] = res.file
+                payload["cache_hit"] = res.cache_hit
                 _reply(200, payload)
                 return
             if method == "POST" and parts == ["v1", "ephemeral", "goal"]:

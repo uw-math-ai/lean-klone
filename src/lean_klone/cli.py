@@ -299,6 +299,11 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         idle_timeout_s=args.idle_timeout,
         workspace_ttl_s=args.workspace_ttl,
         lsp_idle_ttl_s=args.lsp_idle_ttl,
+        file_idle_ttl_s=args.file_idle_ttl,
+        lsp_max_memory_mb=args.lsp_max_memory_mb,
+        lsp_max_heartbeats=args.lsp_max_heartbeats,
+        max_pending_checks_per_workspace=args.max_pending_checks_per_workspace,
+        ephemeral_cache_size=args.ephemeral_cache_size,
         auto_materialize_imports=args.auto_materialize_imports,
         materialize_timeout_s=args.materialize_timeout,
         lake_config_file=args.lake_config_file,
@@ -844,6 +849,33 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Evict idle warm LSP sessions after this many seconds without deleting workspace files (0 disables).",
+    )
+    p_srun.add_argument(
+        "--file-idle-ttl",
+        type=float,
+        default=0.0,
+        help="Close idle open documents via textDocument/didClose after this many seconds without closing the LSP session (0 disables).",
+    )
+    p_srun.add_argument(
+        "--lsp-max-memory-mb",
+        type=int,
+        help="Optional Lean LSP per-process memory cap passed via lake serve -- -M <MB>.",
+    )
+    p_srun.add_argument(
+        "--lsp-max-heartbeats",
+        type=int,
+        help="Optional Lean LSP maxHeartbeats cap passed via lake serve -- -DmaxHeartbeats=<N>.",
+    )
+    p_srun.add_argument(
+        "--max-pending-checks-per-workspace",
+        type=int,
+        help="Optional max pending check/goal requests per workspace before fast-failing with 503 server_overloaded.",
+    )
+    p_srun.add_argument(
+        "--ephemeral-cache-size",
+        type=int,
+        default=256,
+        help="Bounded in-memory LRU cache entries for stateless ephemeral checks (default: 256, 0 disables).",
     )
     p_srun.add_argument("--auto-materialize-imports", action="store_true", help="Automatically materialize missing upstream package `.olean`s on sync.")
     p_srun.add_argument("--materialize-timeout", type=float, default=600.0)

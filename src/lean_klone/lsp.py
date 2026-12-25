@@ -22,9 +22,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .runtime import read_process_tree_pss_bytes, scrub_container_env
-from .validation import ValidationError, validate_positive_int
+from .validation import ValidationError, validate_non_negative_int, validate_positive_int
 
 _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
+_DEPENDENCY_BUILD_MODES = frozenset({"always", "once", "never"})
 WATCHED_FILE_CREATED = 1
 WATCHED_FILE_CHANGED = 2
 WATCHED_FILE_DELETED = 3
@@ -71,6 +72,7 @@ class LspCheckResult:
     diagnostics: tuple[LspDiagnostic, ...]
     elapsed_s: float
     recovered: bool = False
+    cache_hit: bool = False
 
     @property
     def error_count(self) -> int:
@@ -97,6 +99,8 @@ class LspCheckResult:
         }
         if self.recovered:
             out["recovered"] = True
+        if self.cache_hit:
+            out["cache_hit"] = True
         return out
 
 
@@ -192,6 +196,11 @@ class LeanLspSession:
         cpus: Sequence[int] | None = None,
         max_open_files: int | None = None,
         old: bool = True,
+        report_delay_ms: int | None = 0,
+        max_memory_mb: int | None = None,
+        max_heartbeats: int | None = None,
+        max_frame_bytes: int = 64 * 1024 * 1024,
+        dependency_build_mode: str | None = None,
     ) -> None:
         self.project_dir = Path(project_dir).resolve()
         if not self.project_dir.is_dir():
@@ -200,9 +209,35 @@ class LeanLspSession:
             validate_positive_int(max_open_files, "max_open_files")
         if lean_num_threads is not None:
             validate_positive_int(lean_num_threads, "lean_num_threads")
+        if report_delay_ms is not None:
+            validate_non_negative_int(report_delay_ms, "report_delay_ms")
+        if max_memory_mb is not None:
+            validate_positive_int(max_memory_mb, "max_memory_mb")
+        if max_heartbeats is not None:
+            validate_positive_int(max_heartbeats, "max_heartbeats")
+        validate_positive_int(max_frame_bytes, "max_frame_bytes")
+        if dependency_build_mode is not None:
+            if not isinstance(dependency_build_mode, str) or dependency_build_mode not in _DEPENDENCY_BUILD_MODES:
+                raise ValidationError(
+                    f"dependency_build_mode must be one of {sorted(_DEPENDENCY_BUILD_MODES)}, got {dependency_build_mode!r}"
+                )
+            eff_dep_build_mode: str | None = dependency_build_mode
+        else:
+            eff_dep_build_mode = "never" if (isolated and not rw_lake) else None
         self.max_open_files = max_open_files
+        self._max_frame_bytes = max_frame_bytes
+        self._dependency_build_mode = eff_dep_build_mode
 
         lake_cmd = ["lake", "--old", "serve"] if old else ["lake", "serve"]
+        extra_server_args: list[str] = []
+        if report_delay_ms is not None:
+            extra_server_args.append(f"-Dserver.reportDelayMs={report_delay_ms}")
+        if max_memory_mb is not None:
+            extra_server_args.extend(["-M", str(max_memory_mb)])
+        if max_heartbeats is not None:
+            extra_server_args.append(f"-DmaxHeartbeats={max_heartbeats}")
+        if extra_server_args:
+            lake_cmd = [*lake_cmd, "--", *extra_server_args]
         if server_argv is not None:
             cmd = [str(a) for a in server_argv]
         elif inbox is not None:
@@ -245,6 +280,7 @@ class LeanLspSession:
         self._buf = bytearray()
         self._next_id = 1
         self._versions: OrderedDict[str, int] = OrderedDict()
+        self._uri_last_used: dict[str, float] = {}
         self._texts: dict[str, str] = {}
         self._from_disk: dict[str, bool] = {}
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
@@ -302,6 +338,10 @@ class LeanLspSession:
                         break
                 if length is None:
                     raise RuntimeError("LSP frame missing Content-Length header")
+                if length < 0:
+                    raise RuntimeError(f"LSP frame has negative Content-Length: {length}")
+                if length > self._max_frame_bytes:
+                    raise RuntimeError(f"LSP frame size {length} exceeds limit {self._max_frame_bytes}")
                 total = hdr_end + 4 + length
                 if len(self._buf) >= total:
                     payload = bytes(self._buf[hdr_end + 4 : total])
@@ -409,6 +449,10 @@ class LeanLspSession:
                 "processId": os.getpid(),
                 "rootUri": self.project_dir.as_uri(),
                 "capabilities": {},
+                "initializationOptions": {
+                    "editDelay": 0,
+                    "hasWidgets": False,
+                },
             },
             timeout=timeout,
         )
@@ -418,12 +462,8 @@ class LeanLspSession:
         if self.max_open_files is None or incoming_uri in self._versions:
             return
         while len(self._versions) >= self.max_open_files:
-            oldest_uri, _ = self._versions.popitem(last=False)
-            self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": oldest_uri}}})
-            self._texts.pop(oldest_uri, None)
-            self._from_disk.pop(oldest_uri, None)
-            self._diagnostics.pop(oldest_uri, None)
-            self._setup_failed_uris.discard(oldest_uri)
+            oldest_uri = next(iter(self._versions))
+            self._close_uri(oldest_uri)
 
     def _sync_file(self, file_path: Path | str, content: str | None = None) -> tuple[str, str]:
         full, rel, uri = self._resolve_file(file_path)
@@ -433,13 +473,16 @@ class LeanLspSession:
             self._evict_lru_if_needed(uri)
             self._versions[uri] = 1
             self._diagnostics[uri] = ()
+            did_open_params: dict[str, Any] = {
+                "textDocument": {"uri": uri, "languageId": "lean4", "version": 1, "text": text},
+            }
+            if self._dependency_build_mode is not None:
+                did_open_params["dependencyBuildMode"] = self._dependency_build_mode
             self._send(
                 {
                     "jsonrpc": "2.0",
                     "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {"uri": uri, "languageId": "lean4", "version": 1, "text": text},
-                    },
+                    "params": did_open_params,
                 }
             )
         else:
@@ -459,6 +502,7 @@ class LeanLspSession:
             )
         self._texts[uri] = text
         self._from_disk[uri] = from_disk
+        self._uri_last_used[uri] = time.monotonic()
         return rel, uri
 
     def notify_watched_files(self, changes: Sequence[tuple[Path | str, int]]) -> None:
@@ -478,11 +522,24 @@ class LeanLspSession:
         if uri in self._versions:
             self._send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": uri}}})
             self._versions.pop(uri, None)
+            self._uri_last_used.pop(uri, None)
             self._texts.pop(uri, None)
             self._from_disk.pop(uri, None)
             self._diagnostics.pop(uri, None)
             self._setup_failed_uris.discard(uri)
             self._fatal_progress_uris.discard(uri)
+
+    def close_idle_files(self, max_idle_s: float, *, now: float | None = None) -> list[str]:
+        """Close open documents idle for at least `max_idle_s` seconds while keeping `lake serve` warm."""
+        if max_idle_s <= 0:
+            return []
+        cur = time.monotonic() if now is None else now
+        closed: list[str] = []
+        for uri in list(self._versions.keys()):
+            if (cur - self._uri_last_used.get(uri, 0.0)) >= max_idle_s:
+                self._close_uri(uri)
+                closed.append(self._rel_from_uri(uri))
+        return closed
 
     def close_all_files(self) -> int:
         """Close all open documents (`textDocument/didClose`) while keeping `lake serve` warm.
@@ -562,6 +619,7 @@ class LeanLspSession:
             self._setup_failed_uris.add(uri)
         else:
             self._setup_failed_uris.discard(uri)
+        self._uri_last_used[uri] = time.monotonic()
         ok = not any(d.severity == "error" for d in diags)
         return LspCheckResult(
             file=rel,
@@ -590,20 +648,26 @@ class LeanLspSession:
                 self.check(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
             else:
                 self._versions.move_to_end(uri)
+                self._uri_last_used[uri] = time.monotonic()
         elif uri not in self._versions:
             self.check(file_path, timeout=timeout, cancel_check=cancel_check)
         elif self._from_disk.get(uri, False) and full.is_file():
             disk_text = full.read_text(encoding="utf-8")
             if disk_text != self._texts.get(uri):
                 self.check(file_path, timeout=timeout, cancel_check=cancel_check)
+            else:
+                self._versions.move_to_end(uri)
+                self._uri_last_used[uri] = time.monotonic()
         else:
             self._versions.move_to_end(uri)
+            self._uri_last_used[uri] = time.monotonic()
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
             timeout=timeout,
             cancel_check=cancel_check,
         )
+        self._uri_last_used[uri] = time.monotonic()
         if not isinstance(res, Mapping):
             return []
         goals = res.get("goals")

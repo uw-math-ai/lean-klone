@@ -2366,6 +2366,451 @@ while True:
                 srv_full.close()
                 t_full.join(timeout=5.0)
 
+    def test_lsp_guards_cli_config_validation_and_args_forwarding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            argv_log = root / "lsp_inbox_argv.txt"
+            fake_inbox = root / "lsp-inbox"
+            fake_inbox.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"echo \"$*\" >> \"{argv_log}\"\n"
+                f"exec {sys.executable} {fake_lsp} {root / 'lsp.jsonl'}\n",
+                encoding="utf-8",
+            )
+            fake_inbox.chmod(0o755)
+
+            # CLI parser accepts all new LSP guard, idle-TTL, mailbox, and cache flags.
+            parser = build_parser()
+            args = parser.parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "srv"),
+                    "--socket",
+                    str(root / "srv" / "api.sock"),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--layer",
+                    f"uwc-base:v4.36.0={layer_dir}",
+                    "--file-idle-ttl",
+                    "45.5",
+                    "--lsp-max-memory-mb",
+                    "8192",
+                    "--lsp-max-heartbeats",
+                    "400000",
+                    "--max-pending-checks-per-workspace",
+                    "3",
+                    "--ephemeral-cache-size",
+                    "128",
+                ]
+            )
+            self.assertEqual(args.file_idle_ttl, 45.5)
+            self.assertEqual(args.lsp_max_memory_mb, 8192)
+            self.assertEqual(args.lsp_max_heartbeats, 400000)
+            self.assertEqual(args.max_pending_checks_per_workspace, 3)
+            self.assertEqual(args.ephemeral_cache_size, 128)
+
+            # ServerConfig rejects invalid values.
+            base_kwargs = dict(
+                work_root=root / "wval",
+                socket_path=root / "wval" / "api.sock",
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                isolated=False,
+            )
+            for bad in (
+                {"file_idle_ttl_s": -1.0},
+                {"lsp_max_memory_mb": 0},
+                {"lsp_max_heartbeats": 0},
+                {"max_pending_checks_per_workspace": 0},
+                {"ephemeral_cache_size": -1},
+            ):
+                with self.assertRaises(ValidationError, msg=f"expected ValidationError for {bad}"):
+                    ServerConfig(**{**base_kwargs, **bad})
+
+            # _spawn_lsp_session forwards lsp_max_memory_mb and lsp_max_heartbeats via lake serve -- ...
+            cfg = ServerConfig(
+                work_root=root / "srv-fwd",
+                socket_path=root / "srv-fwd" / "api.sock",
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_max_memory_mb=6144,
+                lsp_max_heartbeats=300000,
+                cpus=(0, 1),
+            )
+            engine = CompileServerEngine(cfg)
+            try:
+                _, res = engine.check_ephemeral("uwc-base", "theorem t : True := trivial\n")
+                self.assertTrue(res.ok)
+                lines = argv_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn("-Dserver.reportDelayMs=0 -M 6144 -DmaxHeartbeats=300000", lines[0])
+            finally:
+                engine.shutdown()
+
+    def test_file_idle_ttl_watchdog_closes_only_idle_files_and_keeps_session_warm(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            ev_log = root / "lsp_idle_files.jsonl"
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+                file_idle_ttl_s=30.0,
+                watchdog_interval_s=60.0,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/Old.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+                (co / "UWCommons/Fresh.lean").write_text("module\ntheorem b : True := trivial\n", encoding="utf-8")
+
+                cli.sync("ws-ttl", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(cli.check("ws-ttl", ["UWCommons/Old.lean", "UWCommons/Fresh.lean"])["ok"])
+
+                entry = srv.engine._lsp_pool._entries["ws-ttl"]
+                pid_before = entry.session.pid
+                self.assertEqual(entry.session.open_files, ("UWCommons/Old.lean", "UWCommons/Fresh.lean"))
+
+                # Age only Old.lean past file_idle_ttl_s.
+                old_uri = (srv.engine._workspaces["ws-ttl"].path / "UWCommons/Old.lean").resolve().as_uri()
+                entry.session._uri_last_used[old_uri] = time.monotonic() - 120.0
+
+                srv.engine.run_watchdog_tick()
+
+                # Warm session remains alive with same PID, only Old.lean was closed.
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 1)
+                self.assertEqual(srv.engine._lsp_pool._entries["ws-ttl"].session.pid, pid_before)
+                self.assertEqual(entry.session.open_files, ("UWCommons/Fresh.lean",))
+                events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+                closes = [e for e in events if e["op"] == "close"]
+                self.assertEqual(len(closes), 1)
+                self.assertTrue(closes[0]["uri"].endswith("/UWCommons/Old.lean"))
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_per_workspace_pending_check_mailbox_sheds_hot_workspace_without_blocking_others(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+                max_concurrent_checks=2,
+                max_pending_checks_per_workspace=1,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/Slow.lean").write_text("module\n-- SLEEP_450MS\ntheorem s : True := trivial\n", encoding="utf-8")
+                (co / "UWCommons/Fast.lean").write_text("module\ntheorem f : True := trivial\n", encoding="utf-8")
+
+                cli.sync("ws-hot", co, toolchain="v4.36.0", base_layer="uwc-base")
+                cli.sync("ws-other", co, toolchain="v4.36.0", base_layer="uwc-base")
+                # Pre-warm both sessions so the slow check starts immediately.
+                self.assertTrue(cli.check("ws-hot", ["UWCommons/Fast.lean"])["ok"])
+                self.assertTrue(cli.check("ws-other", ["UWCommons/Fast.lean"])["ok"])
+
+                slow_res: dict[str, object] = {}
+
+                def _run_slow() -> None:
+                    c = CompileServerClient(socket_path=sock)
+                    slow_res["resp"] = c.check("ws-hot", ["UWCommons/Slow.lean"], timeout_s=10.0)
+
+                bg = threading.Thread(target=_run_slow)
+                bg.start()
+                # Wait until ws-hot has occupied its 1 mailbox slot.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with srv.engine._ws_pending_lock:
+                        if srv.engine._ws_pending_checks.get("ws-hot", 0) >= 1:
+                            break
+                    time.sleep(0.01)
+
+                # Concurrent check AND goal on ws-hot must fast-fail with 503 server_overloaded.
+                t0 = time.monotonic()
+                with self.assertRaises(ClientApiError) as chk_ctx:
+                    cli.check("ws-hot", ["UWCommons/Fast.lean"], timeout_s=10.0)
+                self.assertLess(time.monotonic() - t0, 0.3)
+                self.assertEqual(chk_ctx.exception.status, 503)
+                self.assertEqual(chk_ctx.exception.code, "server_overloaded")
+                self.assertTrue(chk_ctx.exception.retryable)
+
+                t1 = time.monotonic()
+                with self.assertRaises(ClientApiError) as goal_ctx:
+                    cli.goal("ws-hot", "UWCommons/Fast.lean", 2, 5, timeout_s=10.0)
+                self.assertLess(time.monotonic() - t1, 0.3)
+                self.assertEqual(goal_ctx.exception.status, 503)
+                self.assertEqual(goal_ctx.exception.code, "server_overloaded")
+                self.assertTrue(goal_ctx.exception.retryable)
+
+                # Meanwhile ws-other is unaffected and succeeds immediately!
+                other_resp = cli.check("ws-other", ["UWCommons/Fast.lean"], timeout_s=10.0)
+                self.assertTrue(other_resp["ok"])
+
+                bg.join(timeout=5.0)
+                self.assertTrue(slow_res["resp"]["ok"])
+
+                # After slow check finishes, ws-hot mailbox counter returns to 0 and accepts work.
+                self.assertTrue(cli.check("ws-hot", ["UWCommons/Fast.lean"], timeout_s=10.0)["ok"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_ephemeral_content_hash_lru_cache_disable_and_lazy_invalidation(self) -> None:
+        counting_lsp = r"""
+import json, pathlib, sys
+
+log_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+flaky_seen = set()
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/didClose":
+        docs.pop(msg["params"]["textDocument"]["uri"], None)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        log({"op": "check", "uri": uri, "text": text})
+        if "FLAKY_RECOVER" in text and text not in flaky_seen:
+            flaky_seen.add(text)
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32003, "message": "worker crashed"}})
+            continue
+        diags = []
+        if "BAD_TERM" in text:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}, "severity": 1, "message": "unknown identifier 'BAD_TERM'"})
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "counting_lsp.py"
+            fake_lsp.write_text(counting_lsp, encoding="utf-8")
+
+            # 1. Bounded LRU cache (size=2): hits skip LSP, errors cached, recovered NOT cached, LRU evicts oldest.
+            log1 = root / "count1.jsonl"
+            sock1 = root / "srv1" / "api.sock"
+            cfg1 = ServerConfig(
+                work_root=root / "srv1",
+                socket_path=sock1,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir, sha256="sha-v1"),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(log1)),
+                cpus=(0, 1),
+                ephemeral_cache_size=2,
+            )
+            srv1 = CompileHttpServer(cfg1)
+            t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            t1.start()
+            try:
+                cli1 = CompileServerClient(socket_path=sock1)
+                def _lsp_checks(log_file: Path) -> int:
+                    if not log_file.is_file():
+                        return 0
+                    return sum(1 for ln in log_file.read_text(encoding="utf-8").splitlines() if json.loads(ln)["op"] == "check")
+
+                # Miss -> Hit on valid snippet.
+                r1 = cli1.ephemeral_check("uwc-base", "theorem a : True := trivial\n")
+                self.assertTrue(r1["ok"])
+                self.assertFalse(r1["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), 1)
+
+                r1_hit = cli1.ephemeral_check("uwc-base", "theorem a : True := trivial\n")
+                self.assertTrue(r1_hit["ok"])
+                self.assertTrue(r1_hit["cache_hit"])
+                self.assertEqual(r1_hit["lsp_elapsed_ms"], 0.0)
+                self.assertTrue(r1_hit["results"][0]["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), 1)
+
+                # Deterministic Lean error result is also cached.
+                r2 = cli1.ephemeral_check("uwc-base", "theorem b : True := BAD_TERM\n")
+                self.assertFalse(r2["ok"])
+                self.assertFalse(r2["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), 2)
+
+                r2_hit = cli1.ephemeral_check("uwc-base", "theorem b : True := BAD_TERM\n")
+                self.assertFalse(r2_hit["ok"])
+                self.assertTrue(r2_hit["cache_hit"])
+                self.assertEqual(r2_hit["error_count"], 1)
+                self.assertEqual(_lsp_checks(log1), 2)
+
+                # Insert 3rd snippet -> evicts oldest (snippet a) because cache_size=2.
+                r3 = cli1.ephemeral_check("uwc-base", "theorem c : True := trivial\n")
+                self.assertFalse(r3["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), 3)
+
+                # Snippet b is still cached, snippet a was evicted and misses.
+                self.assertTrue(cli1.ephemeral_check("uwc-base", "theorem b : True := BAD_TERM\n")["cache_hit"])
+                self.assertFalse(cli1.ephemeral_check("uwc-base", "theorem a : True := trivial\n")["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), 4)
+
+                # Crash-recovered result must NOT be cached.
+                r_rec = cli1.ephemeral_check("uwc-base", "-- FLAKY_RECOVER\ntheorem f : True := trivial\n")
+                self.assertTrue(r_rec["ok"])
+                self.assertTrue(r_rec["results"][0]["recovered"])
+                self.assertFalse(r_rec["cache_hit"])
+                checks_after_rec = _lsp_checks(log1)
+                r_rec2 = cli1.ephemeral_check("uwc-base", "-- FLAKY_RECOVER\ntheorem f : True := trivial\n")
+                self.assertFalse(r_rec2["cache_hit"])
+                self.assertEqual(_lsp_checks(log1), checks_after_rec + 1)
+            finally:
+                srv1.close()
+                t1.join(timeout=5.0)
+
+            # 2. ephemeral_cache_size=0 disables caching completely.
+            log2 = root / "count2.jsonl"
+            sock2 = root / "srv2" / "api.sock"
+            cfg2 = ServerConfig(
+                work_root=root / "srv2",
+                socket_path=sock2,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(log2)),
+                cpus=(0, 1),
+                ephemeral_cache_size=0,
+            )
+            srv2 = CompileHttpServer(cfg2)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                cli2 = CompileServerClient(socket_path=sock2)
+                d1 = cli2.ephemeral_check("uwc-base", "theorem x : True := trivial\n")
+                d2 = cli2.ephemeral_check("uwc-base", "theorem x : True := trivial\n")
+                self.assertFalse(d1["cache_hit"])
+                self.assertFalse(d2["cache_hit"])
+                checks2 = sum(1 for ln in log2.read_text(encoding="utf-8").splitlines() if json.loads(ln)["op"] == "check")
+                self.assertEqual(checks2, 2)
+            finally:
+                srv2.close()
+                t2.join(timeout=5.0)
+
+            # 3. Lazy layer eviction invalidates cached ephemeral entries for that layer.
+            _, _, archive_a = _make_fake_layer_archive(root, "lazy-cache-a")
+            _, _, archive_b = _make_fake_layer_archive(root, "lazy-cache-b")
+            log3 = root / "count3.jsonl"
+            sock3 = root / "srv3" / "api.sock"
+            cfg3 = ServerConfig(
+                work_root=root / "srv3",
+                socket_path=sock3,
+                toolchains={"v4.36.0": tc_dir},
+                lazy_layers=(
+                    LazyLayerSpec(name="lazy-cache-a", toolchain="v4.36.0", archive_path=archive_a),
+                    LazyLayerSpec(name="lazy-cache-b", toolchain="v4.36.0", archive_path=archive_b),
+                ),
+                max_lazy_layers=1,
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(log3)),
+                cpus=(0, 1),
+                ephemeral_cache_size=16,
+            )
+            srv3 = CompileHttpServer(cfg3)
+            t3 = threading.Thread(target=srv3.serve_forever, daemon=True)
+            t3.start()
+            try:
+                cli3 = CompileServerClient(socket_path=sock3)
+                # Populate cache for lazy-cache-a.
+                l1 = cli3.ephemeral_check("lazy-cache-a", "theorem lz : True := trivial\n")
+                self.assertFalse(l1["cache_hit"])
+                self.assertTrue(cli3.ephemeral_check("lazy-cache-a", "theorem lz : True := trivial\n")["cache_hit"])
+
+                # Remove the ephemeral workspace pinning lazy-cache-a, then mount lazy-cache-b -> evicts lazy-cache-a!
+                for ws in cli3.list_workspaces():
+                    cli3.delete_workspace(ws["workspace_id"])
+                cli3.ephemeral_check("lazy-cache-b", "theorem lb : True := trivial\n")
+                self.assertFalse({r["name"]: r for r in cli3.layers()}["lazy-cache-a"]["mounted"])
+
+                # Re-checking lazy-cache-a after eviction & re-unpack must NOT hit stale cache.
+                l2 = cli3.ephemeral_check("lazy-cache-a", "theorem lz : True := trivial\n")
+                self.assertFalse(l2["cache_hit"])
+            finally:
+                srv3.close()
+                t3.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
