@@ -638,6 +638,7 @@ class CompileServerClient:
         *,
         name: str | None = None,
         busy_wait_s: float | None = None,
+        export: bool = False,
         timeout_s: float = 300.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -645,9 +646,32 @@ class CompileServerClient:
             payload["name"] = name
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
+        if export:
+            payload["export"] = True
         return self._request(
             "POST",
             f"/v1/workspaces/{workspace_id}/promote-layer",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
+
+    def export_layer(
+        self,
+        layer_name: str,
+        *,
+        toolchain: str | None = None,
+        export_dir: Path | str | None = None,
+        timeout_s: float = 600.0,
+    ) -> dict[str, Any]:
+        """Export a promoted layer to a durable, relocatable `.tar` + `.tar.ok` archive."""
+        payload: dict[str, Any] = {}
+        if toolchain is not None:
+            payload["toolchain"] = toolchain
+        if export_dir is not None:
+            payload["export_dir"] = str(export_dir)
+        return self._request(
+            "POST",
+            f"/v1/layers/{layer_name}/export",
             payload,
             timeout=timeout_s + 30.0,
         )
@@ -1127,9 +1151,9 @@ class WorkClient:
             allow_resync=True,
         )
 
-    def promote_layer(self, *, name: str | None = None) -> dict[str, Any]:
+    def promote_layer(self, *, name: str | None = None, export: bool = False) -> dict[str, Any]:
         return self._call_with_retry(
-            lambda: self.client.promote_layer(self.context.workspace_id, name=name),
+            lambda: self.client.promote_layer(self.context.workspace_id, name=name, export=export),
             allow_resync=False,
         )
 

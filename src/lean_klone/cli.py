@@ -309,6 +309,8 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
         lazy_layers=lazy_layers,
         max_lazy_layers=args.max_lazy_layers,
+        promoted_layers_export_dir=args.promoted_layers_export_dir,
+        sweep_dead_servers=args.sweep_dead_servers,
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -617,14 +619,34 @@ def _cmd_work_materialize(args: argparse.Namespace) -> int:
 
 def _cmd_work_promote_layer(args: argparse.Namespace) -> int:
     if args.workspace and args.project is None:
-        res = _make_client(args).promote_layer(args.workspace, name=args.name)
+        res = _make_client(args).promote_layer(args.workspace, name=args.name, export=args.export)
     else:
-        res = _make_work_client(args).promote_layer(name=args.name)
+        res = _make_work_client(args).promote_layer(name=args.name, export=args.export)
     if args.json:
         _print_json(res)
         return 0
     layer = res.get("layer") or {}
-    print(f"promoted layer {layer.get('name')} ({layer.get('toolchain')}) in {float(res.get('elapsed_s', 0.0)):.2f}s")
+    export_suffix = ""
+    if isinstance(res.get("export"), dict) and res["export"].get("archive_path"):
+        export_suffix = f" -> {res['export']['archive_path']}"
+    print(
+        f"promoted layer {layer.get('name')} ({layer.get('toolchain')}) "
+        f"in {float(res.get('elapsed_s', 0.0)):.2f}s{export_suffix}"
+    )
+    return 0
+
+
+def _cmd_work_export_layer(args: argparse.Namespace) -> int:
+    res = _make_client(args).export_layer(
+        args.layer_name,
+        toolchain=args.toolchain,
+        export_dir=args.export_dir,
+        timeout_s=args.timeout,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"exported layer {res.get('layer')} ({res.get('toolchain')}) -> {res.get('archive_path')}")
     return 0
 
 
@@ -809,6 +831,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
     p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
+    p_srun.add_argument("--promoted-layers-export-dir", type=Path, help="Optional shared directory for durable promoted-layer exports and auto-reload on boot.")
+    p_srun.add_argument("--sweep-dead-servers", action="store_true", help="At startup, remove dead sibling server dirs whose .server.lock is unheld and older than 60s.")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
@@ -968,7 +992,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wprom = work_sub.add_parser("promote-layer", help="Promote a warm workspace into a live read-only layer on the server.")
     _add_work_args(p_wprom)
     p_wprom.add_argument("--name", help="Optional registered layer name.")
+    p_wprom.add_argument("--export", action="store_true", help="Also export the promoted layer to the server's durable export directory.")
     p_wprom.set_defaults(func=_cmd_work_promote_layer)
+
+    p_wexp = work_sub.add_parser("export-layer", help="Export a promoted layer as a durable, relocatable tarball.")
+    _add_conn_args(p_wexp)
+    p_wexp.add_argument("layer_name", help="Name of the promoted layer to export.")
+    p_wexp.add_argument("--toolchain", help="Optional toolchain tag when multiple toolchains share the layer name.")
+    p_wexp.add_argument("--export-dir", type=Path, help="Optional export directory overriding the server default.")
+    p_wexp.add_argument("--timeout", type=float, default=600.0)
+    p_wexp.add_argument("--json", action="store_true")
+    p_wexp.set_defaults(func=_cmd_work_export_layer)
 
     p_wens = work_sub.add_parser("ensure-env", help="Ensure a dependency base layer exists for a toolchain + manifest packages.")
     _add_conn_args(p_wens)

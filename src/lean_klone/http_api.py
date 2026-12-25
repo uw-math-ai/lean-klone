@@ -159,6 +159,15 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             if method == "GET" and parts == ["v1", "layers"]:
                 _reply(200, {"ok": True, "layers": engine.layers()})
                 return
+            if method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "layers"] and parts[3] == "export":
+                layer_name = parts[2]
+                body = self._read_json_body()
+                req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+                req_dir = Path(str(body["export_dir"])) if body.get("export_dir") is not None else None
+                exported = engine.export_promoted_layer(layer_name, toolchain=req_tc, export_dir=req_dir)
+                trace_meta = {"layer": layer_name, "toolchain": exported.get("toolchain")}
+                _reply(200, exported)
+                return
             if method == "GET" and parts == ["v1", "workspaces"]:
                 _reply(200, {"ok": True, "workspaces": [w.to_dict() for w in engine.list_workspaces()]})
                 return
@@ -363,8 +372,12 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         ws_id,
                         name=body.get("name"),
                         busy_wait_s=body.get("busy_wait_s"),
+                        export=bool(body.get("export", False)),
                     )
-                    trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
+                    trace_meta = {
+                        "layer": (promoted.get("layer") or {}).get("name"),
+                        "export": bool(body.get("export", False)),
+                    }
                     _reply(201, promoted)
                     return
                 if method == "POST" and action == "materialize":

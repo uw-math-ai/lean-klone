@@ -63,6 +63,7 @@ from .packs import (
     PackagePin,
     PackReceipt,
     PackVerificationReport,
+    PromotedLayerReceipt,
     RepoPackVerifier,
     RepoPin,
     SourceMirrorTree,
@@ -70,6 +71,7 @@ from .packs import (
     TraceNormalizePolicy,
     check_layer_compatibility,
     compose_layered_workspace,
+    export_promoted_layer_archive,
     extract_archive_portable,
     find_non_relocatable_traces,
     lean_file_to_module,
@@ -78,6 +80,8 @@ from .packs import (
     normalize_pack_tree,
     parse_lake_manifest,
     project_source_roots,
+    read_promoted_layer_receipt,
+    scan_promoted_layer_exports,
     verify_base_layer_tar,
     verify_pack_tar,
 )
@@ -89,7 +93,7 @@ from .runtime import (
     read_host_resource_limits,
     read_process_tree_pss_bytes,
 )
-from .scratch import atomic_publish_file, replace_file
+from .scratch import atomic_publish_file, replace_file, sweep_dead_server_dirs
 from .server import CompileServerEngine, ServerConfig
 from .slurm import CapacityAdvice, advise_cluster_capacity
 from .store import (
@@ -154,6 +158,7 @@ __all__ = [
     "PackVerificationReport",
     "PackagePin",
     "PointerTarget",
+    "PromotedLayerReceipt",
     "RepoPackVerifier",
     "RepoPin",
     "ResourceProfile",
@@ -185,6 +190,7 @@ __all__ = [
     "compose_layered_workspace",
     "content_sha",
     "detect_layer_artifact_mode",
+    "export_promoted_layer_archive",
     "extract_archive_portable",
     "extract_lean_imports",
     "file_uses_module_system",
@@ -202,10 +208,13 @@ __all__ = [
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
     "read_process_tree_pss_bytes",
+    "read_promoted_layer_receipt",
     "replace_file",
     "require_compute_node",
+    "scan_promoted_layer_exports",
     "scan_workspace_manifest",
     "summarize_check_results",
+    "sweep_dead_server_dirs",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",

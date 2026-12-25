@@ -64,6 +64,8 @@ from .lsp import (
 )
 from .packs import (
     compose_layered_workspace,
+    copy_tree_skipping_symlinks,
+    export_promoted_layer_archive,
     extract_archive_portable,
     lean_file_to_module,
     manifest_pins_are_subset,
@@ -71,6 +73,7 @@ from .packs import (
     parse_manifest_package_pins_bytes,
     project_source_roots,
     read_manifest_package_pins,
+    scan_promoted_layer_exports,
 )
 from .runtime import (
     HostResourceLimits,
@@ -79,7 +82,13 @@ from .runtime import (
     read_host_resource_limits,
     read_process_tree_pss_bytes,
 )
-from .scratch import _reflink_copy, replace_file
+from .scratch import (
+    _reflink_copy,
+    acquire_server_dir_lock,
+    release_server_dir_lock,
+    replace_file,
+    sweep_dead_server_dirs,
+)
 from .store import (
     IMMUTABLE_METADATA_FILES,
     OVERLAY_ALLOWED_METADATA_FILES,
@@ -175,6 +184,8 @@ class ServerConfig:
     min_ensure_scratch_free_bytes: int = 0
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
+    promoted_layers_export_dir: Path | None = None
+    sweep_dead_servers: bool = False
 
     def __post_init__(self) -> None:
         if not self.layers and not self.lazy_layers:
@@ -303,95 +314,129 @@ class CompileServerEngine:
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.work_root, 0o700)
 
-        self._lazy_unpack_dirs: dict[tuple[str, str], Path] = {}
-        for key, lazy_spec in self._lazy_layers.items():
-            if lazy_spec.unpack_dir is not None:
-                self._lazy_unpack_dirs[key] = lazy_spec.unpack_dir.resolve()
-            else:
-                tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", lazy_spec.toolchain)
-                self._lazy_unpack_dirs[key] = self.lazy_layers_dir / f"{lazy_spec.name}-{tc_slug}"
-        self._lazy_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._lazy_last_used: dict[tuple[str, str], float] = {}
-        self._lazy_pins: dict[tuple[str, str], int] = {}
-
-        self._host = config.host or socket.gethostname()
-        self._started_mono = time.monotonic()
-        self._started_utc = utc_now()
-        self._last_activity_mono = self._started_mono
-        self._draining = False
-        self._stopped = False
-        self._memory_reader = memory_reader
-        self._limits_reader = limits_reader
-        self._env_builder = env_builder
-        self._on_drain = on_drain
-        self._on_shutdown = on_shutdown
-        self._memory_soft_limit_bytes: int | None = (
-            int(config.mem_gb * (1024**3) * config.memory_soft_limit_pct / 100) if config.mem_gb is not None else None
-        )
-        self._lsp_session_mem_limit_bytes: int | None = (
-            config.max_lsp_session_mem_bytes
-            if config.max_lsp_session_mem_bytes is not None
-            else (
-                int(config.mem_gb * (1024**3) * config.max_lsp_session_mem_pct / 100)
-                if config.mem_gb is not None
-                else None
+        self._server_lock_fh = acquire_server_dir_lock(self.work_root)
+        try:
+            self._swept_dead_server_dirs: list[Path] = (
+                sweep_dead_server_dirs(self.work_root.parent, exclude=self.work_root)
+                if config.sweep_dead_servers
+                else []
             )
-        )
-        self._lsp_crashes_total = 0
-        self._lsp_recoveries_total = 0
-        self._lsp_memory_recycles_total = 0
-        self._worker_oom_kills_total = 0
 
-        self._guard = threading.RLock()
-        self._ensure_lock = threading.Lock()
-        self._ephemeral_cond = threading.Condition()
-        self._ephemeral_busy_slots: dict[tuple[str, str], set[int]] = {}
-        self._workspaces: dict[str, WorkspaceCustodian] = {}
-        self._deleting_workspaces: set[str] = set()
-        self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
-        self._shared_packages: dict[tuple[str, str], Path] = {}
-        self._shared_packages_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._blob_store = BlobStore(self.blob_store_dir)
-        self._lsp_threads_per_session: int = (
-            config.lsp_threads_per_session
-            if config.lsp_threads_per_session is not None
-            else max(1, len(self.lsp_cpu_slice) // config.max_lsp_sessions)
-        )
-        eff_max_checks = (
-            config.max_concurrent_checks
-            if config.max_concurrent_checks is not None
-            else config.max_lsp_sessions
-        )
-        self._check_gate = _CheckGate(eff_max_checks)
-        self._scheduler = _BuildScheduler(max_queued=config.max_queued_builds)
-        self._lsp_pool = _LspPool(config.max_lsp_sessions, self._spawn_lsp_session, pss_reader=session_pss_reader)
-        self._materializer = UpstreamMaterializer(
-            self.work_root,
-            inbox=config.inbox,
-            default_lake_config_file=config.lake_config_file,
-            toolchain_resolver=self.get_toolchain_path,
-            layer_resolver=self._get_layer_optional,
-        )
-        self._tracer = TraceRecorder(config.trace_jsonl, config.trace_blob_dir, self._started_mono)
-        self._stop_event = threading.Event()
-        self._workers: list[threading.Thread] = []
+            if config.promoted_layers_export_dir is not None:
+                export_dir = Path(config.promoted_layers_export_dir).resolve()
+                if export_dir.is_dir():
+                    for tar_path, receipt in scan_promoted_layer_exports(export_dir):
+                        if receipt.toolchain not in self._toolchains:
+                            continue
+                        key = (receipt.toolchain, receipt.name)
+                        if key in self._layers or key in self._lazy_layers:
+                            continue
+                        self._lazy_layers[key] = LazyLayerSpec(
+                            name=receipt.name,
+                            toolchain=receipt.toolchain,
+                            archive_path=tar_path,
+                            sha256=receipt.sha256,
+                            packages=receipt.packages,
+                            allow_metadata_overlay=True,
+                            layer_kind="untrusted_derived",
+                            parent_layer=receipt.parent_layer,
+                            source_workspace=receipt.source_workspace,
+                            artifact_mode=receipt.artifact_mode,  # type: ignore[arg-type]
+                        )
 
-        for idx, cpu_slice in enumerate(self.build_cpu_slices):
-            t = threading.Thread(
-                target=self._build_worker_loop,
-                args=(idx, cpu_slice),
-                name=f"lk-build-{idx}",
+            self._lazy_unpack_dirs: dict[tuple[str, str], Path] = {}
+            for key, lazy_spec in self._lazy_layers.items():
+                if lazy_spec.unpack_dir is not None:
+                    self._lazy_unpack_dirs[key] = lazy_spec.unpack_dir.resolve()
+                else:
+                    tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", lazy_spec.toolchain)
+                    self._lazy_unpack_dirs[key] = self.lazy_layers_dir / f"{lazy_spec.name}-{tc_slug}"
+            self._lazy_locks: dict[tuple[str, str], threading.Lock] = {}
+            self._lazy_last_used: dict[tuple[str, str], float] = {}
+            self._lazy_pins: dict[tuple[str, str], int] = {}
+
+            self._host = config.host or socket.gethostname()
+            self._started_mono = time.monotonic()
+            self._started_utc = utc_now()
+            self._last_activity_mono = self._started_mono
+            self._draining = False
+            self._stopped = False
+            self._memory_reader = memory_reader
+            self._limits_reader = limits_reader
+            self._env_builder = env_builder
+            self._on_drain = on_drain
+            self._on_shutdown = on_shutdown
+            self._memory_soft_limit_bytes: int | None = (
+                int(config.mem_gb * (1024**3) * config.memory_soft_limit_pct / 100) if config.mem_gb is not None else None
+            )
+            self._lsp_session_mem_limit_bytes: int | None = (
+                config.max_lsp_session_mem_bytes
+                if config.max_lsp_session_mem_bytes is not None
+                else (
+                    int(config.mem_gb * (1024**3) * config.max_lsp_session_mem_pct / 100)
+                    if config.mem_gb is not None
+                    else None
+                )
+            )
+            self._lsp_crashes_total = 0
+            self._lsp_recoveries_total = 0
+            self._lsp_memory_recycles_total = 0
+            self._worker_oom_kills_total = 0
+
+            self._guard = threading.RLock()
+            self._ensure_lock = threading.Lock()
+            self._ephemeral_cond = threading.Condition()
+            self._ephemeral_busy_slots: dict[tuple[str, str], set[int]] = {}
+            self._workspaces: dict[str, WorkspaceCustodian] = {}
+            self._deleting_workspaces: set[str] = set()
+            self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
+            self._shared_packages: dict[tuple[str, str], Path] = {}
+            self._shared_packages_locks: dict[tuple[str, str], threading.Lock] = {}
+            self._blob_store = BlobStore(self.blob_store_dir)
+            self._lsp_threads_per_session: int = (
+                config.lsp_threads_per_session
+                if config.lsp_threads_per_session is not None
+                else max(1, len(self.lsp_cpu_slice) // config.max_lsp_sessions)
+            )
+            eff_max_checks = (
+                config.max_concurrent_checks
+                if config.max_concurrent_checks is not None
+                else config.max_lsp_sessions
+            )
+            self._check_gate = _CheckGate(eff_max_checks)
+            self._scheduler = _BuildScheduler(max_queued=config.max_queued_builds)
+            self._lsp_pool = _LspPool(config.max_lsp_sessions, self._spawn_lsp_session, pss_reader=session_pss_reader)
+            self._materializer = UpstreamMaterializer(
+                self.work_root,
+                inbox=config.inbox,
+                default_lake_config_file=config.lake_config_file,
+                toolchain_resolver=self.get_toolchain_path,
+                layer_resolver=self._get_layer_optional,
+            )
+            self._tracer = TraceRecorder(config.trace_jsonl, config.trace_blob_dir, self._started_mono)
+            self._stop_event = threading.Event()
+            self._workers: list[threading.Thread] = []
+
+            for idx, cpu_slice in enumerate(self.build_cpu_slices):
+                t = threading.Thread(
+                    target=self._build_worker_loop,
+                    args=(idx, cpu_slice),
+                    name=f"lk-build-{idx}",
+                    daemon=True,
+                )
+                t.start()
+                self._workers.append(t)
+
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                name="lk-watchdog",
                 daemon=True,
             )
-            t.start()
-            self._workers.append(t)
-
-        self._watchdog_thread = threading.Thread(
-            target=self._watchdog_loop,
-            name="lk-watchdog",
-            daemon=True,
-        )
-        self._watchdog_thread.start()
+            self._watchdog_thread.start()
+        except BaseException:
+            release_server_dir_lock(self._server_lock_fh)
+            self._server_lock_fh = None
+            raise
 
     def _touch_activity(self) -> None:
         self._last_activity_mono = time.monotonic()
@@ -596,81 +641,121 @@ class CompileServerEngine:
             unpack_dir = self._lazy_unpack_dirs[key]
 
         did_materialize = False
-        with layer_lock:
-            with self._guard:
-                existing = self._layers.get(key)
-                if existing is not None:
-                    self._lazy_last_used[key] = time.monotonic()
-                    if pin:
-                        self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
-                    return existing
-
-            unpack_dir.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
-            sentinel = unpack_dir / _LAZY_LAYER_OK_SENTINEL
-            with lock_path.open("a+") as lock_fh:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    if not sentinel.is_file():
-                        self._require_scratch_headroom()
-                        tmp_dir = Path(
-                            tempfile.mkdtemp(prefix=f".{unpack_dir.name}.unpack-", dir=unpack_dir.parent)
-                        )
-                        try:
-                            try:
-                                extract_archive_portable(lazy_spec.archive_path, tmp_dir)
-                            except ValidationError as exc:
-                                raise ApiError(400, "invalid_layer_archive", str(exc)) from exc
-                            except OSError as exc:
-                                if exc.errno == errno.ENOSPC:
-                                    raise ApiError(
-                                        507,
-                                        "scratch_full",
-                                        f"no space left on device while unpacking lazy layer {lazy_spec.name!r}: {exc}",
-                                        retryable=True,
-                                    ) from exc
-                                raise ApiError(
-                                    500,
-                                    "lazy_layer_unpack_failed",
-                                    f"failed to unpack lazy layer {lazy_spec.name!r}: {exc}",
-                                    retryable=True,
-                                ) from exc
-
-                            entries = list(tmp_dir.iterdir())
-                            if (
-                                not (tmp_dir / "lean-toolchain").is_file()
-                                and len(entries) == 1
-                                and entries[0].is_dir()
-                                and not entries[0].is_symlink()
-                            ):
-                                extracted_root = entries[0]
-                            else:
-                                extracted_root = tmp_dir
-                            (extracted_root / _LAZY_LAYER_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
-                            if unpack_dir.exists():
-                                shutil.rmtree(unpack_dir)
-                            extracted_root.rename(unpack_dir)
-                        finally:
-                            if tmp_dir.exists():
-                                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-                    materialized = TrustedBaseLayer(
-                        name=lazy_spec.name,
-                        toolchain=lazy_spec.toolchain,
-                        path=unpack_dir,
-                        sha256=lazy_spec.sha256,
-                        packages=lazy_spec.packages,
-                        allow_metadata_overlay=lazy_spec.allow_metadata_overlay,
-                        lake_config_file=lazy_spec.lake_config_file,
+        with contextlib.ExitStack() as stack:
+            parent_shared_pkgs: Path | None = None
+            if lazy_spec.parent_layer is not None:
+                if lazy_spec.parent_layer == key:
+                    raise ApiError(
+                        400,
+                        "invalid_layer_archive",
+                        f"lazy layer {lazy_spec.name!r} references itself as parent_layer",
                     )
-                    with self._guard:
-                        self._layers[key] = materialized
+                parent_tc, parent_name = lazy_spec.parent_layer
+                parent_spec = stack.enter_context(self._pinned_layer(parent_tc, parent_name))
+                parent_shared_pkgs = self._ensure_shared_packages(parent_spec)
+
+            with layer_lock:
+                with self._guard:
+                    existing = self._layers.get(key)
+                    if existing is not None:
                         self._lazy_last_used[key] = time.monotonic()
                         if pin:
                             self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
-                    did_materialize = True
-                finally:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        return existing
+
+                unpack_dir.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
+                sentinel = unpack_dir / _LAZY_LAYER_OK_SENTINEL
+                with lock_path.open("a+") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        if not sentinel.is_file():
+                            self._require_scratch_headroom()
+                            tmp_dir = Path(
+                                tempfile.mkdtemp(prefix=f".{unpack_dir.name}.unpack-", dir=unpack_dir.parent)
+                            )
+                            try:
+                                try:
+                                    extract_archive_portable(lazy_spec.archive_path, tmp_dir)
+                                except ValidationError as exc:
+                                    raise ApiError(400, "invalid_layer_archive", str(exc)) from exc
+                                except OSError as exc:
+                                    if exc.errno == errno.ENOSPC:
+                                        raise ApiError(
+                                            507,
+                                            "scratch_full",
+                                            f"no space left on device while unpacking lazy layer {lazy_spec.name!r}: {exc}",
+                                            retryable=True,
+                                        ) from exc
+                                    raise ApiError(
+                                        500,
+                                        "lazy_layer_unpack_failed",
+                                        f"failed to unpack lazy layer {lazy_spec.name!r}: {exc}",
+                                        retryable=True,
+                                    ) from exc
+
+                                entries = list(tmp_dir.iterdir())
+                                if (
+                                    not (tmp_dir / "lean-toolchain").is_file()
+                                    and len(entries) == 1
+                                    and entries[0].is_dir()
+                                    and not entries[0].is_symlink()
+                                ):
+                                    extracted_root = entries[0]
+                                else:
+                                    extracted_root = tmp_dir
+                                (extracted_root / _LAZY_LAYER_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
+                                if unpack_dir.exists():
+                                    shutil.rmtree(unpack_dir)
+                                extracted_root.rename(unpack_dir)
+                            finally:
+                                if tmp_dir.exists():
+                                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                        if parent_shared_pkgs is not None:
+                            (unpack_dir / ".lake").mkdir(exist_ok=True)
+                            pkgs_link = unpack_dir / ".lake" / "packages"
+                            if pkgs_link.is_symlink():
+                                try:
+                                    same_target = pkgs_link.exists() and pkgs_link.resolve() == parent_shared_pkgs.resolve()
+                                except OSError:
+                                    same_target = False
+                                if not same_target:
+                                    pkgs_link.unlink(missing_ok=True)
+                                    os.symlink(parent_shared_pkgs, pkgs_link)
+                            elif not pkgs_link.exists():
+                                os.symlink(parent_shared_pkgs, pkgs_link)
+
+                        if lazy_spec.layer_kind == "untrusted_derived":
+                            materialized: LayerSpec = UntrustedDerivedLayer(
+                                name=lazy_spec.name,
+                                toolchain=lazy_spec.toolchain,
+                                path=unpack_dir,
+                                sha256=lazy_spec.sha256,
+                                packages=lazy_spec.packages,
+                                allow_metadata_overlay=True,
+                                parent_layer=lazy_spec.parent_layer,
+                                source_workspace=lazy_spec.source_workspace,
+                                artifact_mode=lazy_spec.artifact_mode,
+                            )
+                        else:
+                            materialized = TrustedBaseLayer(
+                                name=lazy_spec.name,
+                                toolchain=lazy_spec.toolchain,
+                                path=unpack_dir,
+                                sha256=lazy_spec.sha256,
+                                packages=lazy_spec.packages,
+                                allow_metadata_overlay=lazy_spec.allow_metadata_overlay,
+                                lake_config_file=lazy_spec.lake_config_file,
+                            )
+                        with self._guard:
+                            self._layers[key] = materialized
+                            self._lazy_last_used[key] = time.monotonic()
+                            if pin:
+                                self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
+                        did_materialize = True
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
         if did_materialize:
             self._evict_lazy_layers_if_needed(exclude_key=key)
@@ -2029,11 +2114,18 @@ class CompileServerEngine:
         *,
         name: str | None = None,
         busy_wait_s: float | None = None,
+        export: bool = False,
     ) -> dict[str, Any]:
         """Promote a warm workspace's built `.lake/build` into a reusable read-only `UntrustedDerivedLayer`."""
         self._require_not_draining()
         self._require_scratch_headroom()
         self._touch_activity()
+        if export and self.config.promoted_layers_export_dir is None:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "cannot export promoted layer: no promoted_layers_export_dir is configured on this server",
+            )
         rec = self._require_workspace(workspace_id)
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         t0 = time.monotonic()
@@ -2055,18 +2147,18 @@ class CompileServerEngine:
             stage.mkdir(parents=True, exist_ok=True)
             try:
                 for entry in sorted(rec.path.iterdir()):
-                    if entry.name in (".git", ".lake"):
+                    if entry.name in (".git", ".lake") or entry.is_symlink():
                         continue
                     target = stage / entry.name
                     if entry.is_dir():
-                        _reflink_copy(entry, target)
+                        copy_tree_skipping_symlinks(entry, target)
                     elif entry.is_file():
-                        shutil.copy2(entry, target)
+                        shutil.copy2(entry, target, follow_symlinks=False)
                 dst_lake = stage / ".lake"
                 dst_lake.mkdir(exist_ok=True)
                 src_build = rec.path / ".lake" / "build"
-                if src_build.is_dir():
-                    _reflink_copy(src_build, dst_lake / "build")
+                if src_build.is_dir() and not src_build.is_symlink():
+                    copy_tree_skipping_symlinks(src_build, dst_lake / "build")
                 if shared_pkgs is not None:
                     os.symlink(shared_pkgs, dst_lake / "packages")
                 elif (rec.path / ".lake" / "packages").is_dir():
@@ -2092,11 +2184,81 @@ class CompileServerEngine:
                 artifact_mode=rec.layer.artifact_mode,
             )
             self.register_layer(spec)
-            return {
-                "ok": True,
-                "layer": spec.to_dict(),
-                "elapsed_s": round(time.monotonic() - t0, 3),
-            }
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "layer": spec.to_dict(),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+        if export:
+            result["export"] = self.export_promoted_layer(spec.name, toolchain=spec.toolchain)
+        return result
+
+    def export_promoted_layer(
+        self,
+        layer_name: str,
+        *,
+        toolchain: str | None = None,
+        export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Export a promoted layer as a sanitized, relocatable `.tar` + `.tar.ok` receipt."""
+        self._require_not_draining()
+        self._touch_activity()
+        target_dir = Path(export_dir) if export_dir is not None else self.config.promoted_layers_export_dir
+        if target_dir is None:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "cannot export promoted layer: no export_dir provided and promoted_layers_export_dir is not configured",
+            )
+        layer = self._resolve_layer_for_ephemeral(layer_name, toolchain)
+        if not isinstance(layer, UntrustedDerivedLayer):
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"layer {layer_name!r} is not a promoted layer and cannot be exported via promoted-layer export",
+            )
+        self._require_scratch_headroom()
+        t0 = time.monotonic()
+
+        rewrite_roots: list[Path] = [layer.path, self.work_root]
+        if layer.source_workspace:
+            rewrite_roots.append(self.workspaces_dir / layer.source_workspace)
+
+        try:
+            exported = export_promoted_layer_archive(
+                layer.path,
+                layer_name=layer.name,
+                toolchain=layer.toolchain,
+                export_dir=target_dir,
+                parent_layer=layer.parent_layer,
+                packages=layer.packages,
+                artifact_mode=layer.artifact_mode,
+                source_workspace=layer.source_workspace,
+                rewrite_roots=rewrite_roots,
+                stage_parent=self.work_root,
+            )
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise ApiError(
+                    507,
+                    "scratch_full",
+                    f"no space left on device while exporting promoted layer {layer.name!r}: {exc}",
+                    retryable=True,
+                ) from exc
+            raise ApiError(
+                500,
+                "promoted_layer_export_failed",
+                f"failed to export promoted layer {layer.name!r}: {exc}",
+                retryable=True,
+            ) from exc
+
+        exported["layer"] = layer.name
+        exported["toolchain"] = layer.toolchain
+        exported["elapsed_s"] = round(time.monotonic() - t0, 3)
+        return exported
 
     def _run_lsp_call(self, rec: WorkspaceCustodian, op_label: str, rel: str, fn: Callable[[], Any]) -> Any:
         oom_before = self._current_oom_kills()
@@ -2573,6 +2735,8 @@ class CompileServerEngine:
         self._lsp_pool.evict_all()
         for t in self._workers:
             t.join(timeout=5.0)
+        release_server_dir_lock(self._server_lock_fh)
+        self._server_lock_fh = None
         if self._on_shutdown is not None:
             with contextlib.suppress(Exception):
                 self._on_shutdown()
