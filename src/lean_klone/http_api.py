@@ -274,6 +274,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 if method == "POST" and action == "check":
                     req_files = list(body.get("files") or ())
                     trace_meta = {"files": req_files}
+                    t_check = time.monotonic()
                     results = engine.check_files(
                         ws_id,
                         req_files,
@@ -281,7 +282,10 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         busy_wait_s=body.get("busy_wait_s"),
                     )
                     trace_meta["recovered"] = any(r.recovered for r in results)
-                    _reply(200, summarize_check_results(results))
+                    # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
+                    # is summed per-file LSP time. Top-level `diagnostics` duplicates
+                    # `results[].diagnostics` as a flat convenience view.
+                    _reply(200, summarize_check_results(results, elapsed_s=time.monotonic() - t_check))
                     return
                 if method == "POST" and action == "goal":
                     for req_key in ("file", "line", "col"):

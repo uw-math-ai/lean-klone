@@ -1152,6 +1152,9 @@ echo "ISOLATED_BUILD_OK"
                 self.assertNotIn("has_sorry", clean)
                 self.assertEqual(clean["diagnostics"], [])
                 self.assertIsInstance(clean["elapsed_ms"], (int, float))
+                self.assertIsInstance(clean["lsp_elapsed_ms"], (int, float))
+                self.assertIsInstance(clean["results"][0]["lsp_elapsed_ms"], (int, float))
+                self.assertNotIn("elapsed_ms", clean["results"][0])
 
                 # Warnings and errors are counted cleanly without Python sorry classification.
                 (co / "UWCommons/Mixed.lean").write_text("USE_SORRY\nWARN_UNUSED\nBAD_TERM\n", encoding="utf-8")
@@ -1165,6 +1168,7 @@ echo "ISOLATED_BUILD_OK"
                 self.assertEqual(mixed["warning_count"], 2)
                 self.assertNotIn("has_sorry", mixed)
                 self.assertEqual(len(mixed["diagnostics"]), 3)
+                self.assertEqual(mixed["diagnostics"], mixed["results"][0]["diagnostics"])
                 self.assertEqual(mixed["results"][0]["error_count"], 1)
                 self.assertEqual(mixed["results"][0]["warning_count"], 2)
 
