@@ -1206,6 +1206,9 @@ class WorkClient:
                 return {"ok": True, "deleted": self.context.workspace_id, "already_absent": True}
             raise
 
+    def close(self) -> dict[str, Any]:
+        return self.clean()
+
     def status(self) -> dict[str, Any]:
         health = self.client.health()
         workspaces = self.client.list_workspaces()

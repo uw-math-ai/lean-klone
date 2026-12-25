@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tomllib
@@ -286,6 +287,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         min_scratch_free_bytes=int(args.min_scratch_free_gb * (1024**3)),
         idle_timeout_s=args.idle_timeout,
         workspace_ttl_s=args.workspace_ttl,
+        lsp_idle_ttl_s=args.lsp_idle_ttl,
         auto_materialize_imports=args.auto_materialize_imports,
         materialize_timeout_s=args.materialize_timeout,
         lake_config_file=args.lake_config_file,
@@ -630,6 +632,26 @@ def _cmd_work_ensure_env(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_work_close(args: argparse.Namespace) -> int:
+    ws_id = (args.workspace or os.environ.get("LEAN_KLONE_WORKSPACE") or "").strip() or None
+    if ws_id:
+        try:
+            res = _make_client(args).delete_workspace(ws_id)
+        except ClientApiError as exc:
+            if exc.status == 404 and exc.code == "workspace_not_found":
+                res = {"ok": True, "deleted": ws_id, "already_absent": True}
+            else:
+                raise
+    else:
+        res = _make_work_client(args).close()
+    if args.json:
+        _print_json(res)
+        return 0
+    suffix = " (already absent)" if res.get("already_absent") else ""
+    print(f"closed workspace {res.get('deleted')}{suffix}")
+    return 0
+
+
 def _cmd_work_clean(args: argparse.Namespace) -> int:
     if args.workspace and args.project is None:
         try:
@@ -788,6 +810,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--min-scratch-free-gb", type=float, default=0.0, help="Reject new workspaces/builds below this free scratch floor (GiB).")
     p_srun.add_argument("--idle-timeout", type=float, default=0.0)
     p_srun.add_argument("--workspace-ttl", type=float, default=1800.0)
+    p_srun.add_argument(
+        "--lsp-idle-ttl",
+        type=float,
+        default=0.0,
+        help="Evict idle warm LSP sessions after this many seconds without deleting workspace files (0 disables).",
+    )
     p_srun.add_argument("--auto-materialize-imports", action="store_true", help="Automatically materialize missing upstream package `.olean`s on sync.")
     p_srun.add_argument("--materialize-timeout", type=float, default=600.0)
     p_srun.add_argument("--lake-config-file", type=Path, help="Optional LAKE_CONFIG file passed to trusted upstream fetches.")
@@ -914,6 +942,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_wclean = work_sub.add_parser("clean", help="Delete this project's (or --workspace's) remote workspace on the server.")
     _add_work_args(p_wclean)
     p_wclean.set_defaults(func=_cmd_work_clean)
+
+    p_wclose = work_sub.add_parser("close", help="Close and delete this project's (or --workspace's) remote workspace on the server.")
+    _add_work_args(p_wclose)
+    p_wclose.set_defaults(func=_cmd_work_close)
 
     return parser
 

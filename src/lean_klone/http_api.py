@@ -8,11 +8,14 @@ machine in `server.py`. See `ARCHITECTURE.md` §4.
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.server
 import json
 import os
 from pathlib import Path
+import select
 import signal
+import socket
 import socketserver
 import threading
 import time
@@ -20,12 +23,33 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
-from .lsp import LeanLspSession, summarize_check_results
+from .lsp import LeanLspSession, LspCancelledError, summarize_check_results
 from .runtime import HostResourceLimits
 from .scratch import atomic_publish_file
 from .server import TRACE_INLINE_MANIFEST_MAX_FILES, CompileServerEngine, ServerConfig
 from .store import ApiError, sha256_bytes
 from .validation import ValidationError
+
+
+def _client_disconnected(sock: socket.socket | None) -> bool:
+    """Return True iff the client socket has disconnected (non-blocking `select` + `MSG_PEEK`)."""
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return True
+        ready, _, _ = select.select([sock], [], [], 0.0)
+        if not ready:
+            return False
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        peeked = sock.recv(1, flags)
+        return peeked == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return False
+        return True
 
 
 class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -121,7 +145,12 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             if isinstance(err, Mapping):
                 resp_err_code = str(err.get("code"))
             _record_trace()
-            self._send_json(status, payload)
+            try:
+                self._send_json(status, payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
+
+        cancel_check = lambda: _client_disconnected(self.connection)
 
         try:
             if method == "GET" and parts in (["v1", "health"], ["v1", "status"]):
@@ -176,6 +205,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     file_name=req_file,
                     timeout_s=float(body.get("timeout_s", 120.0)),
                     busy_wait_s=body.get("busy_wait_s"),
+                    cancel_check=cancel_check,
                 )
                 trace_meta["toolchain"] = layer.toolchain
                 trace_meta["recovered"] = res.recovered
@@ -206,6 +236,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     file_name=req_file,
                     timeout_s=float(body.get("timeout_s", 30.0)),
                     busy_wait_s=body.get("busy_wait_s"),
+                    cancel_check=cancel_check,
                 )
                 trace_meta["toolchain"] = layer.toolchain
                 _reply(
@@ -222,6 +253,15 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
                     },
                 )
+                return
+            if method == "POST" and parts == ["v1", "work", "close"]:
+                body = self._read_json_body()
+                raw_ws = body.get("workspace_id")
+                if not isinstance(raw_ws, str) or not raw_ws.strip():
+                    raise ApiError(400, "invalid_request", "missing required field 'workspace_id'")
+                ws_id = raw_ws.strip()
+                trace_ws = ws_id
+                _reply(200, engine.delete_workspace(ws_id))
                 return
             if method == "POST" and parts == ["v1", "admin", "drain"]:
                 _reply(200, engine.drain())
@@ -345,6 +385,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         req_files,
                         timeout_s=float(body.get("timeout_s", 120.0)),
                         busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
                     )
                     trace_meta["recovered"] = any(r.recovered for r in results)
                     # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
@@ -368,6 +409,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         req_col,
                         timeout_s=float(body.get("timeout_s", 30.0)),
                         busy_wait_s=body.get("busy_wait_s"),
+                        cancel_check=cancel_check,
                     )
                     _reply(
                         200,
@@ -418,8 +460,12 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
             raise ApiError(404, "not_found", f"unknown endpoint: {method} {parsed.path}")
+        except LspCancelledError as exc:
+            _reply(499, ApiError(499, "client_disconnected", str(exc), retryable=True).to_dict())
         except ApiError as exc:
             _reply(exc.status, exc.to_dict())
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
         except (ValidationError, ValueError, TypeError) as exc:
             _reply(400, ApiError(400, "invalid_request", str(exc)).to_dict())
         except Exception as exc:

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import sys
@@ -1655,6 +1656,337 @@ echo "ISOLATED_BUILD_OK"
                 self.assertEqual(eph_404.exception.status, 404)
                 self.assertEqual(eph_404.exception.code, "unknown_layer")
                 self.assertEqual(eph_404.exception.details.get("available_layers"), ["alpha-base", "zeta-base"])
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+
+    def test_work_close_cli_and_http_post_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+
+                # 1. POST /v1/work/close delegates to engine.delete_workspace identically to DELETE.
+                cli.sync("ws-post", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue((root / "srv" / "workspaces" / "ws-post").is_dir())
+
+                with self.assertRaises(ClientApiError) as bad_ctx:
+                    cli._request("POST", "/v1/work/close", {})
+                self.assertEqual(bad_ctx.exception.status, 400)
+
+                res_post = cli._request("POST", "/v1/work/close", {"workspace_id": "ws-post"})
+                self.assertEqual(res_post, {"ok": True, "deleted": "ws-post"})
+                self.assertFalse((root / "srv" / "workspaces" / "ws-post").exists())
+
+                with self.assertRaises(ClientApiError) as nf_ctx:
+                    cli._request("POST", "/v1/work/close", {"workspace_id": "ws-post"})
+                self.assertEqual(nf_ctx.exception.status, 404)
+                self.assertEqual(nf_ctx.exception.code, "workspace_not_found")
+
+                # 2. `lean-klone work close --project ... --json` closes the project's workspace idempotently.
+                wc = WorkClient.discover(cli, project_dir=co)
+                wc.sync()
+                ws_id = wc.context.workspace_id
+                self.assertIn(ws_id, {w["workspace_id"] for w in cli.list_workspaces()})
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(["work", "close", "--socket", str(sock), "--project", str(co), "--json"])
+                self.assertEqual(rc, 0)
+                closed = json.loads(buf.getvalue())
+                self.assertEqual(closed, {"ok": True, "deleted": ws_id})
+                self.assertNotIn(ws_id, {w["workspace_id"] for w in cli.list_workspaces()})
+
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = cli_main(["work", "close", "--socket", str(sock), "--project", str(co), "--json"])
+                self.assertEqual(rc2, 0)
+                self.assertTrue(json.loads(buf2.getvalue()).get("already_absent"))
+
+                # 3. `lean-klone work close --workspace ...` works without --project, and WorkClient.close() works.
+                cli.sync("ws-explicit", co, toolchain="v4.36.0", base_layer="uwc-base")
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc3 = cli_main(["work", "close", "--socket", str(sock), "--workspace", "ws-explicit"])
+                self.assertEqual(rc3, 0)
+                self.assertIn("ws-explicit", buf3.getvalue())
+                self.assertNotIn("ws-explicit", {w["workspace_id"] for w in cli.list_workspaces()})
+
+                wc.sync()
+                self.assertEqual(wc.close(), {"ok": True, "deleted": ws_id})
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_lsp_idle_ttl_evicts_idle_sessions_and_preserves_workspace_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            # Negative lsp_idle_ttl_s is rejected; CLI parses --lsp-idle-ttl cleanly.
+            with self.assertRaises(ValidationError):
+                ServerConfig(
+                    work_root=root / "bad",
+                    socket_path=root / "bad.sock",
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                    lsp_idle_ttl_s=-1.0,
+                )
+            parsed = build_parser().parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "srv"),
+                    "--socket",
+                    str(sock),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--layer",
+                    f"uwc-base:v4.36.0={layer_dir}",
+                    "--lsp-idle-ttl",
+                    "45.5",
+                ]
+            )
+            self.assertEqual(parsed.lsp_idle_ttl, 45.5)
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=4,
+                lsp_idle_ttl_s=0.25,
+                workspace_ttl_s=1800.0,
+                watchdog_interval_s=60.0,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/A.lean").write_text("module\ntheorem a : True := trivial\n", encoding="utf-8")
+
+                cli.sync("ws-idle", co, toolchain="v4.36.0", base_layer="uwc-base")
+                cli.sync("ws-fresh", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(cli.check("ws-idle", ["UWCommons/A.lean"])["ok"])
+                time.sleep(0.3)
+                self.assertTrue(cli.check("ws-fresh", ["UWCommons/A.lean"])["ok"])
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 2)
+
+                # Busy sessions (in_use > 0) must never be evicted even past max_idle_s.
+                pool = srv.engine._lsp_pool
+                with pool._cond:
+                    pool._entries["ws-fresh"].in_use = 1
+                try:
+                    evicted_busy = pool.evict_idle_older_than(0.01, now=time.monotonic() + 100.0)
+                    self.assertIn("ws-idle", evicted_busy)
+                    self.assertNotIn("ws-fresh", evicted_busy)
+                finally:
+                    with pool._cond:
+                        pool._entries["ws-fresh"].in_use = 0
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 1)
+
+                # Re-warm ws-idle, let it go idle past lsp_idle_ttl_s while ws-fresh stays recent,
+                # then verify watchdog tick evicts only ws-idle while preserving its files on /scr.
+                self.assertTrue(cli.check("ws-idle", ["UWCommons/A.lean"])["ok"])
+                time.sleep(0.3)
+                self.assertTrue(cli.check("ws-fresh", ["UWCommons/A.lean"])["ok"])
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 2)
+
+                srv.engine.run_watchdog_tick()
+                h = cli.health()
+                self.assertEqual(h["warm_lsp_sessions"], 1)
+                self.assertEqual(h["workspaces"], 2)
+                self.assertGreaterEqual(h["lsp_evictions"], 1)
+
+                ws_map = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertFalse(ws_map["ws-idle"]["lsp_warm"])
+                self.assertTrue(ws_map["ws-fresh"]["lsp_warm"])
+                self.assertTrue((root / "srv" / "workspaces" / "ws-idle" / "UWCommons" / "A.lean").is_file())
+
+                # Subsequent check on ws-idle transparently warms a fresh LSP without re-syncing.
+                self.assertTrue(cli.check("ws-idle", ["UWCommons/A.lean"])["ok"])
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 2)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_client_disconnect_mid_check_cancels_lsp_without_crashing_warm_session(self) -> None:
+        cancel_server_lsp = r"""
+import json, pathlib, sys
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "$/cancelRequest":
+        cid = msg["params"]["id"]
+        log({"op": "cancel", "id": cid})
+        send({"jsonrpc": "2.0", "id": cid, "error": {"code": -32800, "message": "Request cancelled"}})
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "WAIT_FOR_CANCEL" in text:
+            log({"op": "wait_started", "id": msg["id"]})
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            ev_log = root / "lsp_cancel.jsonl"
+            fake_lsp = root / "cancel_lsp.py"
+            fake_lsp.write_text(cancel_server_lsp, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/Fast.lean").write_text("module\ntheorem ok : True := trivial\n", encoding="utf-8")
+                (co / "UWCommons/Slow.lean").write_text("module\n-- WAIT_FOR_CANCEL\n", encoding="utf-8")
+
+                cli.sync("ws-cancel", co, toolchain="v4.36.0", base_layer="uwc-base")
+                self.assertTrue(cli.check("ws-cancel", ["UWCommons/Fast.lean"])["ok"])
+                pid_before = srv.engine._lsp_pool._entries["ws-cancel"].session.pid
+
+                # Send a workspace check over a raw Unix socket, then disconnect mid-check.
+                body = json.dumps({"files": ["UWCommons/Slow.lean"], "timeout_s": 30.0}).encode("utf-8")
+                raw_req = (
+                    b"POST /v1/workspaces/ws-cancel/check HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                raw_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                raw_sock.connect(str(sock))
+                raw_sock.sendall(raw_req)
+
+                # Wait for LSP to start processing Slow.lean, then drop the socket.
+                deadline = time.monotonic() + 5.0
+                started = False
+                while time.monotonic() < deadline:
+                    if ev_log.is_file():
+                        evs = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        if any(e.get("op") == "wait_started" for e in evs):
+                            started = True
+                            break
+                    time.sleep(0.02)
+                self.assertTrue(started, "LSP never received waitForDiagnostics for Slow.lean")
+
+                raw_sock.close()
+
+                # Server should notice disconnect within ~100ms and forward $/cancelRequest.
+                deadline = time.monotonic() + 3.0
+                cancelled = False
+                while time.monotonic() < deadline:
+                    evs = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    if any(e.get("op") == "cancel" for e in evs):
+                        cancelled = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(cancelled, "expected $/cancelRequest after client disconnect")
+
+                # Warm LSP session must remain alive with zero crash increments and serve next check.
+                self.assertTrue(cli.check("ws-cancel", ["UWCommons/Fast.lean"])["ok"])
+                h = cli.health()
+                self.assertEqual(h["lsp_crashes"], 0)
+                self.assertEqual(h["warm_lsp_sessions"], 1)
+                pid_after = srv.engine._lsp_pool._entries["ws-cancel"].session.pid
+                self.assertEqual(pid_after, pid_before)
             finally:
                 srv.close()
                 t.join(timeout=5.0)

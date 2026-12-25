@@ -56,6 +56,7 @@ from .lsp import (
     WATCHED_FILE_CREATED,
     WATCHED_FILE_DELETED,
     LeanLspSession,
+    LspCancelledError,
     LspCheckResult,
 )
 from .packs import (
@@ -153,6 +154,7 @@ class ServerConfig:
     min_scratch_free_bytes: int = 0
     idle_timeout_s: float = 0.0
     workspace_ttl_s: float = 1800.0
+    lsp_idle_ttl_s: float = 0.0
     lsp_init_timeout_s: float = 180.0
     watchdog_interval_s: float = 2.0
     auto_materialize_imports: bool = False
@@ -199,6 +201,7 @@ class ServerConfig:
         if (
             self.idle_timeout_s < 0
             or self.workspace_ttl_s < 0
+            or self.lsp_idle_ttl_s < 0
             or self.default_busy_wait_s < 0
             or self.default_build_timeout_s <= 0
             or self.materialize_timeout_s <= 0
@@ -1846,6 +1849,14 @@ class CompileServerEngine:
         oom_before = self._current_oom_kills()
         try:
             return fn()
+        except LspCancelledError as exc:
+            raise ApiError(
+                499,
+                "client_disconnected",
+                f"LSP {op_label} cancelled for {rel}: {exc}",
+                retryable=True,
+                details={"file": rel},
+            ) from exc
         except TimeoutError as exc:
             raise ApiError(504, "timeout", f"LSP {op_label} timed out for {rel}: {exc}", retryable=True) from exc
         except RuntimeError as exc:
@@ -1872,6 +1883,7 @@ class CompileServerEngine:
         *,
         timeout_s: float = 120.0,
         busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[LspCheckResult]:
         self._require_not_draining()
         self._touch_activity()
@@ -1894,7 +1906,15 @@ class CompileServerEngine:
                     for rel in rel_files:
                         rem_call = max(0.1, deadline - time.monotonic())
                         res = self._run_lsp_call(
-                            rec, "check", rel, lambda r=rel, t=rem_call: sess.check(r, timeout=t, retry_on_crash=True)
+                            rec,
+                            "check",
+                            rel,
+                            lambda r=rel, t=rem_call: sess.check(
+                                r,
+                                timeout=t,
+                                retry_on_crash=True,
+                                cancel_check=cancel_check,
+                            ),
                         )
                         if res.recovered:
                             with rec.meta_lock:
@@ -1914,6 +1934,7 @@ class CompileServerEngine:
         *,
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[str]:
         self._require_not_draining()
         self._touch_activity()
@@ -1932,7 +1953,12 @@ class CompileServerEngine:
                 rem_acquire = max(0.1, deadline - time.monotonic())
                 with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
                     rem_call = max(0.1, deadline - time.monotonic())
-                    goals = self._run_lsp_call(rec, "goal", rel, lambda: sess.goal(rel, line, col, timeout=rem_call))
+                    goals = self._run_lsp_call(
+                        rec,
+                        "goal",
+                        rel,
+                        lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check),
+                    )
                 rec.touch()
                 return goals
 
@@ -2030,6 +2056,7 @@ class CompileServerEngine:
         file_name: str = "Scratch.lean",
         timeout_s: float = 120.0,
         busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[LayerSpec, LspCheckResult]:
         """Statelessly check raw Lean file content against a warm base layer without workspace sync."""
         self._require_not_draining()
@@ -2050,7 +2077,13 @@ class CompileServerEngine:
                             rec,
                             "ephemeral-check",
                             rel,
-                            lambda: sess.check(rel, content=content, timeout=rem_call, retry_on_crash=True),
+                            lambda: sess.check(
+                                rel,
+                                content=content,
+                                timeout=rem_call,
+                                retry_on_crash=True,
+                                cancel_check=cancel_check,
+                            ),
                         )
                         if res.recovered:
                             with rec.meta_lock:
@@ -2071,6 +2104,7 @@ class CompileServerEngine:
         file_name: str = "Scratch.lean",
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> tuple[LayerSpec, list[str]]:
         """Statelessly query tactic goals at 1-indexed `(line, col)` against a warm base layer."""
         self._require_not_draining()
@@ -2093,7 +2127,14 @@ class CompileServerEngine:
                             rec,
                             "ephemeral-goal",
                             rel,
-                            lambda: sess.goal(rel, line, col, content=content, timeout=rem_call),
+                            lambda: sess.goal(
+                                rel,
+                                line,
+                                col,
+                                content=content,
+                                timeout=rem_call,
+                                cancel_check=cancel_check,
+                            ),
                         )
                     rec.touch()
                     return layer, goals
@@ -2442,6 +2483,9 @@ class CompileServerEngine:
                         self.cancel_build(victim.build_id, reason="memory_limit_exceeded")
 
         now = time.monotonic()
+        if self.config.lsp_idle_ttl_s > 0:
+            self._lsp_pool.evict_idle_older_than(self.config.lsp_idle_ttl_s, now=now)
+
         if self.config.workspace_ttl_s > 0:
             running_map, queued_map = self._scheduler.workspace_counts()
             busy_ws = set(running_map.keys()) | set(queued_map.keys())

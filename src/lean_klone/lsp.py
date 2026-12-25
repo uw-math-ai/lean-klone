@@ -19,7 +19,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .runtime import read_process_tree_pss_bytes, scrub_container_env
 from .validation import ValidationError, validate_positive_int
@@ -28,6 +28,14 @@ _SEVERITY_NAMES = {1: "error", 2: "warning", 3: "info", 4: "hint"}
 WATCHED_FILE_CREATED = 1
 WATCHED_FILE_CHANGED = 2
 WATCHED_FILE_DELETED = 3
+
+
+class LspCancelledError(Exception):
+    """Raised when an in-flight LSP request is cancelled by the caller (e.g. client disconnect).
+
+    Inherits directly from `Exception` (not `RuntimeError`) so pool managers keep the
+    warm LSP session alive rather than marking it crashed.
+    """
 
 
 @dataclass(frozen=True)
@@ -276,7 +284,12 @@ class LeanLspSession:
         self._proc.stdin.write(_encode_lsp(msg))
         self._proc.stdin.flush()
 
-    def _read_message(self, deadline: float) -> dict[str, Any]:
+    def _read_message(
+        self,
+        deadline: float,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         assert self._proc.stdout is not None
         fd = self._proc.stdout.fileno()
         while True:
@@ -294,11 +307,18 @@ class LeanLspSession:
                     payload = bytes(self._buf[hdr_end + 4 : total])
                     del self._buf[:total]
                     return json.loads(payload.decode("utf-8"))
+            if cancel_check is not None and cancel_check():
+                raise LspCancelledError("LSP request cancelled by caller")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("timed out waiting for Lean LSP response")
-            ready, _, _ = select.select([fd], [], [], remaining)
+            poll_s = min(remaining, 0.1) if cancel_check is not None else remaining
+            ready, _, _ = select.select([fd], [], [], poll_s)
             if not ready:
+                if cancel_check is not None:
+                    if cancel_check():
+                        raise LspCancelledError("LSP request cancelled by caller")
+                    continue
                 raise TimeoutError("timed out waiting for Lean LSP response")
             chunk = os.read(fd, 65536)
             if not chunk:
@@ -318,20 +338,29 @@ class LeanLspSession:
         except Exception:
             return ""
 
-    def _request(self, method: str, params: Mapping[str, Any], *, timeout: float) -> Any:
+    def _request(
+        self,
+        method: str,
+        params: Mapping[str, Any],
+        *,
+        timeout: float,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> Any:
         req_id = self._next_id
         self._next_id += 1
         self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         deadline = time.monotonic() + timeout
         try:
             while True:
-                msg = self._read_message(deadline)
+                if cancel_check is not None and cancel_check():
+                    raise LspCancelledError("LSP request cancelled by caller")
+                msg = self._read_message(deadline, cancel_check=cancel_check)
                 if "method" not in msg and msg.get("id") == req_id:
                     if "error" in msg:
                         raise RuntimeError(f"LSP {method} failed: {msg['error']}")
                     return msg.get("result")
                 self._handle_notification(msg)
-        except TimeoutError:
+        except (TimeoutError, LspCancelledError):
             with contextlib.suppress(Exception):
                 self._send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": req_id}})
             raise
@@ -492,6 +521,7 @@ class LeanLspSession:
         *,
         timeout: float = 120.0,
         retry_on_crash: bool = True,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> LspCheckResult:
         """Send open/change for `file_path` and wait for Lean's `textDocument/waitForDiagnostics`.
 
@@ -512,6 +542,7 @@ class LeanLspSession:
                 "textDocument/waitForDiagnostics",
                 {"uri": uri, "version": self._versions[uri]},
                 timeout=timeout,
+                cancel_check=cancel_check,
             )
         except (TimeoutError, RuntimeError):
             if not retry_on_crash or self._proc.poll() is not None:
@@ -523,6 +554,7 @@ class LeanLspSession:
                 "textDocument/waitForDiagnostics",
                 {"uri": uri, "version": self._versions[uri]},
                 timeout=timeout,
+                cancel_check=cancel_check,
             )
             recovered = True
         diags = self._diagnostics.get(uri, ())
@@ -547,6 +579,7 @@ class LeanLspSession:
         *,
         content: str | None = None,
         timeout: float = 30.0,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> list[str]:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
         if line < 1 or col < 1:
@@ -554,21 +587,22 @@ class LeanLspSession:
         full, _, uri = self._resolve_file(file_path)
         if content is not None:
             if uri not in self._versions or content != self._texts.get(uri):
-                self.check(file_path, content=content, timeout=timeout)
+                self.check(file_path, content=content, timeout=timeout, cancel_check=cancel_check)
             else:
                 self._versions.move_to_end(uri)
         elif uri not in self._versions:
-            self.check(file_path, timeout=timeout)
+            self.check(file_path, timeout=timeout, cancel_check=cancel_check)
         elif self._from_disk.get(uri, False) and full.is_file():
             disk_text = full.read_text(encoding="utf-8")
             if disk_text != self._texts.get(uri):
-                self.check(file_path, timeout=timeout)
+                self.check(file_path, timeout=timeout, cancel_check=cancel_check)
         else:
             self._versions.move_to_end(uri)
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
             timeout=timeout,
+            cancel_check=cancel_check,
         )
         if not isinstance(res, Mapping):
             return []
