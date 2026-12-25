@@ -539,12 +539,25 @@ class LeanLspSession:
             recovered=recovered,
         )
 
-    def goal(self, file_path: Path | str, line: int, col: int, *, timeout: float = 30.0) -> list[str]:
+    def goal(
+        self,
+        file_path: Path | str,
+        line: int,
+        col: int,
+        *,
+        content: str | None = None,
+        timeout: float = 30.0,
+    ) -> list[str]:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
         if line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
         full, _, uri = self._resolve_file(file_path)
-        if uri not in self._versions:
+        if content is not None:
+            if uri not in self._versions or content != self._texts.get(uri):
+                self.check(file_path, content=content, timeout=timeout)
+            else:
+                self._versions.move_to_end(uri)
+        elif uri not in self._versions:
             self.check(file_path, timeout=timeout)
         elif self._from_disk.get(uri, False) and full.is_file():
             disk_text = full.read_text(encoding="utf-8")

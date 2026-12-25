@@ -158,6 +158,70 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 }
                 _reply(200 if res_env.get("reused") else 201, res_env)
                 return
+            if method == "POST" and parts == ["v1", "ephemeral", "check"]:
+                body = self._read_json_body()
+                for req_key in ("base_layer", "content"):
+                    if req_key not in body:
+                        raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                req_layer = str(body["base_layer"])
+                req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+                req_file = str(body.get("file") or "Scratch.lean")
+                trace_meta = {"base_layer": req_layer, "file": req_file}
+                t_check = time.monotonic()
+                layer, res = engine.check_ephemeral(
+                    req_layer,
+                    str(body["content"]),
+                    toolchain=req_tc,
+                    file_name=req_file,
+                    timeout_s=float(body.get("timeout_s", 120.0)),
+                    busy_wait_s=body.get("busy_wait_s"),
+                )
+                trace_meta["toolchain"] = layer.toolchain
+                trace_meta["recovered"] = res.recovered
+                payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
+                payload["base_layer"] = layer.name
+                payload["toolchain"] = layer.toolchain
+                payload["file"] = res.file
+                _reply(200, payload)
+                return
+            if method == "POST" and parts == ["v1", "ephemeral", "goal"]:
+                body = self._read_json_body()
+                for req_key in ("base_layer", "content", "line", "col"):
+                    if req_key not in body:
+                        raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+                req_layer = str(body["base_layer"])
+                req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+                req_file = str(body.get("file") or "Scratch.lean")
+                req_line = int(body["line"])
+                req_col = int(body["col"])
+                trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line, "col": req_col}
+                t_goal = time.monotonic()
+                layer, goals = engine.query_goal_ephemeral(
+                    req_layer,
+                    str(body["content"]),
+                    req_line,
+                    req_col,
+                    toolchain=req_tc,
+                    file_name=req_file,
+                    timeout_s=float(body.get("timeout_s", 30.0)),
+                    busy_wait_s=body.get("busy_wait_s"),
+                )
+                trace_meta["toolchain"] = layer.toolchain
+                _reply(
+                    200,
+                    {
+                        "ok": True,
+                        "base_layer": layer.name,
+                        "toolchain": layer.toolchain,
+                        "file": req_file,
+                        "line": req_line,
+                        "col": req_col,
+                        "goals": goals,
+                        "goal_count": len(goals),
+                        "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
+                    },
+                )
+                return
             if method == "POST" and parts == ["v1", "admin", "drain"]:
                 _reply(200, engine.drain())
                 return

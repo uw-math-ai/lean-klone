@@ -548,6 +548,56 @@ class CompileServerClient:
             delta_state_path=delta_path,
         )
 
+    def ephemeral_check(
+        self,
+        base_layer: str,
+        content: str,
+        *,
+        toolchain: str | None = None,
+        file_name: str = "Scratch.lean",
+        timeout_s: float = 120.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Statelessly check raw Lean file content against a warm base layer without workspace sync."""
+        payload: dict[str, Any] = {
+            "base_layer": base_layer,
+            "content": content,
+            "file": file_name,
+            "timeout_s": timeout_s,
+        }
+        if toolchain is not None:
+            payload["toolchain"] = toolchain
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request("POST", "/v1/ephemeral/check", payload, timeout=timeout_s + 30.0)
+
+    def ephemeral_goal(
+        self,
+        base_layer: str,
+        content: str,
+        line: int,
+        col: int,
+        *,
+        toolchain: str | None = None,
+        file_name: str = "Scratch.lean",
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Statelessly query tactic goals at 1-indexed `(line, col)` against a warm base layer."""
+        payload: dict[str, Any] = {
+            "base_layer": base_layer,
+            "content": content,
+            "line": line,
+            "col": col,
+            "file": file_name,
+            "timeout_s": timeout_s,
+        }
+        if toolchain is not None:
+            payload["toolchain"] = toolchain
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request("POST", "/v1/ephemeral/goal", payload, timeout=timeout_s + 30.0)
+
     def analyze(
         self,
         workspace_id: str,
