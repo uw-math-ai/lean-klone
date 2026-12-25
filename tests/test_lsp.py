@@ -6,6 +6,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +16,7 @@ from lean_klone.lsp import (
     WATCHED_FILE_CHANGED,
     WATCHED_FILE_DELETED,
     LeanLspSession,
+    LspCancelledError,
 )
 from lean_klone.validation import ValidationError
 
@@ -512,6 +515,120 @@ while True:
             a_ops = [e["op"] for e in events if e.get("uri", "").endswith("/A.lean")]
             self.assertEqual(a_ops, ["open", "close", "open"])
             self.assertTrue(any(e["op"] == "cancel" for e in events))
+
+    def test_cancel_check_sends_cancel_request_and_keeps_session_usable(self) -> None:
+        cancel_lsp = r"""
+import json, pathlib, sys
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "$/cancelRequest":
+        cid = msg["params"]["id"]
+        log({"op": "cancel", "id": cid})
+        send({"jsonrpc": "2.0", "id": cid, "error": {"code": -32800, "message": "Request cancelled"}})
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "HOLD_FOR_CANCEL" in text:
+            log({"op": "wait_started", "id": msg["id"]})
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif m == "$/lean/plainGoal":
+        uri = msg["params"]["textDocument"]["uri"]
+        _, text = docs[uri]
+        if "HOLD_GOAL" in text:
+            log({"op": "goal_started", "id": msg["id"]})
+            continue
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"goals": ["⊢ True"]}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "Slow.lean").write_text("-- HOLD_FOR_CANCEL\n", encoding="utf-8")
+            (proj / "Fast.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+            (proj / "SlowGoal.lean").write_text("-- HOLD_GOAL\ntheorem g : True := trivial\n", encoding="utf-8")
+            ev_log = root / "events.jsonl"
+            srv = root / "cancel_lsp.py"
+            srv.write_text(cancel_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(ev_log)]) as sess:
+                self.assertFalse(issubclass(LspCancelledError, RuntimeError))
+                pid_before = sess.pid
+
+                # Cancel mid-check after 50ms.
+                cancelled = threading.Event()
+                timer = threading.Timer(0.05, cancelled.set)
+                timer.start()
+                t0 = time.monotonic()
+                try:
+                    with self.assertRaises(LspCancelledError):
+                        sess.check("Slow.lean", timeout=10.0, cancel_check=cancelled.is_set)
+                finally:
+                    timer.cancel()
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertTrue(sess.is_alive())
+                self.assertEqual(sess.pid, pid_before)
+
+                # Same warm session remains usable for subsequent check and goal calls.
+                r_fast = sess.check("Fast.lean", timeout=5.0)
+                self.assertTrue(r_fast.ok)
+                self.assertEqual(sess.goal("Fast.lean", 1, 1, timeout=5.0), ["⊢ True"])
+
+                # Cancel mid-goal as well.
+                self.assertTrue(sess.check("SlowGoal.lean", timeout=5.0).ok)
+                cancelled_goal = threading.Event()
+                timer2 = threading.Timer(0.05, cancelled_goal.set)
+                timer2.start()
+                try:
+                    with self.assertRaises(LspCancelledError):
+                        sess.goal("SlowGoal.lean", 1, 1, timeout=10.0, cancel_check=cancelled_goal.is_set)
+                finally:
+                    timer2.cancel()
+                self.assertTrue(sess.is_alive())
+                self.assertTrue(sess.check("Fast.lean", timeout=5.0).ok)
+
+            events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+            cancels = [e for e in events if e["op"] == "cancel"]
+            self.assertEqual(len(cancels), 2)
 
 
 if __name__ == "__main__":

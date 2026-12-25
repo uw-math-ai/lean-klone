@@ -576,6 +576,7 @@ class _LspEntry:
     op_lock: threading.Lock = field(default_factory=threading.Lock)
     in_use: int = 0
     evicted: bool = False
+    last_used_mono: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -863,6 +864,7 @@ class _LspPool:
                 if existing is not None:
                     if existing.session.is_alive() and not existing.evicted:
                         existing.in_use += 1
+                        existing.last_used_mono = time.monotonic()
                         self._entries.move_to_end(ws_id)
                         entry = existing
                     elif existing.in_use == 0:
@@ -956,6 +958,7 @@ class _LspPool:
             close_now: LeanLspSession | None = None
             with self._cond:
                 entry.in_use -= 1
+                entry.last_used_mono = time.monotonic()
                 if broken:
                     entry.evicted = True
                 if entry.evicted and entry.in_use == 0:
@@ -1025,6 +1028,28 @@ class _LspPool:
             with contextlib.suppress(Exception):
                 close_now.close()
         return True
+
+    def evict_idle_older_than(self, max_idle_s: float, now: float | None = None) -> list[str]:
+        """Evict idle (`in_use == 0`) LSP sessions unused for at least `max_idle_s` seconds."""
+        if max_idle_s <= 0:
+            return []
+        cur = time.monotonic() if now is None else now
+        evicted_ids: list[str] = []
+        to_close: list[LeanLspSession] = []
+        with self._cond:
+            for ws_id, entry in list(self._entries.items()):
+                if entry.in_use == 0 and (cur - entry.last_used_mono) >= max_idle_s:
+                    self._entries.pop(ws_id, None)
+                    entry.evicted = True
+                    self.evictions += 1
+                    evicted_ids.append(ws_id)
+                    to_close.append(entry.session)
+            if evicted_ids:
+                self._cond.notify_all()
+        for sess in to_close:
+            with contextlib.suppress(Exception):
+                sess.close()
+        return evicted_ids
 
     def evict_all(self) -> None:
         with self._cond:
