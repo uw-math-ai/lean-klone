@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
+import os
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -21,7 +24,9 @@ from lean_klone.packs import (
     BaseLayerVerifier,
     DirectSourceTree,
     NodeLocalTree,
+    PackNormalizeResult,
     PackReceipt,
+    PackagePin,
     RepoPackVerifier,
     RepoPin,
     SourceMirrorTree,
@@ -31,6 +36,8 @@ from lean_klone.packs import (
     lean_file_to_module,
     load_repo_pins,
     make_pack_receipt,
+    normalize_pack_archive,
+    normalize_pack_tree,
     project_source_roots,
     read_pack_receipt,
     verify_base_layer_tar,
@@ -552,6 +559,363 @@ class PackTests(unittest.TestCase):
             bad_setup = find_non_relocatable_traces(setup_dir)
             self.assertEqual(len(bad_setup), 1)
             self.assertIn("Foo.setup.json (/home/)", bad_setup[0])
+
+    def test_normalize_pack_tree_strips_setup_json_and_respects_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "demo-pack"
+            (pack / ".lake/build/ir").mkdir(parents=True)
+            (pack / ".lake/packages/dep/.lake/build/ir").mkdir(parents=True)
+            (pack / ".lake/build/lib/lean/Demo").mkdir(parents=True)
+            setup1 = pack / ".lake/build/ir/Main.setup.json"
+            setup2 = pack / ".lake/packages/dep/.lake/build/ir/Dep.setup.json"
+            clean_trace = pack / ".lake/build/lib/lean/Demo/Basic.trace"
+            setup1.write_text('{"pluginPaths": ["/home/alice/build/Main.so"]}\n', encoding="utf-8")
+            setup2.write_text('{"dynlibs": ["/scr/u/build/libdep.so"]}\n', encoding="utf-8")
+            clean_trace.write_text('{"depHash": "1234", "url": "https://example.org/tmp/ok"}\n', encoding="utf-8")
+            orig_bytes = clean_trace.read_bytes()
+
+            dry = normalize_pack_tree(pack, dry_run=True)
+            self.assertIsInstance(dry, PackNormalizeResult)
+            self.assertTrue(dry.ok)
+            self.assertTrue(dry.dry_run)
+            self.assertEqual(
+                dry.removed_setup_json,
+                (".lake/build/ir/Main.setup.json", ".lake/packages/dep/.lake/build/ir/Dep.setup.json"),
+            )
+            self.assertEqual(dry.rewritten_traces, ())
+            self.assertEqual(dry.removed_traces, ())
+            self.assertEqual(dry.remaining_violations, ())
+            self.assertTrue(setup1.exists())
+            self.assertTrue(setup2.exists())
+
+            kept = normalize_pack_tree(pack, strip_setup_json=False)
+            self.assertFalse(kept.ok)
+            self.assertEqual(kept.removed_setup_json, ())
+            self.assertEqual(len(kept.remaining_violations), 2)
+
+            res = normalize_pack_tree(pack)
+            self.assertTrue(res.ok)
+            self.assertFalse(setup1.exists())
+            self.assertFalse(setup2.exists())
+            self.assertEqual(clean_trace.read_bytes(), orig_bytes)
+            self.assertEqual(res.remaining_violations, ())
+
+    def test_normalize_pack_tree_relativizes_source_root_and_log_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack = root / "phys-pack"
+            (pack / ".lake/build/lib/lean/Phys").mkdir(parents=True)
+            (pack / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            lakefile_trace = pack / ".lake/lakefile.olean.trace"
+            mod_trace = pack / ".lake/build/lib/lean/Phys/Basic.trace"
+            log_only_trace = pack / ".lake/build/lib/lean/Phys/Warn.trace"
+            (pack / ".lake/build/lib/lean/Phys/Basic.olean").write_bytes(b"olean")
+            (pack / ".lake/build/lib/lean/Phys/Warn.olean").write_bytes(b"olean")
+
+            lakefile_trace.write_text(
+                json.dumps(
+                    {
+                        "root": "/scr/u/build/phys-pack",
+                        "inputs": {
+                            "/scr/u/build/phys-pack/lakefile.lean": "abc",
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            mod_trace.write_text(
+                json.dumps(
+                    {
+                        "depHash": "999",
+                        "inputs": ["/scr/u/build/phys-pack/Phys/Basic.lean"],
+                        "log": [{"level": "warning", "message": "/scr/u/build/phys-pack/Phys/Basic.lean:4:0: sorry"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            log_only_trace.write_text(
+                json.dumps(
+                    {
+                        "depHash": "888",
+                        "log": [{"level": "warning", "message": "/scr/other-ci/work/Phys/Warn.lean:9:2: unused"}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            res = normalize_pack_tree(pack, rewrite_roots=("/scr/u/build/phys-pack",))
+            self.assertTrue(res.ok, res.remaining_violations)
+            self.assertEqual(res.removed_traces, ())
+            self.assertEqual(len(res.rewritten_traces), 3)
+
+            lf_obj = json.loads(lakefile_trace.read_text(encoding="utf-8"))
+            self.assertEqual(lf_obj["root"], ".")
+            self.assertEqual(lf_obj["inputs"], {"lakefile.lean": "abc"})
+
+            mod_obj = json.loads(mod_trace.read_text(encoding="utf-8"))
+            self.assertEqual(mod_obj["inputs"], ["Phys/Basic.lean"])
+            self.assertEqual(mod_obj["log"][0]["message"], "Phys/Basic.lean:4:0: sorry")
+
+            warn_obj = json.loads(log_only_trace.read_text(encoding="utf-8"))
+            self.assertEqual(warn_obj["log"][0]["message"], "<host>/Warn.lean:9:2: unused")
+
+            tar_path = root / "phys-pack.tar"
+            with tarfile.open(tar_path, "w") as tf:
+                tf.add(pack, arcname="phys-pack")
+            rep = verify_pack_tar(tar_path, require_receipt=False)
+            self.assertTrue(rep.ok, rep.errors)
+            self.assertEqual(rep.trace_count, 2)
+            self.assertEqual(rep.non_relocatable_traces, ())
+
+    def test_normalize_pack_tree_strips_unmapped_traces_while_keeping_clean_traces_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "mixed-pack"
+            (pack / ".lake/build/lib/lean/Foo").mkdir(parents=True)
+            (pack / ".lake/packages/dep/.lake/build/lib/lean").mkdir(parents=True)
+
+            clean = pack / ".lake/build/lib/lean/Foo/Clean.trace"
+            clean.write_text('{"depHash": "ok", "url": "https://example.org/tmp/ok"}\n', encoding="utf-8")
+            os.utime(clean, (1700000000, 1700000000))
+            orig_stat = clean.stat()
+
+            poisoned_json = pack / ".lake/lakefile.olean.trace"
+            poisoned_json.write_text('{"inputs": ["/scr/other/host/lakefile.lean"]}\n', encoding="utf-8")
+
+            poisoned_pkg = pack / ".lake/packages/dep/.lake/build/lib/lean/Dep.trace"
+            poisoned_pkg.write_bytes(b"\x80\x81opaque-trace:/gscratch/amath/tmp/build/Dep.lean\n")
+
+            res = normalize_pack_tree(pack, trace_policy="relativize-or-strip")
+            self.assertTrue(res.ok, res.remaining_violations)
+            self.assertEqual(res.rewritten_traces, ())
+            self.assertEqual(
+                res.removed_traces,
+                (".lake/lakefile.olean.trace", ".lake/packages/dep/.lake/build/lib/lean/Dep.trace"),
+            )
+            self.assertFalse(poisoned_json.exists())
+            self.assertFalse(poisoned_pkg.exists())
+            self.assertTrue(clean.exists())
+            self.assertEqual(clean.stat().st_mtime_ns, orig_stat.st_mtime_ns)
+
+            # Explicit strip policy removes even relativizable traces while keeping clean traces.
+            rel_trace = pack / ".lake/build/lib/lean/Foo/Rel.trace"
+            rel_trace.write_text('{"inputs": ["/scr/u/build/mixed-pack/Foo/Rel.lean"]}\n', encoding="utf-8")
+            res_strip = normalize_pack_tree(
+                pack,
+                rewrite_roots=("/scr/u/build/mixed-pack",),
+                trace_policy="strip",
+            )
+            self.assertTrue(res_strip.ok)
+            self.assertEqual(res_strip.removed_traces, (".lake/build/lib/lean/Foo/Rel.trace",))
+            self.assertTrue(clean.exists())
+
+    def test_normalize_pack_archive_relativize_only_fails_without_overwriting_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage" / "broken-pack"
+            (stage / ".lake/build/lib/lean/Foo").mkdir(parents=True)
+            (stage / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (stage / ".lake/build/lib/lean/Foo/Basic.trace").write_text('{"depHash": "1"}\n', encoding="utf-8")
+            (stage / ".lake/build/lib/lean/Foo/Basic.olean").write_bytes(b"olean")
+            (stage / ".lake/lakefile.olean.trace").write_text(
+                '{"inputs": ["/scr/unknown-machine/build/lakefile.lean"]}\n',
+                encoding="utf-8",
+            )
+
+            src_tar = root / "broken-pack.tar"
+            with tarfile.open(src_tar, "w") as tf:
+                tf.add(stage, arcname="broken-pack")
+            orig_bytes = src_tar.read_bytes()
+            dst_tar = root / "out-pack.tar"
+
+            res_inplace = normalize_pack_archive(src_tar, trace_policy="relativize-only")
+            self.assertFalse(res_inplace.ok)
+            self.assertIsNone(res_inplace.output)
+            self.assertEqual(res_inplace.removed_traces, ())
+            self.assertEqual(res_inplace.remaining_violations, (".lake/lakefile.olean.trace (/scr/)",))
+            self.assertEqual(src_tar.read_bytes(), orig_bytes)
+
+            res_out = normalize_pack_archive(src_tar, dst_tar, trace_policy="relativize-only")
+            self.assertFalse(res_out.ok)
+            self.assertFalse(dst_tar.exists())
+            self.assertEqual(src_tar.read_bytes(), orig_bytes)
+
+            # If stripping removes all module traces so RepoPackVerifier fails, src_tar is still untouched.
+            all_bad_stage = root / "stage2" / "all-bad"
+            (all_bad_stage / ".lake/build/lib/lean/Foo").mkdir(parents=True)
+            (all_bad_stage / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (all_bad_stage / ".lake/build/lib/lean/Foo/Only.trace").write_text(
+                '{"inputs": ["/scr/unknown/Only.lean"]}\n',
+                encoding="utf-8",
+            )
+            (all_bad_stage / ".lake/build/lib/lean/Foo/Only.olean").write_bytes(b"olean")
+            all_bad_tar = root / "all-bad.tar"
+            with tarfile.open(all_bad_tar, "w") as tf:
+                tf.add(all_bad_stage, arcname="all-bad")
+            orig_all_bad = all_bad_tar.read_bytes()
+
+            res_verify_fail = normalize_pack_archive(all_bad_tar, trace_policy="relativize-or-strip")
+            self.assertFalse(res_verify_fail.ok)
+            self.assertIsNone(res_verify_fail.output)
+            self.assertTrue(any("*.trace" in e for e in res_verify_fail.verification_errors))
+            self.assertEqual(all_bad_tar.read_bytes(), orig_all_bad)
+
+    def test_normalize_pack_archive_end_to_end_receipt_refresh_and_cli(self) -> None:
+        pins = load_repo_pins(REPO_ROOT / "examples/repos.json")
+        lg = pins["lean-graph"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage = root / "stage" / lg.pack
+            (stage / ".lake/build/lib/lean/Graph").mkdir(parents=True)
+            (stage / ".lake/build/ir").mkdir(parents=True)
+            (stage / "lean-toolchain").write_text(lg.lean_toolchain + "\n", encoding="utf-8")
+            (stage / ".lake/build/ir/Graph.setup.json").write_text(
+                '{"pluginPaths": ["/home/builder/Graph.so"]}\n',
+                encoding="utf-8",
+            )
+            (stage / ".lake/build/lib/lean/Graph/Clean.trace").write_text('{"depHash": "clean"}\n', encoding="utf-8")
+            (stage / ".lake/build/lib/lean/Graph/Clean.olean").write_bytes(b"olean")
+            (stage / ".lake/build/lib/lean/Graph/Rel.trace").write_text(
+                f'{{"inputs": ["/scr/build/{lg.pack}/Graph/Rel.lean"]}}\n',
+                encoding="utf-8",
+            )
+            (stage / ".lake/build/lib/lean/Graph/Rel.olean").write_bytes(b"olean")
+            (stage / ".lake/lakefile.olean.trace").write_text(
+                '{"inputs": ["/scr/unmapped-host/lakefile.lean"]}\n',
+                encoding="utf-8",
+            )
+
+            tar_path = root / f"{lg.pack}.tar"
+            with tarfile.open(tar_path, "w") as tf:
+                tf.add(stage, arcname=lg.pack)
+            with tarfile.open(tar_path, "r") as tf:
+                orig_entries = len(tf.getmembers())
+            orig_receipt = make_pack_receipt(tar_path, lg, entry_count=orig_entries, compute_sha256=True)
+            write_receipt(str(tar_path) + ".ok", orig_receipt)
+
+            # Before normalization, RepoPackVerifier rejects the archive.
+            self.assertFalse(verify_pack_tar(tar_path, pin=lg, require_receipt=True, check_sha256=True).ok)
+
+            # CLI --output + --update-receipt + --json writes normalized archive and refreshed receipt.
+            out_gz = root / f"{lg.pack}.tar.gz"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "pack",
+                        "normalize",
+                        str(tar_path),
+                        "--output",
+                        str(out_gz),
+                        "--source-root",
+                        f"/scr/build/{lg.pack}",
+                        "--update-receipt",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["receipt_updated"])
+            self.assertEqual(payload["removed_setup_json"], [".lake/build/ir/Graph.setup.json"])
+            self.assertEqual(payload["rewritten_traces"], [".lake/build/lib/lean/Graph/Rel.trace"])
+            self.assertEqual(payload["removed_traces"], [".lake/lakefile.olean.trace"])
+            self.assertEqual(payload["remaining_violations"], [])
+
+            rep_gz = verify_pack_tar(out_gz, pin=lg, require_receipt=True, check_sha256=True)
+            self.assertTrue(rep_gz.ok, rep_gz.errors)
+            new_receipt = read_pack_receipt(out_gz)
+            self.assertNotEqual(new_receipt.sha256, orig_receipt.sha256)
+            self.assertEqual(new_receipt.bytes, out_gz.stat().st_size)
+            self.assertEqual(new_receipt.entry_count, rep_gz.entry_count)
+
+            # In-place CLI normalization refreshes sibling .tar.ok automatically.
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main(
+                    [
+                        "pack",
+                        "normalize",
+                        str(tar_path),
+                        "--source-root",
+                        f"/scr/build/{lg.pack}",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0, buf2.getvalue())
+            payload2 = json.loads(buf2.getvalue())
+            self.assertTrue(payload2["ok"])
+            self.assertTrue(payload2["receipt_updated"])
+            rep_inplace = verify_pack_tar(tar_path, pin=lg, require_receipt=True, check_sha256=True)
+            self.assertTrue(rep_inplace.ok, rep_inplace.errors)
+
+            # BaseLayer archive + BaseLayerReceipt refresh also passes BaseLayerVerifier.
+            layer_stage = root / "layer-stage" / "base-v436"
+            (layer_stage / ".lake/packages/dep/.lake/build/lib/lean").mkdir(parents=True)
+            (layer_stage / ".lake/packages/dep/.git").mkdir(parents=True)
+            (layer_stage / ".lake/packages/dep/.git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (layer_stage / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            manifest_bytes = b'{"version": "1.1.0", "packages": [{"name": "dep", "rev": "abc123"}]}\n'
+            (layer_stage / "lake-manifest.json").write_bytes(manifest_bytes)
+            (layer_stage / ".lake/packages/dep/.lake/build/lib/lean/Dep.trace").write_text(
+                '{"inputs": ["/scr/build/base-v436/Dep.lean"]}\n',
+                encoding="utf-8",
+            )
+            (layer_stage / ".lake/packages/dep/.lake/build/lib/lean/Dep.olean").write_bytes(b"olean")
+
+            layer_tar = root / "base-v436.tar"
+            with tarfile.open(layer_tar, "w") as tf:
+                tf.add(layer_stage, arcname="base-v436")
+            with tarfile.open(layer_tar, "r") as tf:
+                layer_entries = len(tf.getmembers())
+            layer_rcpt = BaseLayerReceipt(
+                layer="base-v436",
+                lean_toolchain="leanprover/lean4:v4.36.0",
+                manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+                packages=(PackagePin(name="dep", rev="abc123"),),
+                bytes=layer_tar.stat().st_size,
+                built="2026-12-25T00:00:00Z",
+                node="n01",
+                verified=True,
+                sha256="0" * 64,
+                entry_count=layer_entries,
+            )
+            write_receipt(str(layer_tar) + ".ok", layer_rcpt)
+
+            layer_res = normalize_pack_archive(layer_tar, rewrite_roots=("/scr/build/base-v436",))
+            self.assertTrue(layer_res.ok, layer_res.verification_errors)
+            self.assertTrue(layer_res.receipt_updated)
+            layer_rep = verify_base_layer_tar(layer_tar, require_receipt=True, check_sha256=True)
+            self.assertTrue(layer_rep.ok, layer_rep.errors)
+
+            # Unpacked directory CLI normalization works cleanly too.
+            buf_dir = io.StringIO()
+            with redirect_stdout(buf_dir):
+                rc_dir = cli_main(
+                    [
+                        "pack",
+                        "normalize",
+                        str(stage),
+                        "--source-root",
+                        f"/scr/build/{lg.pack}",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc_dir, 0, buf_dir.getvalue())
+            dir_payload = json.loads(buf_dir.getvalue())
+            self.assertTrue(dir_payload["ok"])
+            self.assertEqual(dir_payload["remaining_violations"], [])
+
+            # If zstd is on PATH, verify .tar.zst normalization and verification end-to-end.
+            if shutil.which("zstd") is not None:
+                zst_out = root / f"{lg.pack}.tar.zst"
+                zst_res = normalize_pack_archive(tar_path, zst_out, update_receipt=True)
+                self.assertTrue(zst_res.ok, zst_res.verification_errors)
+                self.assertTrue(zst_res.receipt_updated)
+                rep_zst = verify_pack_tar(zst_out, pin=lg, require_receipt=True, check_sha256=True)
+                self.assertTrue(rep_zst.ok, rep_zst.errors)
 
 
 if __name__ == "__main__":

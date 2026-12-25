@@ -17,7 +17,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping, Sequence
 
@@ -62,6 +62,16 @@ _ARCHIVE_SUFFIXES: tuple[str, ...] = (
 )
 _STAGE_OK_SENTINEL = ".lk-tree.ok"
 MaterializeMode = Literal["copy", "hardlink", "reflink"]
+TraceNormalizePolicy = Literal["relativize-or-strip", "strip", "relativize-only"]
+_VALID_TRACE_POLICIES = frozenset({"relativize-or-strip", "strip", "relativize-only"})
+
+
+def _strip_archive_suffix(name: str) -> str:
+    lower_name = name.lower()
+    for suf in _ARCHIVE_SUFFIXES:
+        if lower_name.endswith(suf):
+            return name[: -len(suf)]
+    return name
 
 
 def _require_field(data: Mapping[str, Any], key: str, context: str) -> Any:
@@ -372,6 +382,25 @@ class BaseLayerVerificationReport(ArchiveVerificationReport):
 
 
 @dataclass(frozen=True)
+class PackNormalizeResult:
+    """Result of normalizing an unpacked pack tree or pack archive for relocatability."""
+
+    removed_setup_json: tuple[str, ...]
+    rewritten_traces: tuple[str, ...]
+    removed_traces: tuple[str, ...]
+    remaining_violations: tuple[str, ...]
+    ok: bool
+    dry_run: bool = False
+    target: Path | None = None
+    output: Path | None = None
+    receipt_updated: bool = False
+    verification_errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_json_dict(self)
+
+
+@dataclass(frozen=True)
 class LayerCompatibilityReport:
     """Compatibility check between an unpacked base dependency layer and a thin project."""
 
@@ -632,8 +661,8 @@ def _lib_subpath(root_name: str, member_name: str) -> str | None:
     return None
 
 
-def _scan_tar(
-    tar_path: Path,
+def _scan_tarfile(
+    tf: tarfile.TarFile,
     root_name: str,
     *,
     forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
@@ -646,58 +675,109 @@ def _scan_tar(
         f"{root_name}/.lake/packages/mathlib/lakefile.toml",
     }
     lake_prefix = f"{root_name}/.lake/"
-    with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf:
-            scan.entry_count += 1
-            name = member.name.lstrip("./")
-            if name == f"{root_name}/lean-toolchain":
-                scan.has_tc = True
-                if member.isfile() and (f := tf.extractfile(member)) is not None:
-                    scan.tc_text = f.read().decode("utf-8", errors="replace").strip()
-            elif name == f"{root_name}/lake-manifest.json":
-                scan.has_manifest = True
-                if member.isfile() and (f := tf.extractfile(member)) is not None:
-                    scan.manifest_bytes = f.read()
-            elif name == f"{root_name}/.git" or name.startswith(f"{root_name}/.git/"):
-                scan.has_root_git = True
-            elif name == f"{root_name}/Mathlib.lean":
-                scan.has_mathlib_root = True
-            elif name in ml_markers:
-                scan.has_mathlib_dep = True
+    for member in tf:
+        scan.entry_count += 1
+        name = member.name.lstrip("./")
+        if name == f"{root_name}/lean-toolchain":
+            scan.has_tc = True
+            if member.isfile() and (f := tf.extractfile(member)) is not None:
+                scan.tc_text = f.read().decode("utf-8", errors="replace").strip()
+        elif name == f"{root_name}/lake-manifest.json":
+            scan.has_manifest = True
+            if member.isfile() and (f := tf.extractfile(member)) is not None:
+                scan.manifest_bytes = f.read()
+        elif name == f"{root_name}/.git" or name.startswith(f"{root_name}/.git/"):
+            scan.has_root_git = True
+        elif name == f"{root_name}/Mathlib.lean":
+            scan.has_mathlib_root = True
+        elif name in ml_markers:
+            scan.has_mathlib_dep = True
 
-            if name.startswith(f"{root_name}/.lake/packages/"):
-                scan.has_any_pkgs = True
-                parts = name.split("/")
-                if len(parts) >= 4 and parts[3]:
-                    scan.seen_pkgs.add(parts[3])
-                if len(parts) >= 5 and parts[4] == ".git":
-                    scan.has_pkg_git = True
-                    scan.pkgs_with_git.add(parts[3])
+        if name.startswith(f"{root_name}/.lake/packages/"):
+            scan.has_any_pkgs = True
+            parts = name.split("/")
+            if len(parts) >= 4 and parts[3]:
+                scan.seen_pkgs.add(parts[3])
+            if len(parts) >= 5 and parts[4] == ".git":
+                scan.has_pkg_git = True
+                scan.pkgs_with_git.add(parts[3])
 
-            if trace_re is not None and member.isfile() and name.startswith(lake_prefix):
-                rel_lake = name[len(lake_prefix) :]
-                if _is_relocatability_target(rel_lake) and (f := tf.extractfile(member)) is not None:
-                    with f:
-                        hit = _stream_has_forbidden_prefix(f, trace_re)
-                    if hit is not None:
-                        scan.non_relocatable_traces.append(f"{name.removeprefix(f'{root_name}/')} ({hit})")
+        if trace_re is not None and member.isfile() and name.startswith(lake_prefix):
+            rel_lake = name[len(lake_prefix) :]
+            if _is_relocatability_target(rel_lake) and (f := tf.extractfile(member)) is not None:
+                with f:
+                    hit = _stream_has_forbidden_prefix(f, trace_re)
+                if hit is not None:
+                    scan.non_relocatable_traces.append(f"{name.removeprefix(f'{root_name}/')} ({hit})")
 
-            lib_rel = _lib_subpath(root_name, name)
-            if lib_rel is not None:
-                if lib_rel.endswith(".trace"):
-                    scan.trace_count += 1
-                    stem = name[: -len(".trace")]
-                    for suffix in _ARTIFACT_SUFFIXES:
-                        if stem.endswith(suffix):
-                            stem = stem[: -len(suffix)]
-                            break
-                    scan.trace_stems.add(stem)
-                else:
-                    for suffix in (".olean", ".olean.server", ".olean.private"):
-                        if lib_rel.endswith(suffix):
-                            scan.olean_stems.add(name[: -len(suffix)])
-                            break
+        lib_rel = _lib_subpath(root_name, name)
+        if lib_rel is not None:
+            if lib_rel.endswith(".trace"):
+                scan.trace_count += 1
+                stem = name[: -len(".trace")]
+                for suffix in _ARTIFACT_SUFFIXES:
+                    if stem.endswith(suffix):
+                        stem = stem[: -len(suffix)]
+                        break
+                scan.trace_stems.add(stem)
+            else:
+                for suffix in (".olean", ".olean.server", ".olean.private"):
+                    if lib_rel.endswith(suffix):
+                        scan.olean_stems.add(name[: -len(suffix)])
+                        break
     return scan
+
+
+@contextlib.contextmanager
+def _open_zstd_tar_read(archive: Path) -> Any:
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise ValidationError("zstd binary not found on PATH; cannot read .tar.zst archive")
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", str(archive)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            yield tf
+        with contextlib.suppress(OSError):
+            while proc.stdout.read(65536):
+                pass
+        proc.stdout.close()
+        zstd_err = proc.stderr.read() if proc.stderr is not None else b""
+        if proc.stderr is not None:
+            proc.stderr.close()
+        rc = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                proc.wait()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        raise
+    if rc != 0:
+        detail = zstd_err.decode("utf-8", errors="replace").strip()
+        raise ValidationError(f"zstd decompression failed for {archive} (rc={rc}): {detail}")
+
+
+def _scan_tar(
+    tar_path: Path,
+    root_name: str,
+    *,
+    forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+) -> _TarScan:
+    if tar_path.name.lower().endswith((".tar.zst", ".tzst")):
+        with _open_zstd_tar_read(tar_path) as tf:
+            return _scan_tarfile(tf, root_name, forbidden_trace_prefixes=forbidden_trace_prefixes)
+    with tarfile.open(tar_path, "r:*") as tf:
+        return _scan_tarfile(tf, root_name, forbidden_trace_prefixes=forbidden_trace_prefixes)
 
 
 def _pin_is_mathlib(pin: RepoPin) -> bool:
@@ -731,12 +811,14 @@ class ArchiveVerifier(ABC):
         allow_missing_artifacts: bool = False,
         allow_non_relocatable_traces: bool = False,
         forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+        root_name: str | None = None,
     ) -> None:
         self.require_receipt = require_receipt
         self.check_sha256 = check_sha256
         self.allow_missing_artifacts = allow_missing_artifacts
         self.allow_non_relocatable_traces = allow_non_relocatable_traces
         self.forbidden_trace_prefixes = tuple(forbidden_trace_prefixes)
+        self.root_name = root_name
 
     @abstractmethod
     def _default_root_name(self, tar_path: Path) -> str:
@@ -847,7 +929,7 @@ class ArchiveVerifier(ABC):
 
     def verify(self, archive: Path | str) -> ArchiveVerificationReport:
         tar_path = Path(archive)
-        root_name = self._default_root_name(tar_path)
+        root_name = self.root_name or self._default_root_name(tar_path)
         errors: list[str] = []
         warnings: list[str] = []
 
@@ -869,7 +951,7 @@ class ArchiveVerifier(ABC):
 
         try:
             scan = _scan_tar(tar_path, root_name, forbidden_trace_prefixes=self.forbidden_trace_prefixes)
-        except (tarfile.TarError, EOFError, OSError) as exc:
+        except (tarfile.TarError, EOFError, OSError, ValidationError) as exc:
             errors.append(f"failed to read tar archive: {exc}")
             return self._build_report(tar_path, root_name, None, receipt, errors, warnings)
 
@@ -896,6 +978,7 @@ class RepoPackVerifier(ArchiveVerifier):
         allow_missing_artifacts: bool = False,
         allow_non_relocatable_traces: bool = False,
         forbidden_trace_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+        root_name: str | None = None,
     ) -> None:
         super().__init__(
             require_receipt=require_receipt,
@@ -903,12 +986,13 @@ class RepoPackVerifier(ArchiveVerifier):
             allow_missing_artifacts=allow_missing_artifacts,
             allow_non_relocatable_traces=allow_non_relocatable_traces,
             forbidden_trace_prefixes=forbidden_trace_prefixes,
+            root_name=root_name,
         )
         self.pin = pin
         self.require_mathlib = require_mathlib
 
     def _default_root_name(self, tar_path: Path) -> str:
-        return self.pin.pack if self.pin is not None else tar_path.name.removesuffix(".tar")
+        return self.pin.pack if self.pin is not None else _strip_archive_suffix(tar_path.name)
 
     def _load_receipt(self, tar_path: Path) -> PackReceipt:
         return read_pack_receipt(tar_path)
@@ -978,7 +1062,7 @@ class BaseLayerVerifier(ArchiveVerifier):
     """Verifier for immutable shared base dependency layer tarballs (`<layer>.tar`)."""
 
     def _default_root_name(self, tar_path: Path) -> str:
-        return tar_path.name.removesuffix(".tar")
+        return _strip_archive_suffix(tar_path.name)
 
     def _load_receipt(self, tar_path: Path) -> BaseLayerReceipt:
         return BaseLayerReceipt.from_dict(json.loads(_ok_path(tar_path).read_text(encoding="utf-8")))
@@ -1507,12 +1591,7 @@ class TarLayerTree(NodeLocalTree):
         self.archive = Path(archive).resolve()
         self.layers_root = Path(layers_root).resolve()
         self.strip_components = validate_non_negative_int(strip_components, "strip_components")
-        base_name = self.archive.name
-        lower_name = base_name.lower()
-        for suf in _ARCHIVE_SUFFIXES:
-            if lower_name.endswith(suf):
-                base_name = base_name[: -len(suf)]
-                break
+        base_name = _strip_archive_suffix(self.archive.name)
         slug = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("_") or "layer"
         if key is not None:
             eff_key = validate_identifier(key, "layer_key")
@@ -1877,41 +1956,8 @@ def extract_archive_portable(
     stage_root = Path(tempfile.mkdtemp(prefix=".lk-extract-", dir=dest_resolved.parent))
     try:
         if is_zstd:
-            zstd_bin = shutil.which("zstd")
-            if zstd_bin is None:
-                raise ValidationError("zstd binary not found on PATH; cannot extract .tar.zst archive")
-            proc = subprocess.Popen(
-                [zstd_bin, "-dc", str(archive)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-            try:
-                assert proc.stdout is not None
-                with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-                    _extract_tar_stream_safely(tf, stage_root, strip_components=strip_components)
-                with contextlib.suppress(OSError):
-                    while proc.stdout.read(65536):
-                        pass
-                proc.stdout.close()
-                zstd_err = proc.stderr.read() if proc.stderr is not None else b""
-                if proc.stderr is not None:
-                    proc.stderr.close()
-                rc = proc.wait()
-            except BaseException:
-                if proc.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with contextlib.suppress(OSError):
-                        proc.wait()
-                for stream in (proc.stdout, proc.stderr):
-                    if stream is not None:
-                        with contextlib.suppress(OSError):
-                            stream.close()
-                raise
-            if rc != 0:
-                detail = zstd_err.decode("utf-8", errors="replace").strip()
-                raise ValidationError(f"zstd decompression failed for {archive} (rc={rc}): {detail}")
+            with _open_zstd_tar_read(archive) as tf:
+                _extract_tar_stream_safely(tf, stage_root, strip_components=strip_components)
         else:
             with tarfile.open(archive, "r:*") as tf:
                 _extract_tar_stream_safely(tf, stage_root, strip_components=strip_components)
@@ -1921,3 +1967,485 @@ def extract_archive_portable(
         shutil.rmtree(stage_root, ignore_errors=True)
 
     return dest_resolved
+
+
+# ---------------------------------------------------------------------------
+# Relocatable pack normalizer (unpacked tree + atomic archive rewrite)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_rewrite_roots(roots: Sequence[str | Path]) -> tuple[str, ...]:
+    cleaned: set[str] = set()
+    for raw in roots:
+        text = str(raw).strip().rstrip("/")
+        if text:
+            cleaned.add(text)
+    return tuple(sorted(cleaned, key=len, reverse=True))
+
+
+def _compile_root_patterns(roots: Sequence[str]) -> tuple[tuple[re.Pattern[str], re.Pattern[str]], ...]:
+    patterns: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+    for root in roots:
+        esc = re.escape(root)
+        sub_re = re.compile(rf"(^|[\s\"'=:,\[{{(]){esc}/")
+        exact_re = re.compile(rf"(^|[\s\"'=:,\[{{(]){esc}(?=$|[\s\"'=:,\]}}):])")
+        patterns.append((sub_re, exact_re))
+    return tuple(patterns)
+
+
+def _rewrite_roots_in_str(text: str, root_patterns: Sequence[tuple[re.Pattern[str], re.Pattern[str]]]) -> str:
+    out = text
+    for sub_re, exact_re in root_patterns:
+        out = sub_re.sub(r"\1", out)
+        out = exact_re.sub(r"\1.", out)
+    return out
+
+
+def _rewrite_roots_in_json(obj: Any, root_patterns: Sequence[tuple[re.Pattern[str], re.Pattern[str]]]) -> Any:
+    if isinstance(obj, str):
+        return _rewrite_roots_in_str(obj, root_patterns)
+    if isinstance(obj, list):
+        return [_rewrite_roots_in_json(item, root_patterns) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (_rewrite_roots_in_str(k, root_patterns) if isinstance(k, str) else k): _rewrite_roots_in_json(v, root_patterns)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _compile_log_redact_re(prefixes: Sequence[str]) -> re.Pattern[str] | None:
+    cleaned = [p for p in prefixes if p]
+    if not cleaned:
+        return None
+    escaped = "|".join(re.escape(p) for p in cleaned)
+    return re.compile(rf"(^|[\s\"'=:,\[{{(])((?:{escaped})[^\s\"'=:,\]}}):]*)")
+
+
+def _redact_forbidden_in_str(text: str, redact_re: re.Pattern[str]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        lead, raw_path = match.group(1), match.group(2)
+        base = PurePosixPath(raw_path).name if not raw_path.endswith("/") else ""
+        return f"{lead}<host>/{base}"
+
+    return redact_re.sub(_repl, text)
+
+
+def _redact_forbidden_in_json(obj: Any, redact_re: re.Pattern[str]) -> Any:
+    if isinstance(obj, str):
+        return _redact_forbidden_in_str(obj, redact_re)
+    if isinstance(obj, list):
+        return [_redact_forbidden_in_json(item, redact_re) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (_redact_forbidden_in_str(k, redact_re) if isinstance(k, str) else k): _redact_forbidden_in_json(v, redact_re)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _try_relativize_json_trace(
+    raw_bytes: bytes,
+    root_patterns: Sequence[tuple[re.Pattern[str], re.Pattern[str]]],
+    forbidden_re: re.Pattern[str] | None,
+    log_redact_re: re.Pattern[str] | None,
+) -> str | None:
+    """Attempt to relativize a JSON `.trace` payload; returns clean JSON text or None if host paths remain."""
+    try:
+        orig_text = raw_bytes.decode("utf-8")
+        data = json.loads(orig_text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    rewritten = _rewrite_roots_in_json(data, root_patterns) if root_patterns else data
+    rendered = json.dumps(rewritten, ensure_ascii=False)
+    if forbidden_re is not None and forbidden_re.search(rendered) is not None:
+        if isinstance(rewritten, dict) and "log" in rewritten and log_redact_re is not None:
+            non_log = {k: v for k, v in rewritten.items() if k != "log"}
+            if forbidden_re.search(json.dumps(non_log, ensure_ascii=False)) is None:
+                candidate = dict(rewritten)
+                candidate["log"] = _redact_forbidden_in_json(rewritten["log"], log_redact_re)
+                rendered = json.dumps(candidate, ensure_ascii=False)
+        if forbidden_re.search(rendered) is not None:
+            return None
+
+    if orig_text.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def _atomic_write_text_preserve_mode(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".lk-norm-", delete=False) as tmp:
+        tmp.write(text)
+        tmp_path = Path(tmp.name)
+    try:
+        os.chmod(tmp_path, mode)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def normalize_pack_tree(
+    root: Path | str,
+    *,
+    forbidden_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+    strip_setup_json: bool = True,
+    rewrite_roots: Sequence[str | Path] = (),
+    trace_policy: TraceNormalizePolicy = "relativize-or-strip",
+    dry_run: bool = False,
+) -> PackNormalizeResult:
+    """Normalize an unpacked pack or base-layer directory so Lake traces are relocatable."""
+    if trace_policy not in _VALID_TRACE_POLICIES:
+        raise ValidationError(
+            f"unsupported trace_policy {trace_policy!r}; expected one of {sorted(_VALID_TRACE_POLICIES)}"
+        )
+    root_path = Path(root)
+    if not root_path.exists():
+        raise FileNotFoundError(f"pack directory does not exist: {root_path}")
+    if not root_path.is_dir():
+        raise ValidationError(f"pack path is not a directory: {root_path}")
+    root_resolved = root_path.resolve()
+
+    lake_dir = root_resolved / ".lake"
+    forbidden_re = _compile_forbidden_trace_re(forbidden_prefixes)
+    log_redact_re = _compile_log_redact_re(forbidden_prefixes)
+    explicit_roots = _normalize_rewrite_roots(rewrite_roots)
+    explicit_patterns = _compile_root_patterns(explicit_roots)
+
+    implicit_roots: list[str | Path] = [root_resolved]
+    if root_path.is_absolute():
+        implicit_roots.append(root_path)
+    all_roots = _normalize_rewrite_roots((*explicit_roots, *implicit_roots))
+    all_root_patterns = _compile_root_patterns(all_roots)
+
+    removed_setup: list[str] = []
+    rewritten_traces: list[str] = []
+    removed_traces: list[str] = []
+    simulated_violations: list[str] = []
+
+    if lake_dir.is_dir():
+        for path in sorted(lake_dir.rglob("*")):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel_lake = path.relative_to(lake_dir).as_posix()
+            rel_root = path.relative_to(root_resolved).as_posix()
+
+            if rel_lake.endswith(".setup.json"):
+                if strip_setup_json:
+                    if not dry_run:
+                        path.unlink()
+                    removed_setup.append(rel_root)
+                elif forbidden_re is not None:
+                    with path.open("rb") as fh:
+                        hit = _stream_has_forbidden_prefix(fh, forbidden_re)
+                    if hit is not None:
+                        simulated_violations.append(f"{rel_root} ({hit})")
+                continue
+
+            if not rel_lake.endswith(".trace"):
+                continue
+
+            with path.open("rb") as fh:
+                forbidden_hit = _stream_has_forbidden_prefix(fh, forbidden_re)
+
+            explicit_hit = False
+            if forbidden_hit is None and explicit_patterns:
+                try:
+                    raw_text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                explicit_hit = any(
+                    sub_re.search(raw_text) is not None or exact_re.search(raw_text) is not None
+                    for sub_re, exact_re in explicit_patterns
+                )
+
+            if forbidden_hit is None and not explicit_hit:
+                continue
+
+            if trace_policy == "strip":
+                if not dry_run:
+                    path.unlink()
+                removed_traces.append(rel_root)
+                continue
+
+            raw_bytes = path.read_bytes()
+            relativized = _try_relativize_json_trace(raw_bytes, all_root_patterns, forbidden_re, log_redact_re)
+            if relativized is not None:
+                if not dry_run:
+                    _atomic_write_text_preserve_mode(path, relativized)
+                rewritten_traces.append(rel_root)
+            elif trace_policy == "relativize-or-strip":
+                if not dry_run:
+                    path.unlink()
+                removed_traces.append(rel_root)
+            else:
+                if forbidden_hit is not None:
+                    simulated_violations.append(f"{rel_root} ({forbidden_hit})")
+
+    remaining = (
+        tuple(simulated_violations)
+        if dry_run
+        else find_non_relocatable_traces(root_resolved, forbidden_prefixes=forbidden_prefixes)
+    )
+    return PackNormalizeResult(
+        removed_setup_json=tuple(removed_setup),
+        rewritten_traces=tuple(rewritten_traces),
+        removed_traces=tuple(removed_traces),
+        remaining_violations=remaining,
+        ok=len(remaining) == 0,
+        dry_run=dry_run,
+        target=root_resolved,
+    )
+
+
+def _add_tree_sorted(tf: tarfile.TarFile, src_dir: Path, arc_prefix: str | None) -> int:
+    count = 0
+    if arc_prefix:
+        tf.add(src_dir, arcname=arc_prefix, recursive=False)
+        count += 1
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur = Path(dirpath)
+        rel_dir = cur.relative_to(src_dir)
+        for name in dirnames:
+            p = cur / name
+            rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
+            arc = f"{arc_prefix}/{rel}" if arc_prefix else rel
+            tf.add(p, arcname=arc, recursive=False)
+            count += 1
+        for name in filenames:
+            p = cur / name
+            rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
+            arc = f"{arc_prefix}/{rel}" if arc_prefix else rel
+            tf.add(p, arcname=arc, recursive=False)
+            count += 1
+    return count
+
+
+def _create_tar_archive(src_dir: Path, dst_tar: Path, *, arc_prefix: str | None) -> int:
+    lower_name = dst_tar.name.lower()
+    if lower_name.endswith((".tar.zst", ".tzst")):
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin is None:
+            raise ValidationError("zstd binary not found on PATH; cannot create .tar.zst archive")
+        proc = subprocess.Popen(
+            [zstd_bin, "-q", "-f", "-o", str(dst_tar)],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            assert proc.stdin is not None
+            with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
+                count = _add_tree_sorted(tf, src_dir, arc_prefix)
+            proc.stdin.close()
+            zstd_err = proc.stderr.read() if proc.stderr is not None else b""
+            if proc.stderr is not None:
+                proc.stderr.close()
+            rc = proc.wait()
+        except BaseException:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    proc.wait()
+            for stream in (proc.stdin, proc.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
+            raise
+        if rc != 0:
+            detail = zstd_err.decode("utf-8", errors="replace").strip()
+            raise ValidationError(f"zstd compression failed for {dst_tar} (rc={rc}): {detail}")
+        return count
+
+    if lower_name.endswith((".tar.gz", ".tgz")):
+        mode = "w:gz"
+    elif lower_name.endswith((".tar.xz", ".txz")):
+        mode = "w:xz"
+    elif lower_name.endswith((".tar.bz2", ".tbz2")):
+        mode = "w:bz2"
+    elif lower_name.endswith(".tar"):
+        mode = "w"
+    else:
+        raise ValidationError(f"unsupported archive format: {dst_tar.name!r}")
+
+    with tarfile.open(dst_tar, mode) as tf:
+        return _add_tree_sorted(tf, src_dir, arc_prefix)
+
+
+def _load_receipt_with_kind(ok_file: Path) -> tuple[ArchiveReceipt, Literal["pack", "base-layer"]]:
+    raw = json.loads(ok_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValidationError(f"receipt must be a JSON object: {ok_file}")
+    if "layer" in raw and "manifest_sha256" in raw:
+        return BaseLayerReceipt.from_dict(raw), "base-layer"
+    return PackReceipt.from_dict(raw), "pack"
+
+
+def _archive_suffix(name: str) -> str:
+    lower_name = name.lower()
+    for suf in _ARCHIVE_SUFFIXES:
+        if lower_name.endswith(suf):
+            return name[len(name) - len(suf) :]
+    raise ValidationError(f"unsupported archive format: {name!r}")
+
+
+def normalize_pack_archive(
+    src_tar: Path | str,
+    dst_tar: Path | str | None = None,
+    *,
+    forbidden_prefixes: Sequence[str] = DEFAULT_FORBIDDEN_TRACE_PREFIXES,
+    strip_setup_json: bool = True,
+    rewrite_roots: Sequence[str | Path] = (),
+    trace_policy: TraceNormalizePolicy = "relativize-or-strip",
+    dry_run: bool = False,
+    update_receipt: bool | None = None,
+    archive_kind: Literal["auto", "pack", "base-layer"] = "auto",
+    pin: RepoPin | None = None,
+    allow_missing_artifacts: bool = False,
+) -> PackNormalizeResult:
+    """Safely extract, normalize, re-pack atomically, and verify a pack or base-layer archive."""
+    if trace_policy not in _VALID_TRACE_POLICIES:
+        raise ValidationError(
+            f"unsupported trace_policy {trace_policy!r}; expected one of {sorted(_VALID_TRACE_POLICIES)}"
+        )
+    if archive_kind not in ("auto", "pack", "base-layer"):
+        raise ValidationError(f"unsupported archive_kind {archive_kind!r}")
+
+    src = Path(src_tar).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"archive does not exist: {src}")
+    dst = Path(dst_tar).resolve() if dst_tar is not None else src
+    in_place = dst == src
+    dst_suffix = _archive_suffix(dst.name)
+
+    src_ok = _ok_path(src)
+    orig_receipt: ArchiveReceipt | None = None
+    detected_kind: Literal["pack", "base-layer"] = "pack"
+    if src_ok.is_file():
+        orig_receipt, detected_kind = _load_receipt_with_kind(src_ok)
+        if archive_kind != "auto" and archive_kind != detected_kind:
+            raise ValidationError(f"receipt at {src_ok} is {detected_kind!r}, not {archive_kind!r}")
+    elif archive_kind != "auto":
+        detected_kind = archive_kind
+
+    should_update_receipt = (
+        orig_receipt is not None and (in_place if update_receipt is None else bool(update_receipt))
+    )
+
+    extract_dir = Path(tempfile.mkdtemp(prefix=f".{src.name}.norm-", dir=src.parent))
+    try:
+        extract_archive_portable(src, extract_dir, strip_components=0)
+        top_entries = sorted(extract_dir.iterdir())
+        if not top_entries:
+            raise ValidationError(f"archive is empty: {src}")
+        if len(top_entries) == 1 and top_entries[0].is_dir() and not top_entries[0].is_symlink():
+            pack_root = top_entries[0]
+            arc_prefix: str | None = pack_root.name
+            root_name = pack_root.name
+        else:
+            pack_root = extract_dir
+            arc_prefix = None
+            root_name = orig_receipt.archive_name if orig_receipt is not None else _strip_archive_suffix(src.name)
+
+        tree_res = normalize_pack_tree(
+            pack_root,
+            forbidden_prefixes=forbidden_prefixes,
+            strip_setup_json=strip_setup_json,
+            rewrite_roots=rewrite_roots,
+            trace_policy=trace_policy,
+            dry_run=dry_run,
+        )
+
+        if dry_run or not tree_res.ok:
+            return replace(tree_res, target=src, output=None, receipt_updated=False)
+
+        def _make_verifier(*, require_rcpt: bool, check_sha: bool) -> ArchiveVerifier:
+            if detected_kind == "base-layer":
+                return BaseLayerVerifier(
+                    require_receipt=require_rcpt,
+                    check_sha256=check_sha,
+                    allow_missing_artifacts=allow_missing_artifacts,
+                    allow_non_relocatable_traces=False,
+                    forbidden_trace_prefixes=forbidden_prefixes,
+                    root_name=root_name,
+                )
+            return RepoPackVerifier(
+                pin=pin,
+                require_receipt=require_rcpt,
+                check_sha256=check_sha,
+                allow_missing_artifacts=allow_missing_artifacts,
+                allow_non_relocatable_traces=False,
+                forbidden_trace_prefixes=forbidden_prefixes,
+                root_name=root_name,
+            )
+
+        changed = bool(tree_res.removed_setup_json or tree_res.rewritten_traces or tree_res.removed_traces)
+        if in_place and not changed:
+            report = _make_verifier(require_rcpt=orig_receipt is not None, check_sha=False).verify(src)
+            return replace(
+                tree_res,
+                ok=report.ok,
+                target=src,
+                output=src if report.ok else None,
+                receipt_updated=False,
+                verification_errors=report.errors,
+            )
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=dst.parent,
+            prefix=f".{dst.name}.staging-",
+            suffix=dst_suffix,
+            delete=False,
+        ) as tmp:
+            stage_tar = Path(tmp.name)
+        stage_ok = _ok_path(stage_tar)
+        try:
+            entry_count = _create_tar_archive(pack_root, stage_tar, arc_prefix=arc_prefix)
+            if orig_receipt is not None:
+                refreshed = replace(
+                    orig_receipt,
+                    bytes=stage_tar.stat().st_size,
+                    sha256=file_sha256(stage_tar),
+                    entry_count=entry_count,
+                    verified=True,
+                )
+                refreshed.write(stage_ok)
+                report = _make_verifier(require_rcpt=True, check_sha=True).verify(stage_tar)
+            else:
+                report = _make_verifier(require_rcpt=False, check_sha=False).verify(stage_tar)
+
+            if not report.ok:
+                return replace(
+                    tree_res,
+                    ok=False,
+                    target=src,
+                    output=None,
+                    receipt_updated=False,
+                    verification_errors=report.errors,
+                )
+
+            stage_tar.replace(dst)
+            if should_update_receipt and stage_ok.is_file():
+                stage_ok.replace(_ok_path(dst))
+                receipt_updated = True
+            else:
+                receipt_updated = False
+            return replace(
+                tree_res,
+                ok=True,
+                target=src,
+                output=dst,
+                receipt_updated=receipt_updated,
+                verification_errors=(),
+            )
+        finally:
+            stage_tar.unlink(missing_ok=True)
+            stage_ok.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(extract_dir, ignore_errors=True)
