@@ -2727,7 +2727,7 @@ while True:
                 srv.close()
                 t.join(timeout=5.0)
 
-    def test_build_jobs_flag_thread_cap_and_log_truncation(self) -> None:
+    def test_build_thread_cap_and_log_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tc_dir, layer_dir = _make_fake_layer(root)
@@ -2780,30 +2780,22 @@ while True:
                 cli = CompileServerClient(socket_path=sock)
                 cli.sync("ws-bld", co, toolchain="v4.36.0", base_layer="uwc-base")
 
-                # 1. Default lake build on 4-CPU slice injects `-j 4` and caps LEAN_NUM_THREADS=2.
+                # 1. Default lake build on 4-CPU slice caps LEAN_NUM_THREADS=2 and never injects unsupported `-j`.
                 b1 = cli.submit_build("ws-bld", targets=["UWCommons.Base"])
                 logs1: list[str] = []
                 done1 = cli.wait_build(b1["build_id"], poll_interval_s=0.02, on_log=logs1.append)
                 self.assertEqual(done1["state"], "succeeded")
                 text1 = "".join(logs1)
                 self.assertIn("INBOX_THREADS=2", text1)
-                self.assertIn("INBOX_ARGV:lake --old build --no-ansi UWCommons.Base -j 4", text1)
+                self.assertIn("INBOX_ARGV:lake --old build --no-ansi UWCommons.Base", text1)
+                self.assertNotIn(" -j ", text1)
 
-                # 2. Explicit user `-j` is preserved without injecting a duplicate `-j`.
-                b2 = cli.submit_build("ws-bld", argv=["lake", "build", "-j", "3", "UWCommons.Base"])
-                logs2: list[str] = []
-                done2 = cli.wait_build(b2["build_id"], poll_interval_s=0.02, on_log=logs2.append)
-                self.assertEqual(done2["state"], "succeeded")
-                text2 = "".join(logs2)
-                self.assertIn("INBOX_ARGV:lake build -j 3 UWCommons.Base", text2)
-                self.assertEqual(text2.count("-j"), 2)  # once in `$ ...` header, once in INBOX_ARGV
-
-                # 3. Build log cap truncates verbose output cleanly without failing the build.
+                # 2. Build log cap truncates verbose output cleanly without failing the build.
                 srv.engine._max_build_log_bytes = 2048
-                b3 = cli.submit_build("ws-bld", argv=["lake", "build", "VERBOSE_LOG"])
-                done3 = cli.wait_build(b3["build_id"], poll_interval_s=0.02)
-                self.assertEqual(done3["state"], "succeeded")
-                log_file = work_root / "builds" / f"{b3['build_id']}.log"
+                b2 = cli.submit_build("ws-bld", argv=["lake", "build", "VERBOSE_LOG"])
+                done2 = cli.wait_build(b2["build_id"], poll_interval_s=0.02)
+                self.assertEqual(done2["state"], "succeeded")
+                log_file = work_root / "builds" / f"{b2['build_id']}.log"
                 log_bytes = log_file.read_bytes()
                 self.assertIn(b"[lean-klone: build log truncated at 2048 bytes]", log_bytes)
                 self.assertLess(len(log_bytes), 2500)

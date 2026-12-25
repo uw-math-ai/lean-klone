@@ -125,32 +125,12 @@ _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']
 _LAZY_LAYER_OK_SENTINEL = ".lk-layer.ok"
 
 
-def _argv_has_jobs_flag(argv: Sequence[str]) -> bool:
-    for arg in argv:
-        if arg in ("-j", "--jobs") or arg.startswith("--jobs="):
-            return True
-        if arg.startswith("-j") and len(arg) > 2 and arg[2:].isdigit():
-            return True
-    return False
-
-
 def _is_lake_build_argv(argv: Sequence[str]) -> bool:
     return bool(argv) and argv[0] == "lake" and "build" in argv[1:]
 
 
-def _prepare_build_argv(argv: Sequence[str], cpu_slice: Sequence[int]) -> list[str]:
-    cmd = list(argv)
-    if len(cpu_slice) >= 1 and _is_lake_build_argv(cmd) and not _argv_has_jobs_flag(cmd):
-        jobs_args = ["-j", str(len(cpu_slice))]
-        if "--" in cmd:
-            sep_idx = cmd.index("--")
-            cmd[sep_idx:sep_idx] = jobs_args
-        else:
-            cmd.extend(jobs_args)
-    return cmd
-
-
 def _build_num_threads(argv: Sequence[str], cpu_slice: Sequence[int]) -> int:
+    """Bound per-worker Lean threads within the build CPU slice (`lake` has no `-j` flag)."""
     n = max(1, len(cpu_slice))
     if _is_lake_build_argv(argv):
         return min(2, n) if n > 1 else 1
@@ -2720,7 +2700,7 @@ class CompileServerEngine:
 
     def _execute_build(self, job: _BuildRecord, rec: WorkspaceCustodian, cpu_slice: tuple[int, ...]) -> None:
         lean_home = self.get_toolchain_path(rec.layer.toolchain)
-        exec_argv = _prepare_build_argv(job.argv, cpu_slice)
+        exec_argv = list(job.argv)
         lean_threads = _build_num_threads(exec_argv, cpu_slice)
         max_log_bytes = self._max_build_log_bytes if self._max_build_log_bytes is not None else MAX_BUILD_LOG_BYTES
         extra_env = {
