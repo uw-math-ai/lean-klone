@@ -26,6 +26,8 @@ from .http_api import CompileHttpServer
 from .packs import (
     compose_layered_workspace,
     load_repo_pins,
+    normalize_pack_archive,
+    normalize_pack_tree,
     read_manifest_package_pins,
     verify_base_layer_tar,
     verify_pack_tar,
@@ -124,6 +126,49 @@ def _cmd_pack_verify(args: argparse.Namespace) -> int:
     )
     _print_json(report.to_dict())
     return 0 if report.ok else 1
+
+
+def _cmd_pack_normalize(args: argparse.Namespace) -> int:
+    target = Path(args.path)
+    if not target.exists():
+        raise FileNotFoundError(f"path does not exist: {target}")
+    if target.is_dir():
+        if args.output is not None:
+            raise ValidationError("--output is only supported for archive inputs, not directories")
+        res = normalize_pack_tree(
+            target,
+            strip_setup_json=not args.keep_setup_json,
+            rewrite_roots=tuple(args.source_roots or ()),
+            trace_policy=args.trace_policy,
+            dry_run=args.dry_run,
+        )
+    else:
+        res = normalize_pack_archive(
+            target,
+            args.output,
+            strip_setup_json=not args.keep_setup_json,
+            rewrite_roots=tuple(args.source_roots or ()),
+            trace_policy=args.trace_policy,
+            dry_run=args.dry_run,
+            update_receipt=args.update_receipt,
+        )
+    if args.json:
+        _print_json(res.to_dict())
+        return 0 if res.ok else 1
+    mode = "dry-run " if res.dry_run else ""
+    status = "OK" if res.ok else "FAILED"
+    print(
+        f"{status}: {mode}normalize {res.target} "
+        f"(removed_setup_json={len(res.removed_setup_json)} "
+        f"rewritten_traces={len(res.rewritten_traces)} "
+        f"removed_traces={len(res.removed_traces)} "
+        f"remaining_violations={len(res.remaining_violations)})"
+    )
+    for item in res.remaining_violations:
+        print(f"  violation: {item}")
+    for err in res.verification_errors:
+        print(f"  verification: {err}")
+    return 0 if res.ok else 1
 
 
 def _cmd_pack_list(args: argparse.Namespace) -> int:
@@ -631,7 +676,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hash.set_defaults(func=_cmd_hash)
 
     # pack
-    p_pack = sub.add_parser("pack", help="Verify and list immutable Lean repo/toolchain packs.")
+    p_pack = sub.add_parser("pack", help="Verify, normalize, and list immutable Lean repo/toolchain packs.")
     pack_sub = p_pack.add_subparsers(dest="pack_cmd", required=True)
     p_pv = pack_sub.add_parser("verify", help="Verify pack tar structure (.trace, .lake/packages/*/.git) & receipt.")
     p_pv.add_argument("archive", type=Path)
@@ -645,6 +690,17 @@ def build_parser() -> argparse.ArgumentParser:
     ml_group.add_argument("--require-mathlib", dest="require_mathlib", action="store_true", default=None)
     ml_group.add_argument("--no-require-mathlib", dest="require_mathlib", action="store_false")
     p_pv.set_defaults(func=_cmd_pack_verify)
+
+    p_pn = pack_sub.add_parser("normalize", help="Strip ephemeral setup.json and normalize non-relocatable Lake traces in a directory or archive.")
+    p_pn.add_argument("path", type=Path, help="Unpacked pack directory or archive (.tar, .tar.zst, .tar.gz).")
+    p_pn.add_argument("--output", type=Path, help="Output archive path (default: update archive in place).")
+    p_pn.add_argument("--source-root", action="append", default=[], dest="source_roots", metavar="PATH", help="Host build root prefix to relativize in JSON .trace files (repeatable).")
+    p_pn.add_argument("--trace-policy", choices=("relativize-or-strip", "strip", "relativize-only"), default="relativize-or-strip", help="Policy for non-relocatable .trace files (default: relativize-or-strip).")
+    p_pn.add_argument("--keep-setup-json", action="store_true", help="Keep .lake/**/*.setup.json files instead of removing them.")
+    p_pn.add_argument("--dry-run", action="store_true", help="Report planned changes without modifying files.")
+    p_pn.add_argument("--update-receipt", action="store_true", default=None, help="Refresh sibling .tar.ok receipt (enabled by default for in-place archive normalization).")
+    p_pn.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    p_pn.set_defaults(func=_cmd_pack_normalize)
 
     p_pl = pack_sub.add_parser("list", help="List available toolchain and repo packs in your asset root.")
     p_pl.add_argument("--config", type=Path)
