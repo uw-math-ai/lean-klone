@@ -110,6 +110,10 @@ while True:
         diags = []
         if "BAD_TERM" in text:
             diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}, "severity": 1, "message": "unknown identifier 'BAD_TERM'"})
+        if "WARN_UNUSED" in text:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 11}}, "severity": 2, "message": "unused variable"})
+        if "USE_SORRY" in text:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 9}}, "severity": 2, "message": "declaration uses 'sorry'"})
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": diags}})
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif m == "$/lean/plainGoal":
@@ -1106,6 +1110,81 @@ echo "ISOLATED_BUILD_OK"
             finally:
                 srv2.close()
                 t2.join(timeout=5.0)
+
+    def test_work_check_and_goal_structured_json_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+
+                # Comment mentioning `sorry` must NOT trigger `has_sorry`.
+                (co / "UWCommons/Clean.lean").write_text("-- sorry in comment\ntheorem ok : True := trivial\n", encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = cli_main(["work", "check", "--socket", str(sock), "--project", str(co), "--json", "UWCommons/Clean.lean"])
+                self.assertEqual(rc, 0)
+                clean = json.loads(buf.getvalue())
+                self.assertTrue(clean["ok"])
+                self.assertEqual(clean["error_count"], 0)
+                self.assertEqual(clean["warning_count"], 0)
+                self.assertNotIn("has_sorry", clean)
+                self.assertEqual(clean["diagnostics"], [])
+                self.assertIsInstance(clean["elapsed_ms"], (int, float))
+                self.assertIsInstance(clean["lsp_elapsed_ms"], (int, float))
+                self.assertIsInstance(clean["results"][0]["lsp_elapsed_ms"], (int, float))
+                self.assertNotIn("elapsed_ms", clean["results"][0])
+
+                # Warnings and errors are counted cleanly without Python sorry classification.
+                (co / "UWCommons/Mixed.lean").write_text("USE_SORRY\nWARN_UNUSED\nBAD_TERM\n", encoding="utf-8")
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = cli_main(["work", "check", "--socket", str(sock), "--project", str(co), "--json", "UWCommons/Mixed.lean"])
+                self.assertEqual(rc2, 1)
+                mixed = json.loads(buf2.getvalue())
+                self.assertFalse(mixed["ok"])
+                self.assertEqual(mixed["error_count"], 1)
+                self.assertEqual(mixed["warning_count"], 2)
+                self.assertNotIn("has_sorry", mixed)
+                self.assertEqual(len(mixed["diagnostics"]), 3)
+                self.assertEqual(mixed["diagnostics"], mixed["results"][0]["diagnostics"])
+                self.assertEqual(mixed["results"][0]["error_count"], 1)
+                self.assertEqual(mixed["results"][0]["warning_count"], 2)
+
+                # `work goal --json` returns structured file/line/col/goals/goal_count/elapsed_ms.
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc3 = cli_main(["work", "goal", "--socket", str(sock), "--project", str(co), "--json", "UWCommons/Clean.lean", "2:10"])
+                self.assertEqual(rc3, 0)
+                g = json.loads(buf3.getvalue())
+                self.assertTrue(g["ok"])
+                self.assertEqual((g["file"], g["line"], g["col"]), ("UWCommons/Clean.lean", 2, 10))
+                self.assertEqual(g["goal_count"], 1)
+                self.assertIsInstance(g["elapsed_ms"], (int, float))
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
 
 
 if __name__ == "__main__":

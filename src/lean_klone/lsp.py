@@ -64,16 +64,71 @@ class LspCheckResult:
     elapsed_s: float
     recovered: bool = False
 
+    @property
+    def error_count(self) -> int:
+        return sum(1 for d in self.diagnostics if d.severity == "error")
+
+    @property
+    def warning_count(self) -> int:
+        return sum(1 for d in self.diagnostics if d.severity == "warning")
+
+    @property
+    def lsp_elapsed_ms(self) -> float:
+        """Per-file LSP `check()` duration in milliseconds (excludes lock wait / startup)."""
+        return round(self.elapsed_s * 1000.0, 2)
+
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "file": self.file,
             "ok": self.ok,
+            "error_count": self.error_count,
+            "warning_count": self.warning_count,
             "elapsed_s": round(self.elapsed_s, 3),
+            "lsp_elapsed_ms": self.lsp_elapsed_ms,
             "diagnostics": [d.to_dict() for d in self.diagnostics],
         }
         if self.recovered:
             out["recovered"] = True
         return out
+
+
+def summarize_check_results(
+    results: Sequence[LspCheckResult],
+    *,
+    elapsed_s: float | None = None,
+) -> dict[str, Any]:
+    """Build a structured JSON summary across one or more `LspCheckResult`s.
+
+    Schema notes:
+    - `results` is the canonical per-file payload (preserving per-file `ok`,
+      counts, `lsp_elapsed_ms`, `recovered`, and `diagnostics`).
+    - Top-level `diagnostics` is a derived flat convenience projection that
+      duplicates every entry from `results[].diagnostics` in file order (each
+      entry already carries `"file"`). This avoids unpacking `results[0]` for
+      single-file callers, at the cost of ~2x diagnostic payload size on verbose
+      outputs; callers must not double-count by reading both fields.
+    - Timing fields are kept distinct: `lsp_elapsed_ms` sums per-file LSP
+      `check()` durations (excluding workspace lock/busy-wait and LSP startup),
+      whereas `elapsed_ms` (emitted only when the caller passes wall-clock
+      `elapsed_s`, e.g. from the HTTP handler) measures total end-to-end call
+      wall time and matches the `elapsed_ms` field on `/goal`.
+    - Deliberately omits Python-side `sorry` heuristics; authoritative `sorry`
+      detection belongs in kernel axiom checks (`sorryAx`), not LSP diagnostic
+      string matching.
+    """
+    serialized_results = [r.to_dict() for r in results]
+    summary: dict[str, Any] = {
+        "ok": all(r.ok for r in results),
+        "error_count": sum(r.error_count for r in results),
+        "warning_count": sum(r.warning_count for r in results),
+        "lsp_elapsed_ms": round(sum(r.elapsed_s for r in results) * 1000.0, 2),
+        # Convenience flat projection duplicating `results[].diagnostics`; see docstring.
+        "diagnostics": [diag for item in serialized_results for diag in item["diagnostics"]],
+        "results": serialized_results,
+    }
+    if elapsed_s is not None:
+        summary["elapsed_ms"] = round(elapsed_s * 1000.0, 2)
+    return summary
 
 
 def _encode_lsp(msg: Mapping[str, Any]) -> bytes:

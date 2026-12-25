@@ -20,7 +20,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
-from .lsp import LeanLspSession
+from .lsp import LeanLspSession, summarize_check_results
 from .runtime import HostResourceLimits
 from .scratch import atomic_publish_file
 from .server import TRACE_INLINE_MANIFEST_MAX_FILES, CompileServerEngine, ServerConfig
@@ -274,6 +274,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 if method == "POST" and action == "check":
                     req_files = list(body.get("files") or ())
                     trace_meta = {"files": req_files}
+                    t_check = time.monotonic()
                     results = engine.check_files(
                         ws_id,
                         req_files,
@@ -281,28 +282,40 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                         busy_wait_s=body.get("busy_wait_s"),
                     )
                     trace_meta["recovered"] = any(r.recovered for r in results)
-                    _reply(
-                        200,
-                        {
-                            "ok": all(r.ok for r in results),
-                            "results": [r.to_dict() for r in results],
-                        },
-                    )
+                    # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
+                    # is summed per-file LSP time. Top-level `diagnostics` duplicates
+                    # `results[].diagnostics` as a flat convenience view.
+                    _reply(200, summarize_check_results(results, elapsed_s=time.monotonic() - t_check))
                     return
                 if method == "POST" and action == "goal":
                     for req_key in ("file", "line", "col"):
                         if req_key not in body:
                             raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
-                    trace_meta = {"file": str(body["file"]), "line": int(body["line"]), "col": int(body["col"])}
+                    req_file = str(body["file"])
+                    req_line = int(body["line"])
+                    req_col = int(body["col"])
+                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+                    t_goal = time.monotonic()
                     goals = engine.query_goal(
                         ws_id,
-                        str(body["file"]),
-                        int(body["line"]),
-                        int(body["col"]),
+                        req_file,
+                        req_line,
+                        req_col,
                         timeout_s=float(body.get("timeout_s", 30.0)),
                         busy_wait_s=body.get("busy_wait_s"),
                     )
-                    _reply(200, {"ok": True, "goals": goals})
+                    _reply(
+                        200,
+                        {
+                            "ok": True,
+                            "file": req_file,
+                            "line": req_line,
+                            "col": req_col,
+                            "goals": goals,
+                            "goal_count": len(goals),
+                            "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
+                        },
+                    )
                     return
                 if method == "POST" and action == "builds":
                     info = engine.submit_build(

@@ -43,6 +43,7 @@ from .lsp import (
     LeanLspSession,
     LspCheckResult,
     LspDiagnostic,
+    summarize_check_results,
 )
 from .packs import (
     DEFAULT_FORBIDDEN_TRACE_PREFIXES,
@@ -189,6 +190,7 @@ __all__ = [
     "replace_file",
     "require_compute_node",
     "scan_workspace_manifest",
+    "summarize_check_results",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",
