@@ -118,6 +118,7 @@ from .validation import (
 DEFAULT_ALLOWED_UPSTREAM_HOSTS = ("github.com", "raw.githubusercontent.com")
 MAX_SYNC_AUTO_MATERIALIZE_FILES = 256
 TRACE_INLINE_MANIFEST_MAX_FILES = 500
+BLOB_PRUNE_INTERVAL_S = 60.0
 _GIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _ALLOWED_BUILD_BINARIES = frozenset({"lake", "lean"})
 _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*$")
@@ -369,6 +370,8 @@ class CompileServerEngine:
         self._shared_packages: dict[tuple[str, str], Path] = {}
         self._shared_packages_locks: dict[tuple[str, str], threading.Lock] = {}
         self._blob_store = BlobStore(self.blob_store_dir)
+        self._blob_prune_interval_s = BLOB_PRUNE_INTERVAL_S
+        self._last_blob_prune_mono: float | None = None
         self._lsp_threads_per_session: int = (
             config.lsp_threads_per_session
             if config.lsp_threads_per_session is not None
@@ -817,16 +820,58 @@ class CompileServerEngine:
         self._evict_promoted_layers_if_needed()
         return {"ok": True, "deleted": alias}
 
-    def _promoted_layer_refs_locked(
+    @staticmethod
+    def _ephemeral_ws_id(toolchain: str, layer_name: str, slot: int) -> str:
+        tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", toolchain)
+        return f"ephemeral-{layer_name}-{tc_slug}-{slot}"
+
+    @staticmethod
+    def _parse_ephemeral_slot(ws_id: str, layer_key: tuple[str, str]) -> int | None:
+        if not ws_id.startswith("ephemeral-"):
+            return None
+        tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer_key[0])
+        prefix = f"ephemeral-{layer_key[1]}-{tc_slug}-"
+        if not ws_id.startswith(prefix):
+            return None
+        suffix = ws_id[len(prefix):]
+        if not suffix.isdigit():
+            return None
+        return int(suffix)
+
+    def _classify_promoted_layer_refs_locked(
         self,
         key: tuple[str, str],
-    ) -> tuple[list[str], list[str], list[str], int]:
-        ws_refs = sorted(
-            ws.workspace_id
-            for ws in self._workspaces.values()
-            if (ws.layer.toolchain, ws.layer.name) == key
-            or (isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer == key)
-        )
+    ) -> tuple[list[str], list[str], list[str], list[str], int]:
+        """Return `(blocking_ws_refs, idle_ephemeral_ws_refs, alias_refs, derived_refs, active_pins)`.
+
+        Must be called with `self._guard` held (lock order: `_guard` -> `_ephemeral_cond`).
+        """
+        with self._ephemeral_cond:
+            busy_slots_snapshot = {k: set(slots) for k, slots in self._ephemeral_busy_slots.items() if slots}
+
+        blocking_ws: set[str] = set()
+        idle_ephemeral_ws: list[str] = []
+        for ws in self._workspaces.values():
+            ws_key = (ws.layer.toolchain, ws.layer.name)
+            matches_direct = ws_key == key
+            matches_parent = isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer == key
+            if not (matches_direct or matches_parent):
+                continue
+            slot = self._parse_ephemeral_slot(ws.workspace_id, ws_key)
+            if (
+                matches_direct
+                and slot is not None
+                and slot not in busy_slots_snapshot.get(ws_key, ())
+                and ws.workspace_id not in self._creating_workspaces
+                and ws.workspace_id not in self._deleting_workspaces
+            ):
+                idle_ephemeral_ws.append(ws.workspace_id)
+            else:
+                blocking_ws.add(ws.workspace_id)
+
+        for slot in sorted(busy_slots_snapshot.get(key, ())):
+            blocking_ws.add(self._ephemeral_ws_id(key[0], key[1], slot))
+
         alias_refs = sorted(alias for alias, target in self._layer_aliases.items() if target == key)
         derived_refs = sorted(
             other.name
@@ -834,12 +879,25 @@ class CompileServerEngine:
             if k2 != key and isinstance(other, UntrustedDerivedLayer) and other.parent_layer == key
         )
         pins = self._promoted_pins.get(key, 0)
-        return ws_refs, alias_refs, derived_refs, pins
+        return sorted(blocking_ws), sorted(idle_ephemeral_ws), alias_refs, derived_refs, pins
 
     def _promoted_layer_in_use_keys_locked(self) -> set[tuple[str, str]]:
+        with self._ephemeral_cond:
+            busy_slots_snapshot = {k: set(slots) for k, slots in self._ephemeral_busy_slots.items() if slots}
+
         in_use: set[tuple[str, str]] = {k for k, cnt in self._promoted_pins.items() if cnt > 0}
+        in_use.update(busy_slots_snapshot.keys())
         for ws in self._workspaces.values():
-            in_use.add((ws.layer.toolchain, ws.layer.name))
+            ws_key = (ws.layer.toolchain, ws.layer.name)
+            slot = self._parse_ephemeral_slot(ws.workspace_id, ws_key)
+            is_idle_ephemeral = (
+                slot is not None
+                and slot not in busy_slots_snapshot.get(ws_key, ())
+                and ws.workspace_id not in self._creating_workspaces
+                and ws.workspace_id not in self._deleting_workspaces
+            )
+            if not is_idle_ephemeral:
+                in_use.add(ws_key)
             if isinstance(ws.layer, UntrustedDerivedLayer) and ws.layer.parent_layer is not None:
                 in_use.add(ws.layer.parent_layer)
         for target_key in self._layer_aliases.values():
@@ -848,6 +906,41 @@ class CompileServerEngine:
             if isinstance(lyr, UntrustedDerivedLayer) and lyr.parent_layer is not None:
                 in_use.add(lyr.parent_layer)
         return in_use
+
+    def _pop_promoted_layer_with_idle_ephemerals_locked(
+        self,
+        key: tuple[str, str],
+        idle_ws_ids: Sequence[str],
+    ) -> tuple[UntrustedDerivedLayer, Path | None, threading.Lock | None, list[WorkspaceCustodian]]:
+        reap_recs: list[WorkspaceCustodian] = []
+        for ws_id in idle_ws_ids:
+            rec = self._workspaces.pop(ws_id, None)
+            if rec is not None:
+                self._deleting_workspaces.add(ws_id)
+                reap_recs.append(rec)
+        with self._ephemeral_cond:
+            if not self._ephemeral_busy_slots.get(key):
+                self._ephemeral_busy_slots.pop(key, None)
+        spec, own_shared_parent, shared_lock = self._pop_promoted_layer_locked(key)
+        return spec, own_shared_parent, shared_lock, reap_recs
+
+    def _reclaim_detached_workspaces(self, recs: Sequence[WorkspaceCustodian], *, reason: str) -> None:
+        for rec in recs:
+            try:
+                rec.reclaim(
+                    cancel_builds=lambda ws, r: self._cancel_workspace_builds(ws, reason=r),
+                    evict_lsp=lambda ws: self._lsp_pool.evict(ws, only_if_idle=False),
+                    acquire_non_build=lambda ws, wait_s: self._scheduler.acquire_non_build_access(ws, wait_s=wait_s),
+                    reason=reason,
+                )
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._lsp_pool.evict(rec.workspace_id, only_if_idle=False)
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(rec.path, ignore_errors=True)
+            finally:
+                with self._guard:
+                    self._deleting_workspaces.discard(rec.workspace_id)
 
     def _cleanup_promoted_layer_files(
         self,
@@ -912,7 +1005,15 @@ class CompileServerEngine:
                 if not candidates:
                     break
                 victim = min(candidates, key=lambda k: (self._promoted_last_used.get(k, 0.0), k))
-                spec, own_shared_parent, shared_lock = self._pop_promoted_layer_locked(victim)
+                blocking_ws, idle_eph_ws, alias_refs, derived_refs, pins = self._classify_promoted_layer_refs_locked(
+                    victim
+                )
+                if blocking_ws or alias_refs or derived_refs or pins > 0:
+                    break
+                spec, own_shared_parent, shared_lock, reap_recs = self._pop_promoted_layer_with_idle_ephemerals_locked(
+                    victim, idle_eph_ws
+                )
+            self._reclaim_detached_workspaces(reap_recs, reason="layer_evicted")
             self._cleanup_promoted_layer_files(spec, own_shared_parent, shared_lock)
             evicted.append(victim)
         if evicted:
@@ -988,7 +1089,7 @@ class CompileServerEngine:
                     details={"layer": spec.name, "toolchain": spec.toolchain},
                 )
 
-            ws_refs, alias_refs, derived_refs, pins = self._promoted_layer_refs_locked(key)
+            ws_refs, idle_eph_ws, alias_refs, derived_refs, pins = self._classify_promoted_layer_refs_locked(key)
             if ws_refs or alias_refs or derived_refs or pins > 0:
                 raise ApiError(
                     409,
@@ -1004,8 +1105,11 @@ class CompileServerEngine:
                     },
                 )
 
-            popped, own_shared_parent, shared_lock = self._pop_promoted_layer_locked(key)
+            popped, own_shared_parent, shared_lock, reap_recs = self._pop_promoted_layer_with_idle_ephemerals_locked(
+                key, idle_eph_ws
+            )
 
+        self._reclaim_detached_workspaces(reap_recs, reason="layer_deleted")
         self._cleanup_promoted_layer_files(popped, own_shared_parent, shared_lock)
         self._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": popped.name, "toolchain": popped.toolchain}
@@ -1816,69 +1920,79 @@ class CompileServerEngine:
             matched_on_disk: list[tuple[str, str]] = []
 
             scan_items = sorted(normalized_delta.items()) if is_delta else sorted(normalized_manifest.items())
-            for rel, sha in scan_items:
-                if rel in skip_meta:
-                    continue
-                target = rec.path / rel
-                if not was_dirty and cur_files.get(rel) == sha and target.is_file():
-                    continue
-                if target.is_file() and not target.is_symlink() and sha256_file(target) == sha:
-                    matched_on_disk.append((rel, sha))
-                    continue
-                base_candidate = rec.layer.path / rel
-                if base_candidate.is_file() and not base_candidate.is_symlink() and sha256_file(base_candidate) == sha:
-                    to_copy_from_base.append((rel, sha))
-                    continue
-                if sha in decoded_blobs:
-                    to_write.append((rel, sha))
-                elif self._blob_store.has_blob(sha):
-                    self._blob_store.touch_blob(sha)
-                    to_write.append((rel, sha))
-                elif sha not in need_blobs_set:
-                    need_blobs_set.add(sha)
-                    need_blobs.append(sha)
+            candidate_blob_shas: set[str] = {
+                sha for rel, sha in scan_items if rel not in skip_meta and sha not in decoded_blobs
+            }
+            if effective_overlay:
+                for meta_name in ("lakefile.toml", "lake-manifest.json"):
+                    meta_sha = normalized_manifest.get(meta_name)
+                    if meta_sha and meta_sha not in decoded_blobs:
+                        candidate_blob_shas.add(meta_sha)
 
-            if need_blobs:
-                with rec.meta_lock:
-                    if not is_delta and not was_dirty:
-                        for rel, sha in matched_on_disk:
-                            cur_files[rel] = sha
-                        rec.files = cur_files
-                    digest = manifest_digest(rec.files)
-                return SyncResult(
-                    workspace_id=workspace_id,
-                    applied=False,
-                    need_blobs=tuple(need_blobs),
-                    written=(),
-                    deleted=(),
-                    purged_artifacts=(),
-                    manifest_sha256=digest,
-                    delta_applied=False,
+            with self._blob_store.pin_blobs(candidate_blob_shas):
+                for rel, sha in scan_items:
+                    if rel in skip_meta:
+                        continue
+                    target = rec.path / rel
+                    if not was_dirty and cur_files.get(rel) == sha and target.is_file():
+                        continue
+                    if target.is_file() and not target.is_symlink() and sha256_file(target) == sha:
+                        matched_on_disk.append((rel, sha))
+                        continue
+                    base_candidate = rec.layer.path / rel
+                    if base_candidate.is_file() and not base_candidate.is_symlink() and sha256_file(base_candidate) == sha:
+                        to_copy_from_base.append((rel, sha))
+                        continue
+                    if sha in decoded_blobs:
+                        to_write.append((rel, sha))
+                    elif self._blob_store.has_blob(sha):
+                        self._blob_store.touch_blob(sha)
+                        to_write.append((rel, sha))
+                    elif sha not in need_blobs_set:
+                        need_blobs_set.add(sha)
+                        need_blobs.append(sha)
+
+                if need_blobs:
+                    with rec.meta_lock:
+                        if not is_delta and not was_dirty:
+                            for rel, sha in matched_on_disk:
+                                cur_files[rel] = sha
+                            rec.files = cur_files
+                        digest = manifest_digest(rec.files)
+                    return SyncResult(
+                        workspace_id=workspace_id,
+                        applied=False,
+                        need_blobs=tuple(need_blobs),
+                        written=(),
+                        deleted=(),
+                        purged_artifacts=(),
+                        manifest_sha256=digest,
+                        delta_applied=False,
+                    )
+
+                overlay_meta_touched = (not is_delta) or bool(
+                    (set(normalized_delta) | set(normalized_deleted)) & OVERLAY_ALLOWED_METADATA_FILES
                 )
+                if effective_overlay and overlay_meta_touched:
+                    self._validate_overlay_metadata_and_closure(rec, normalized_manifest, decoded_blobs)
 
-            overlay_meta_touched = (not is_delta) or bool(
-                (set(normalized_delta) | set(normalized_deleted)) & OVERLAY_ALLOWED_METADATA_FILES
-            )
-            if effective_overlay and overlay_meta_touched:
-                self._validate_overlay_metadata_and_closure(rec, normalized_manifest, decoded_blobs)
-
-            written_paths, deleted_paths, purged_artifacts, watched_changes, metadata_changed = (
-                self._apply_workspace_mutations(
-                    rec,
-                    cur_files=cur_files,
-                    matched_on_disk=matched_on_disk,
-                    to_copy_from_base=to_copy_from_base,
-                    to_write=to_write,
-                    decoded_blobs=decoded_blobs,
-                    normalized_manifest=normalized_manifest,
-                    normalized_deleted=normalized_deleted,
-                    normalized_keep_dirs=normalized_keep_dirs,
-                    is_delta=is_delta,
-                    was_dirty=was_dirty,
-                    effective_overlay=effective_overlay,
-                    overlay_meta_touched=overlay_meta_touched,
+                written_paths, deleted_paths, purged_artifacts, watched_changes, metadata_changed = (
+                    self._apply_workspace_mutations(
+                        rec,
+                        cur_files=cur_files,
+                        matched_on_disk=matched_on_disk,
+                        to_copy_from_base=to_copy_from_base,
+                        to_write=to_write,
+                        decoded_blobs=decoded_blobs,
+                        normalized_manifest=normalized_manifest,
+                        normalized_deleted=normalized_deleted,
+                        normalized_keep_dirs=normalized_keep_dirs,
+                        is_delta=is_delta,
+                        was_dirty=was_dirty,
+                        effective_overlay=effective_overlay,
+                        overlay_meta_touched=overlay_meta_touched,
+                    )
                 )
-            )
 
             with rec.meta_lock:
                 rec.files = cur_files
@@ -2877,8 +2991,7 @@ class CompileServerEngine:
                     )
                 self._ephemeral_cond.wait(timeout=min(remaining, 0.25))
         try:
-            tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer.toolchain)
-            ws_id = f"ephemeral-{layer.name}-{tc_slug}-{slot}"
+            ws_id = self._ephemeral_ws_id(layer.toolchain, layer.name, slot)
             rec = self._get_or_create_workspace(ws_id, layer.toolchain, layer.name)
             yield rec
         finally:
@@ -3315,7 +3428,7 @@ class CompileServerEngine:
         while not self._stop_event.wait(self.config.watchdog_interval_s):
             self.run_watchdog_tick()
 
-    def run_watchdog_tick(self) -> None:
+    def run_watchdog_tick(self, *, force_blob_prune: bool = False) -> None:
         """One housekeeping pass: per-session PSS cap, node soft-cap guard, workspace TTL GC, and idle shutdown."""
         if self._lsp_session_mem_limit_bytes is not None:
             pss_map = self._lsp_pool.session_pss_map()
@@ -3363,7 +3476,7 @@ class CompileServerEngine:
                     self.delete_workspace(ws_id)
 
         self._evict_promoted_layers_if_needed()
-        self._prune_blob_store_if_needed()
+        self._prune_blob_store_if_needed(now_mono=now, force=force_blob_prune)
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()
@@ -3372,9 +3485,23 @@ class CompileServerEngine:
                 if (now - self._last_activity_mono) >= self.config.idle_timeout_s:
                     self.shutdown()
 
-    def _prune_blob_store_if_needed(self) -> tuple[int, int]:
+    def _prune_blob_store_if_needed(
+        self,
+        *,
+        now_mono: float | None = None,
+        force: bool = False,
+    ) -> tuple[int, int]:
         max_age = self.config.blob_ttl_s if self.config.blob_ttl_s > 0 else None
         max_bytes = self.config.max_blob_store_bytes if self.config.max_blob_store_bytes > 0 else None
         if max_age is None and max_bytes is None:
             return 0, 0
+        eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+        with self._guard:
+            if (
+                not force
+                and self._last_blob_prune_mono is not None
+                and (eff_mono - self._last_blob_prune_mono) < self._blob_prune_interval_s
+            ):
+                return 0, 0
+            self._last_blob_prune_mono = eff_mono
         return self._blob_store.prune(max_age_s=max_age, max_bytes=max_bytes)

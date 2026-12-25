@@ -922,6 +922,32 @@ def derive_workspace_id(
     return f"{prefix}-{digest}"
 
 
+def _fetch_layer_aliases(client: CompileServerClient) -> list[dict[str, Any]]:
+    list_fn = getattr(client, "list_layer_aliases", None)
+    if list_fn is None:
+        return []
+    try:
+        return list(list_fn())
+    except ClientApiError as exc:
+        if exc.status == 404:
+            return []
+        raise
+
+
+def _resolve_explicit_layer_alias(
+    client: CompileServerClient,
+    layer_name: str,
+    toolchain: str,
+) -> str:
+    """Resolve `layer_name` through `/v1/layer-aliases` once to its concrete immutable snapshot name."""
+    for row in _fetch_layer_aliases(client):
+        if str(row.get("alias", "")) == layer_name and str(row.get("toolchain", "")) == toolchain:
+            target = str(row.get("layer", "")).strip()
+            if target:
+                return target
+    return layer_name
+
+
 def select_base_layer(
     client: CompileServerClient,
     project_dir: Path | str,
@@ -930,13 +956,18 @@ def select_base_layer(
     explicit: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve the registered base layer for `project_dir` and `toolchain`."""
+    """Resolve the registered concrete base layer for `project_dir` and `toolchain`.
+
+    If `explicit`, `LEAN_KLONE_LAYER`, or an auto-matched name refers to a moving layer alias,
+    resolves it once to its current concrete immutable snapshot name so active workspaces stay
+    pinned even if the alias moves later.
+    """
     if explicit:
-        return explicit.strip()
+        return _resolve_explicit_layer_alias(client, explicit.strip(), toolchain)
     src = os.environ if env is None else env
     env_layer = (src.get("LEAN_KLONE_LAYER") or "").strip()
     if env_layer:
-        return env_layer
+        return _resolve_explicit_layer_alias(client, env_layer, toolchain)
 
     all_layers = client.layers()
     matching = [row for row in all_layers if str(row.get("toolchain", "")) == toolchain]
@@ -949,10 +980,28 @@ def select_base_layer(
             "set LEAN_KLONE_LAYER or pass --layer"
         )
 
+    matching_names = {str(row.get("name", "")) for row in matching}
+    matching_aliases = [
+        row
+        for row in _fetch_layer_aliases(client)
+        if str(row.get("toolchain", "")) == toolchain
+        and str(row.get("alias", "")).strip()
+        and str(row.get("layer", "")).strip() in matching_names
+    ]
+
     resolved = Path(project_dir).resolve()
     candidates = [_read_project_package_name(resolved) or "", resolved.name]
     norm_candidates = [_norm_token(c) for c in candidates if _norm_token(c)]
     for cand in norm_candidates:
+        narrowed_aliases = [
+            row
+            for row in matching_aliases
+            if _norm_token(str(row.get("alias", ""))).startswith(cand)
+            or cand in _norm_token(str(row.get("alias", "")))
+        ]
+        alias_targets = sorted({str(row["layer"]) for row in narrowed_aliases})
+        if len(alias_targets) == 1:
+            return alias_targets[0]
         narrowed = [
             row
             for row in matching
@@ -975,14 +1024,24 @@ def select_base_layer(
         if len(pin_matches) == 1:
             return str(pin_matches[0]["name"])
         if len(pin_matches) > 1:
+            pin_match_names = {str(r.get("name", "")) for r in pin_matches}
+            aliased_pin_targets = sorted(
+                {str(a["layer"]) for a in matching_aliases if str(a["layer"]) in pin_match_names}
+            )
+            if len(aliased_pin_targets) == 1:
+                return aliased_pin_targets[0]
             # Prefer a layer with the closest package count (fewest extra deps).
             pin_matches.sort(key=lambda r: len(r.get("packages") or {}))
             if len(pin_matches[0].get("packages") or {}) < len(pin_matches[1].get("packages") or {}):
                 return str(pin_matches[0]["name"])
 
     names = ", ".join(str(r.get("name", "")) for r in matching)
+    alias_suffix = ""
+    if matching_aliases:
+        alias_desc = ", ".join(f"{a['alias']}->{a['layer']}" for a in matching_aliases)
+        alias_suffix = f"; aliases: {alias_desc}"
     raise ValidationError(
-        f"multiple server base layers match toolchain {toolchain!r} ({names}); "
+        f"multiple server base layers match toolchain {toolchain!r} ({names}{alias_suffix}); "
         "set LEAN_KLONE_LAYER or pass --layer"
     )
 

@@ -2987,6 +2987,406 @@ while True:
                         **bad_kwargs,
                     )
 
+    def test_blob_store_pin_prevents_prune_toctou_race_and_watchdog_throttling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = BlobStore(root / "blobs")
+            raw_a = b"pinned-blob-payload" * 20
+            raw_b = b"unpinned-blob-payload" * 20
+            sha_a, sha_b = sha256_bytes(raw_a), sha256_bytes(raw_b)
+            store.store_base64_blobs(
+                {
+                    sha_a: base64.b64encode(raw_a).decode("ascii"),
+                    sha_b: base64.b64encode(raw_b).decode("ascii"),
+                }
+            )
+            now = time.time()
+            os.utime(store.path_for(sha_a), (now - 1000, now - 1000))
+            os.utime(store.path_for(sha_b), (now - 1000, now - 1000))
+
+            # Nested reference-counted pins protect sha_a from both age and byte-cap pruning.
+            with store.pin_blobs([sha_a]):
+                with store.pin_blobs([sha_a]):
+                    removed, _ = store.prune(max_age_s=10.0, max_bytes=0, now=now)
+                    self.assertEqual(removed, 1)
+                    self.assertTrue(store.has_blob(sha_a))
+                    self.assertFalse(store.has_blob(sha_b))
+                # Inner pin exited, outer pin still active.
+                removed2, _ = store.prune(max_age_s=0.0, max_bytes=0, now=now)
+                self.assertEqual(removed2, 0)
+                self.assertTrue(store.has_blob(sha_a))
+
+            # Once all pins release, prune removes sha_a cleanly.
+            removed3, _ = store.prune(max_age_s=0.0, max_bytes=0, now=now)
+            self.assertEqual(removed3, 1)
+            self.assertFalse(store.has_blob(sha_a))
+
+            # Concurrent/interleaved sync_workspace vs BlobStore.prune() TOCTOU race test.
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv-race"
+            sock = work_root / "api.sock"
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-race.jsonl")),
+                cpus=(0, 1),
+                blob_ttl_s=1.0,
+                max_blob_store_bytes=1,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                lean_bytes = b"module\ntheorem race_ok : True := trivial\n"
+                lean_sha = sha256_bytes(lean_bytes)
+                cli.upload_blobs({lean_sha: base64.b64encode(lean_bytes).decode("ascii")})
+                bs = srv.engine._blob_store
+                old_ts = time.time() - 9999.0
+                os.utime(bs.path_for(lean_sha), (old_ts, old_ts))
+
+                # Pause sync right after has_blob() passed and before _apply_workspace_mutations copies it,
+                # then hammer BlobStore.prune(max_age_s=0.0, max_bytes=0) from another thread!
+                entered_apply = threading.Event()
+                allow_apply = threading.Event()
+                orig_apply = srv.engine._apply_workspace_mutations
+
+                def _interleaved_apply(*args: Any, **kwargs: Any) -> Any:
+                    entered_apply.set()
+                    self.assertTrue(allow_apply.wait(timeout=5.0))
+                    return orig_apply(*args, **kwargs)
+
+                sync_result: dict[str, Any] = {}
+                sync_error: list[BaseException] = []
+
+                def _run_sync() -> None:
+                    try:
+                        res = srv.engine.sync_workspace(
+                            "ws-race",
+                            toolchain="v4.36.0",
+                            base_layer="uwc-base",
+                            manifest={"UWCommons/Race.lean": lean_sha},
+                        )
+                        sync_result["res"] = res
+                    except BaseException as exc:  # pragma: no cover - asserted empty
+                        sync_error.append(exc)
+
+                with mock.patch.object(srv.engine, "_apply_workspace_mutations", side_effect=_interleaved_apply):
+                    sync_thread = threading.Thread(target=_run_sync, daemon=True)
+                    sync_thread.start()
+                    self.assertTrue(entered_apply.wait(timeout=5.0))
+
+                    # Aggressive concurrent prune MUST NOT unlink the pinned blob.
+                    prune_removed, _ = bs.prune(max_age_s=0.0, max_bytes=0)
+                    self.assertEqual(prune_removed, 0)
+                    self.assertTrue(bs.has_blob(lean_sha))
+
+                    allow_apply.set()
+                    sync_thread.join(timeout=5.0)
+
+                self.assertEqual(sync_error, [])
+                self.assertTrue(sync_result["res"].applied)
+                self.assertEqual(
+                    (work_root / "workspaces" / "ws-race" / "UWCommons" / "Race.lean").read_bytes(),
+                    lean_bytes,
+                )
+                self.assertFalse(srv.engine._workspaces["ws-race"].dirty)
+
+                # Watchdog blob pruning is throttled to once per 60s unless forced.
+                os.utime(bs.path_for(lean_sha), (old_ts, old_ts))
+                srv.engine.run_watchdog_tick()
+                self.assertFalse(bs.has_blob(lean_sha))
+
+                # Upload a second expired blob immediately: next tick within 60s MUST NOT prune yet.
+                raw2 = b"throttled-blob"
+                sha2 = sha256_bytes(raw2)
+                cli.upload_blobs({sha2: base64.b64encode(raw2).decode("ascii")})
+                os.utime(bs.path_for(sha2), (old_ts, old_ts))
+                srv.engine.run_watchdog_tick()
+                self.assertTrue(bs.has_blob(sha2), "second tick within 60s should skip blob store scan")
+
+                # Explicit force_blob_prune=True overrides throttle.
+                srv.engine.run_watchdog_tick(force_blob_prune=True)
+                self.assertFalse(bs.has_blob(sha2))
+
+                # Advancing _last_blob_prune_mono beyond 60s allows normal tick to prune again.
+                raw3 = b"after-interval-blob"
+                sha3 = sha256_bytes(raw3)
+                cli.upload_blobs({sha3: base64.b64encode(raw3).decode("ascii")})
+                os.utime(bs.path_for(sha3), (old_ts, old_ts))
+                srv.engine._last_blob_prune_mono = time.monotonic() - 61.0
+                srv.engine.run_watchdog_tick()
+                self.assertFalse(bs.has_blob(sha3))
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_delete_layer_and_lru_gc_auto_reap_idle_ephemeral_workspaces(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv-eph-gc"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-eph.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=3,
+                max_promoted_layers=1,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                proj = root / "proj"
+                (proj / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (proj / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (proj / "UWCommons" / "M.lean").write_text("module\ndef m := 1\n", encoding="utf-8")
+                self.assertTrue(cli.sync("ws-src", proj, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+
+                # 1. Promote p-eph-1 and run ephemeral_check -> creates an ephemeral-* workspace.
+                cli.promote_layer("ws-src", name="p-eph-1")
+                self.assertTrue(cli.ephemeral_check("p-eph-1", "theorem ok : True := trivial\n")["ok"])
+                eph_ws_id = "ephemeral-p-eph-1-v4_36_0-0"
+                self.assertIn(eph_ws_id, {w["workspace_id"] for w in cli.list_workspaces()})
+                self.assertTrue((work_root / "workspaces" / eph_ws_id).is_dir())
+
+                # 2. While an ephemeral slot is BUSY in flight, DELETE /v1/layers/p-eph-1 MUST fail with 409!
+                entered_eph = threading.Event()
+                release_eph = threading.Event()
+                orig_prepare = srv.engine._prepare_ephemeral_file
+
+                def _blocking_prepare(*args: Any, **kwargs: Any) -> str:
+                    entered_eph.set()
+                    self.assertTrue(release_eph.wait(timeout=5.0))
+                    return orig_prepare(*args, **kwargs)
+
+                eph_result: dict[str, Any] = {}
+
+                def _run_busy_eph() -> None:
+                    eph_result["res"] = cli.ephemeral_check("p-eph-1", "theorem busy : True := trivial\n")
+
+                with mock.patch.object(srv.engine, "_prepare_ephemeral_file", side_effect=_blocking_prepare):
+                    eph_thread = threading.Thread(target=_run_busy_eph, daemon=True)
+                    eph_thread.start()
+                    self.assertTrue(entered_eph.wait(timeout=5.0))
+
+                    with self.assertRaises(ClientApiError) as busy_del:
+                        cli.delete_layer("p-eph-1")
+                    self.assertEqual(busy_del.exception.status, 409)
+                    self.assertEqual(busy_del.exception.code, "layer_in_use")
+                    self.assertIn(eph_ws_id, busy_del.exception.details["workspaces"])
+
+                    release_eph.set()
+                    eph_thread.join(timeout=5.0)
+
+                self.assertTrue(eph_result["res"]["ok"])
+
+                # 3. A real user workspace alongside an idle ephemeral slot MUST still block DELETE with 409.
+                self.assertTrue(cli.sync("ws-real", proj, toolchain="v4.36.0", base_layer="p-eph-1")["applied"])
+                with self.assertRaises(ClientApiError) as real_del:
+                    cli.delete_layer("p-eph-1")
+                self.assertEqual(real_del.exception.status, 409)
+                self.assertEqual(real_del.exception.code, "layer_in_use")
+                self.assertEqual(real_del.exception.details["workspaces"], ["ws-real"])
+                cli.delete_workspace("ws-real")
+
+                # 4. Now only the IDLE ephemeral workspace remains -> DELETE auto-reaps it and succeeds!
+                self.assertIn(eph_ws_id, {w["workspace_id"] for w in cli.list_workspaces()})
+                del_res = cli.delete_layer("p-eph-1")
+                self.assertEqual(del_res["deleted"], "p-eph-1")
+                self.assertNotIn("p-eph-1", {r["name"] for r in cli.layers()})
+                self.assertNotIn(eph_ws_id, {w["workspace_id"] for w in cli.list_workspaces()})
+                self.assertFalse((work_root / "workspaces" / eph_ws_id).exists())
+                self.assertFalse((work_root / "promoted-layers" / "p-eph-1").exists())
+
+                # 5. max_promoted_layers=1 LRU GC auto-reaps idle ephemeral slots on the evicted layer.
+                cli.promote_layer("ws-src", name="p-lru-1")
+                self.assertTrue(cli.ephemeral_check("p-lru-1", "theorem lru1 : True := trivial\n")["ok"])
+                lru1_eph_ws = "ephemeral-p-lru-1-v4_36_0-0"
+                self.assertIn(lru1_eph_ws, {w["workspace_id"] for w in cli.list_workspaces()})
+
+                time.sleep(0.01)
+                cli.promote_layer("ws-src", name="p-lru-2")
+                self.assertNotIn("p-lru-1", {r["name"] for r in cli.layers()})
+                self.assertNotIn(lru1_eph_ws, {w["workspace_id"] for w in cli.list_workspaces()})
+                self.assertFalse((work_root / "workspaces" / lru1_eph_ws).exists())
+                self.assertFalse((work_root / "promoted-layers" / "p-lru-1").exists())
+                self.assertIn("p-lru-2", {r["name"] for r in cli.layers()})
+
+                # 6. While an ephemeral check is BUSY on p-lru-2, promoting p-lru-3 does NOT evict p-lru-2;
+                # once it finishes, watchdog auto-reaps its idle ephemeral slot and evicts p-lru-2!
+                entered_eph2 = threading.Event()
+                release_eph2 = threading.Event()
+
+                def _blocking_prepare2(*args: Any, **kwargs: Any) -> str:
+                    entered_eph2.set()
+                    self.assertTrue(release_eph2.wait(timeout=5.0))
+                    return orig_prepare(*args, **kwargs)
+
+                eph_result2: dict[str, Any] = {}
+
+                def _run_busy_eph2() -> None:
+                    eph_result2["res"] = cli.ephemeral_check("p-lru-2", "theorem busy2 : True := trivial\n")
+
+                with mock.patch.object(srv.engine, "_prepare_ephemeral_file", side_effect=_blocking_prepare2):
+                    eph_thread2 = threading.Thread(target=_run_busy_eph2, daemon=True)
+                    eph_thread2.start()
+                    self.assertTrue(entered_eph2.wait(timeout=5.0))
+
+                    time.sleep(0.01)
+                    cli.promote_layer("ws-src", name="p-lru-3")
+                    self.assertIn("p-lru-2", {r["name"] for r in cli.layers()})
+                    self.assertIn("p-lru-3", {r["name"] for r in cli.layers()})
+
+                    release_eph2.set()
+                    eph_thread2.join(timeout=5.0)
+
+                self.assertTrue(eph_result2["res"]["ok"])
+                srv.engine.run_watchdog_tick()
+                self.assertNotIn("p-lru-2", {r["name"] for r in cli.layers()})
+                self.assertNotIn("ephemeral-p-lru-2-v4_36_0-0", {w["workspace_id"] for w in cli.list_workspaces()})
+                self.assertIn("p-lru-3", {r["name"] for r in cli.layers()})
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_work_client_alias_pinning_survives_alias_move_and_auto_selects_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            work_root = root / "srv-wc-alias"
+            sock = work_root / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=work_root,
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-wc.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=3,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+
+                def _make_checkout(dirname: str, body: str) -> Path:
+                    co = root / dirname
+                    (co / "UWCommons").mkdir(parents=True)
+                    (co / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+                    (co / "lakefile.toml").write_text('name = "cfsg"\n', encoding="utf-8")
+                    (co / "lake-manifest.json").write_text(
+                        (layer_dir / "lake-manifest.json").read_text(encoding="utf-8"), encoding="utf-8"
+                    )
+                    (co / "UWCommons" / "Snap.lean").write_text(body, encoding="utf-8")
+                    return co
+
+                builder_co = _make_checkout("builder", "module\ndef ver := 1\n")
+                self.assertTrue(
+                    cli.sync(
+                        "ws-builder",
+                        builder_co,
+                        toolchain="v4.36.0",
+                        base_layer="uwc-base",
+                        allow_metadata_overlay=True,
+                    )["applied"]
+                )
+                ws_bdir = work_root / "workspaces" / "ws-builder"
+                v1_olean = ws_bdir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "V1.olean"
+                v1_olean.parent.mkdir(parents=True, exist_ok=True)
+                v1_olean.write_bytes(b"v1")
+                cli.promote_layer("ws-builder", name="cfsg-v1")
+
+                (builder_co / "UWCommons" / "Snap.lean").write_text("module\ndef ver := 2\n", encoding="utf-8")
+                self.assertTrue(
+                    cli.sync(
+                        "ws-builder",
+                        builder_co,
+                        toolchain="v4.36.0",
+                        base_layer="uwc-base",
+                        allow_metadata_overlay=True,
+                    )["applied"]
+                )
+                v2_olean = ws_bdir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "V2.olean"
+                v2_olean.write_bytes(b"v2")
+                cli.promote_layer("ws-builder", name="cfsg-v2")
+
+                # Point alias cfsg-current -> cfsg-v1.
+                cli.set_layer_alias("cfsg-current", "cfsg-v1")
+
+                # 1. WorkClient.discover resolves cfsg-current ONCE to concrete snapshot cfsg-v1
+                #    and inherits allow_metadata_overlay=True from cfsg-v1.
+                co1 = _make_checkout("co1", "module\ntheorem one : True := trivial\n")
+                wc1 = WorkClient.discover(cli, project_dir=co1, workspace_id="ws-wc1", base_layer="cfsg-current")
+                self.assertEqual(wc1.context.base_layer, "cfsg-v1")
+                self.assertTrue(wc1.context.allow_metadata_overlay)
+                self.assertTrue(wc1.sync()["applied"])
+                self.assertTrue(
+                    (work_root / "workspaces" / "ws-wc1" / ".lake/build/lib/lean/UWCommons/V1.olean").is_file()
+                )
+                self.assertFalse(
+                    (work_root / "workspaces" / "ws-wc1" / ".lake/build/lib/lean/UWCommons/V2.olean").exists()
+                )
+
+                # 2. Move cfsg-current -> cfsg-v2.
+                cli.set_layer_alias("cfsg-current", "cfsg-v2")
+
+                # 3. Active wc1 keeps syncing and checking cleanly on cfsg-v1 without 409!
+                (co1 / "UWCommons" / "Snap.lean").write_text("module\ntheorem one_updated : True := trivial\n", encoding="utf-8")
+                sync_after_move = wc1.sync()
+                self.assertTrue(sync_after_move["applied"])
+                self.assertTrue(wc1.check(["UWCommons/Snap.lean"])["ok"])
+                ws_info = {w["workspace_id"]: w for w in cli.list_workspaces()}
+                self.assertEqual(ws_info["ws-wc1"]["base_layer"], "cfsg-v1")
+
+                # 4. Fresh WorkClient.discover(..., base_layer="cfsg-current") lands on cfsg-v2!
+                co2 = _make_checkout("co2", "module\ntheorem two : True := trivial\n")
+                wc2 = WorkClient.discover(cli, project_dir=co2, workspace_id="ws-wc2", base_layer="cfsg-current")
+                self.assertEqual(wc2.context.base_layer, "cfsg-v2")
+                self.assertTrue(wc2.context.allow_metadata_overlay)
+                self.assertTrue(wc2.sync()["applied"])
+                self.assertTrue(wc2.check(["UWCommons/Snap.lean"])["ok"])
+                self.assertTrue(
+                    (work_root / "workspaces" / "ws-wc2" / ".lake/build/lib/lean/UWCommons/V2.olean").is_file()
+                )
+
+                # 5. LEAN_KLONE_LAYER env var and auto-discovery both resolve aliases to concrete snapshots.
+                self.assertEqual(
+                    select_base_layer(cli, co2, "v4.36.0", env={"LEAN_KLONE_LAYER": "cfsg-current"}),
+                    "cfsg-v2",
+                )
+                # Auto-selection with multiple cfsg-* snapshots uses alias cfsg-current -> cfsg-v2 cleanly!
+                self.assertEqual(select_base_layer(cli, co2, "v4.36.0"), "cfsg-v2")
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

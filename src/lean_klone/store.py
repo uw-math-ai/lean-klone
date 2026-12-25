@@ -24,7 +24,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Protocol, Sequence
 import uuid
 
 from .packs import (
@@ -387,11 +387,34 @@ class BlobStore:
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = root_dir
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._pinned: dict[str, int] = {}
 
     @staticmethod
     def _touch_path(path: Path) -> None:
         with contextlib.suppress(OSError):
             os.utime(path, None)
+
+    @contextlib.contextmanager
+    def pin_blobs(self, shas: Iterable[str]) -> Iterator[None]:
+        """Pin blob digests against concurrent `prune()` deletion for the duration of an operation."""
+        keys = sorted({str(s).lower() for s in shas if s})
+        if not keys:
+            yield
+            return
+        with self._lock:
+            for key in keys:
+                self._pinned[key] = self._pinned.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                for key in keys:
+                    cur = self._pinned.get(key, 0)
+                    if cur <= 1:
+                        self._pinned.pop(key, None)
+                    else:
+                        self._pinned[key] = cur - 1
 
     def path_for(self, sha256_hex: str) -> Path:
         return self.root_dir / sha256_hex[:2] / sha256_hex
@@ -401,8 +424,9 @@ class BlobStore:
 
     def touch_blob(self, sha256_hex: str) -> None:
         p = self.path_for(sha256_hex)
-        if p.is_file():
-            self._touch_path(p)
+        with self._lock:
+            if p.is_file():
+                self._touch_path(p)
 
     def read_blob(self, sha256_hex: str) -> bytes | None:
         p = self.path_for(sha256_hex)
@@ -412,7 +436,9 @@ class BlobStore:
             data = p.read_bytes()
         except OSError:
             return None
-        self._touch_path(p)
+        with self._lock:
+            if p.is_file():
+                self._touch_path(p)
         return data
 
     def store_base64_blobs(
@@ -437,16 +463,19 @@ class BlobStore:
             if sha256_bytes(raw) != key:
                 raise ApiError(400, "invalid_request", f"blob content digest mismatch for {sha!r}")
             dst = self.path_for(key)
-            if not dst.is_file():
+            with self._lock:
+                exists = dst.is_file()
+                if exists:
+                    self._touch_path(dst)
+            if not exists:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 tmp = dst.parent / f".tmp-{uuid.uuid4().hex[:8]}"
                 try:
                     tmp.write_bytes(raw)
-                    os.replace(tmp, dst)
+                    with self._lock:
+                        os.replace(tmp, dst)
                 finally:
                     tmp.unlink(missing_ok=True)
-            else:
-                self._touch_path(dst)
             if on_blob is not None:
                 on_blob(key, raw)
             stored += 1
@@ -462,8 +491,9 @@ class BlobStore:
     ) -> tuple[int, int]:
         """Prune blobs older than `max_age_s` and oldest-first above `max_bytes`.
 
-        Returns `(removed_files, freed_bytes)`. Skips dot-prefixed temp files so
-        in-flight uploads are never removed.
+        Returns `(removed_files, freed_bytes)`. Skips dot-prefixed temp files and
+        any digest actively pinned via `pin_blobs(...)` so in-flight syncs/uploads
+        are never raced by eviction.
         """
         if max_age_s is not None and max_age_s < 0:
             raise ValidationError("max_age_s must be non-negative")
@@ -475,7 +505,7 @@ class BlobStore:
             return 0, 0
 
         eff_now = time.time() if now is None else float(now)
-        entries: list[tuple[float, int, Path]] = []
+        entries: list[tuple[float, int, str, Path]] = []
         for bucket in self.root_dir.iterdir():
             if not bucket.is_dir() or bucket.name.startswith("."):
                 continue
@@ -492,44 +522,61 @@ class BlobStore:
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                entries.append((st.st_mtime, st.st_size, entry))
+                entries.append((st.st_mtime, st.st_size, entry.name.lower(), entry))
 
         removed_files = 0
         freed_bytes = 0
-        survivors: list[tuple[float, int, Path]] = []
+        survivors: list[tuple[float, int, str, Path]] = []
 
         if max_age_s is not None:
-            for mtime, size, path in entries:
+            for mtime, size, sha, path in entries:
                 if (eff_now - mtime) >= max_age_s:
-                    try:
-                        path.unlink()
-                        removed_files += 1
-                        freed_bytes += size
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        survivors.append((mtime, size, path))
+                    with self._lock:
+                        if self._pinned.get(sha, 0) > 0:
+                            survivors.append((mtime, size, sha, path))
+                            continue
+                        try:
+                            cur_st = path.stat()
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            survivors.append((mtime, size, sha, path))
+                            continue
+                        if (eff_now - cur_st.st_mtime) < max_age_s:
+                            survivors.append((cur_st.st_mtime, cur_st.st_size, sha, path))
+                            continue
+                        try:
+                            path.unlink()
+                            removed_files += 1
+                            freed_bytes += cur_st.st_size
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            survivors.append((cur_st.st_mtime, cur_st.st_size, sha, path))
                 else:
-                    survivors.append((mtime, size, path))
+                    survivors.append((mtime, size, sha, path))
         else:
             survivors = entries
 
         if max_bytes is not None:
-            total_bytes = sum(size for _, size, _ in survivors)
+            total_bytes = sum(size for _, size, _, _ in survivors)
             if total_bytes > max_bytes:
-                survivors.sort(key=lambda item: (item[0], str(item[2])))
-                for _mtime, size, path in survivors:
+                survivors.sort(key=lambda item: (item[0], str(item[3])))
+                for _mtime, size, sha, path in survivors:
                     if total_bytes <= max_bytes:
                         break
-                    try:
-                        path.unlink()
-                        removed_files += 1
-                        freed_bytes += size
-                        total_bytes -= size
-                    except FileNotFoundError:
-                        total_bytes -= size
-                    except OSError:
-                        continue
+                    with self._lock:
+                        if self._pinned.get(sha, 0) > 0:
+                            continue
+                        try:
+                            path.unlink()
+                            removed_files += 1
+                            freed_bytes += size
+                            total_bytes -= size
+                        except FileNotFoundError:
+                            total_bytes -= size
+                        except OSError:
+                            continue
 
         return removed_files, freed_bytes
 
