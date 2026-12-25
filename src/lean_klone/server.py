@@ -78,6 +78,7 @@ from .runtime import (
     Runner,
     read_cgroup_memory_bytes,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
 )
 from .scratch import _reflink_copy, replace_file
@@ -763,6 +764,22 @@ class CompileServerEngine:
             return self._limits_reader()
         return read_host_resource_limits()
 
+    def _peak_child_vmas(self) -> int | None:
+        """Return peak `/proc/<pid>/maps` VMA count across active LSP & build child trees, or None."""
+        pids = self._lsp_pool.active_pids()
+        with self._guard:
+            running_builds = [b for b in self._builds.values() if b.state == "running"]
+        for build in running_builds:
+            proc = build.proc
+            if proc is not None and proc.poll() is None:
+                pids.append(proc.pid)
+        peak: int | None = None
+        for pid in pids:
+            vmas = read_process_tree_max_vmas(pid)
+            if vmas is not None and (peak is None or vmas > peak):
+                peak = vmas
+        return peak
+
     def _current_oom_kills(self) -> int:
         val = self._read_host_limits().cgroup_oom_kills
         return 0 if val is None else val
@@ -814,6 +831,7 @@ class CompileServerEngine:
                 load_1m = None
         limits = self._read_host_limits()
         open_fds = _read_open_fd_count()
+        peak_child_vmas = self._peak_child_vmas()
         return ServerHealth(
             state=state,
             job_id=self.config.job_id,
@@ -850,6 +868,7 @@ class CompileServerEngine:
             pss_gb=pss_gb,
             load_1m=load_1m,
             open_fds=open_fds,
+            peak_child_vmas=peak_child_vmas,
         )
 
     def _emit_metrics_heartbeat(self, *, now: float | None = None) -> None:
@@ -859,6 +878,7 @@ class CompileServerEngine:
             return
         path = Path(metrics_path)
         h = self.health()
+        host_limits = h.host_limits
         row = {
             "ts_utc": utc_now(),
             "uptime_s": round(h.uptime_s, 3),
@@ -873,6 +893,10 @@ class CompileServerEngine:
             "pss_gb": round(h.pss_gb, 3),
             "load_1m": None if h.load_1m is None else round(h.load_1m, 2),
             "open_fds": h.open_fds,
+            "peak_child_vmas": h.peak_child_vmas,
+            "cgroup_pids_current": host_limits.get("cgroup_pids_current"),
+            "cgroup_pids_max": host_limits.get("cgroup_pids_max"),
+            "cgroup_oom_kills": host_limits.get("cgroup_oom_kills"),
             "scratch_free_bytes": h.scratch_free_bytes,
             "lsp_crashes": h.lsp_crashes,
             "lsp_evictions": h.lsp_evictions,

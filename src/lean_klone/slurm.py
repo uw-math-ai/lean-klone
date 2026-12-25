@@ -11,13 +11,37 @@ from typing import Any, Mapping, Sequence
 
 from .config import KloneConfig, ResourceProfile
 from .packs import manifest_pins_are_subset
-from .validation import ValidationError, validate_identifier, validate_version_tag
+from .validation import ValidationError, validate_identifier, validate_slurm_time, validate_version_tag
 
 JOB_KINDS = (
     "compile-server",
     "pack-toolchain",
     "pack-repo",
 )
+
+
+def parse_slurm_time_seconds(time_str: str) -> int:
+    """Parse a validated Slurm `--time` limit (`MM:SS`, `HH:MM:SS`, `D-HH:MM`, `D-HH:MM:SS`) to seconds."""
+    validate_slurm_time(time_str)
+    days = 0
+    rest = time_str
+    has_days = "-" in rest
+    if has_days:
+        day_str, rest = rest.split("-", 1)
+        days = int(day_str)
+    parts = [int(p) for p in rest.split(":")]
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+    elif has_days:
+        hours, minutes = parts
+        seconds = 0
+    else:
+        hours = 0
+        minutes, seconds = parts
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    if total <= 0:
+        raise ValidationError(f"Slurm time limit must be positive, got {time_str!r}")
+    return total
 
 
 def _sbatch_header(
@@ -288,11 +312,13 @@ def render_job_script(
     )
     lines += _env_preamble(config, shell_dir)
     default_max_lsp = 6 if prof.mem_gb >= 96 else (4 if prof.mem_gb >= 48 else 2)
+    walltime_s = parse_slurm_time_seconds(prof.time)
+    default_idle_timeout = 0 if pointer_str is not None else 3600
     inbox_default = str(Path(shell_dir) / "inbox") if shell_dir else "${LEAN_KLONE_DIR:?set LEAN_KLONE_DIR}/shell/inbox"
     lines += [
         f'V="{tag}"',
         f'LAYER_NAME="{layer_expr}"',
-        'JOB_ID="${SLURM_JOB_ID:-local}"',
+        'JOB_ID="${SLURM_JOB_ID:-local}${SLURM_RESTART_COUNT:+-r$SLURM_RESTART_COUNT}"',
         'READY_FILE="$LEAN_KLONE_PROJECT_ROOT/runs/server/${JOB_ID}.ready.json"',
         'rm -f -- "$READY_FILE"',
         'ulimit -s unlimited 2>/dev/null || ulimit -s 65536 2>/dev/null || true',
@@ -333,12 +359,14 @@ def render_job_script(
         'if [[ -d "$TC_PACKS_DIR" ]]; then SERVER_ARGS+=(--toolchain-packs-dir "$TC_PACKS_DIR"); fi',
         'echo "STARTING compile-server host=$(hostname) job=$JOB_ID layer=$LAYER_NAME toolchain=$V socket=$SOCKET_PATH $(date -u +%FT%TZ)"',
         'SRV_PID=""',
+        'SRV_RC=0',
         'trap \'[[ -n "${SRV_PID:-}" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true\' TERM INT',
         '"$LEAN_KLONE_PY" -m lean_klone server run \\',
         '  --work-root "$SERVER_ROOT" \\',
         '  --socket "$SOCKET_PATH" \\',
         '  --ready-file "$READY_FILE" \\',
         '  --job-id "$JOB_ID" \\',
+        f'  --walltime-s "{walltime_s}" \\',
         f'  --mem-gb "{prof.mem_gb}" \\',
         '  --inbox "$INBOX_BIN" \\',
         '  --isolated \\',
@@ -346,13 +374,21 @@ def render_job_script(
         '  --build-slots "${BUILD_SLOTS:-1}" \\',
         f'  --max-lsp-sessions "${{MAX_LSP_SESSIONS:-{default_max_lsp}}}" \\',
         '  --max-open-files "${MAX_OPEN_FILES:-12}" \\',
-        '  --max-lsp-session-mem-pct "${MAX_LSP_SESSION_MEM_PCT:-35}" \\',
+        '  --max-lsp-session-mem-pct "${MAX_LSP_SESSION_MEM_PCT:-20}" \\',
         '  --min-scratch-free-gb "${MIN_SCRATCH_FREE_GB:-1}" \\',
         '  --min-ensure-scratch-free-gb "${MIN_ENSURE_SCRATCH_FREE_GB:-25}" \\',
         '  --max-ensure-mem-pct "${MAX_ENSURE_MEM_PCT:-75}" \\',
-        '  --idle-timeout "${IDLE_TIMEOUT_S:-3600}" 6>&- &',
+        f'  --idle-timeout "${{IDLE_TIMEOUT_S:-{default_idle_timeout}}}" 6>&- &',
         'SRV_PID=$!',
+        'set +e',
         'wait "$SRV_PID"',
+        'SRV_RC=$?',
+        'while kill -0 "$SRV_PID" 2>/dev/null; do',
+        '  wait "$SRV_PID"',
+        '  SRV_RC=$?',
+        'done',
+        'set -e',
+        'exit "$SRV_RC"',
     ]
     return "\n".join(lines) + "\n"
 

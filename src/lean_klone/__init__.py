@@ -87,6 +87,7 @@ from .runtime import (
     Runner,
     read_cgroup_memory_bytes,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
 )
 from .scratch import atomic_publish_file, replace_file
@@ -201,6 +202,7 @@ __all__ = [
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
+    "read_process_tree_max_vmas",
     "read_process_tree_pss_bytes",
     "replace_file",
     "require_compute_node",

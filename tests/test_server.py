@@ -2383,6 +2383,10 @@ while True:
             "pss_gb",
             "load_1m",
             "open_fds",
+            "peak_child_vmas",
+            "cgroup_pids_current",
+            "cgroup_pids_max",
+            "cgroup_oom_kills",
             "scratch_free_bytes",
             "lsp_crashes",
             "lsp_evictions",
@@ -2466,13 +2470,24 @@ while True:
                 metrics_jsonl=metrics_path,
                 metrics_interval_s=30.0,
             )
-            srv = CompileHttpServer(cfg)
+            fake_limits = HostResourceLimits(
+                vm_max_map_count=65530,
+                cgroup_memory_max_bytes=128 * 1024**3,
+                cgroup_oom_kills=2,
+                cgroup_pids_current=37,
+                cgroup_pids_max=4096,
+                open_fds=40,
+                fd_soft_limit=65536,
+            )
+            srv = CompileHttpServer(cfg, limits_reader=lambda: fake_limits)
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
                 cli = CompileServerClient(socket_path=sock)
                 health = cli.health()
                 self.assertIn("open_fds", health)
+                self.assertIn("peak_child_vmas", health)
+                self.assertIsNone(health["peak_child_vmas"])
                 if Path("/proc/self/fd").is_dir():
                     self.assertIsInstance(health["open_fds"], int)
                     self.assertGreater(health["open_fds"], 0)
@@ -2484,10 +2499,22 @@ while True:
                 self.assertEqual(set(first.keys()), expected_keys)
                 self.assertEqual(first["state"], "ready")
                 self.assertEqual(first["mounted_layers"], ["uwc-base"])
+                self.assertIsNone(first["peak_child_vmas"])
+                self.assertEqual(first["cgroup_pids_current"], 37)
+                self.assertEqual(first["cgroup_pids_max"], 4096)
+                self.assertEqual(first["cgroup_oom_kills"], 2)
 
                 # Watchdog tick before metrics_interval_s elapses should not append.
                 srv.engine.run_watchdog_tick()
                 self.assertEqual(len(metrics_path.read_text(encoding="utf-8").splitlines()), 1)
+
+                # Warm an LSP child session, then trigger the next periodic heartbeat.
+                res = cli.ephemeral_check("uwc-base", "theorem ok : True := trivial\n")
+                self.assertTrue(res["ok"])
+                warm_health = cli.health()
+                if Path("/proc/self/maps").is_file():
+                    self.assertIsInstance(warm_health["peak_child_vmas"], int)
+                    self.assertGreater(warm_health["peak_child_vmas"], 0)
 
                 # Once interval elapses, run_watchdog_tick appends a new heartbeat snapshot.
                 srv.engine._last_metrics_mono -= 35.0
@@ -2497,6 +2524,12 @@ while True:
                 second = json.loads(lines_after_tick[1])
                 self.assertEqual(set(second.keys()), expected_keys)
                 self.assertGreaterEqual(second["uptime_s"], first["uptime_s"])
+                self.assertEqual(second["cgroup_pids_current"], 37)
+                self.assertEqual(second["cgroup_pids_max"], 4096)
+                self.assertEqual(second["cgroup_oom_kills"], 2)
+                if Path("/proc/self/maps").is_file():
+                    self.assertIsInstance(second["peak_child_vmas"], int)
+                    self.assertGreater(second["peak_child_vmas"], 0)
             finally:
                 srv.close()
                 t.join(timeout=5.0)
@@ -2511,7 +2544,7 @@ while True:
             # 2. Bounded single-rotation (.1) cap keeps disk usage bounded under repeated ticks.
             rot_path = root / "logs" / "rotated.jsonl"
             rot_backup = root / "logs" / "rotated.jsonl.1"
-            max_bytes = 700
+            max_bytes = 900
             work_root_rot = root / "srv-rot"
             cfg_rot = ServerConfig(
                 work_root=work_root_rot,
