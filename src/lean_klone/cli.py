@@ -230,6 +230,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         build_slots=args.build_slots,
         build_cpus_per_slot=args.build_cpus_per_slot,
         max_lsp_sessions=args.max_lsp_sessions,
+        ephemeral_slots_per_layer=args.ephemeral_slots_per_layer,
         max_open_files=args.max_open_files,
         max_queued_builds=args.max_queued_builds,
         default_build_timeout_s=args.build_timeout,
@@ -392,8 +393,35 @@ def _cmd_work_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_work_check(args: argparse.Namespace) -> int:
-    wc = _make_work_client(args)
-    res = wc.check(args.files, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    ephemeral_layer = args.base_layer or (args.layer if args.stdin else None)
+    if args.stdin or args.base_layer is not None:
+        if not ephemeral_layer:
+            raise ValidationError("--stdin requires --base-layer (or --layer)")
+        if args.stdin:
+            if args.files:
+                raise ValidationError("cannot pass file paths together with --stdin")
+            content = sys.stdin.read()
+            file_name = args.file_name
+        else:
+            if len(args.files) != 1:
+                raise ValidationError("--base-layer ephemeral check expects either --stdin or exactly one local .lean file")
+            src_path = Path(args.files[0])
+            if not src_path.is_file():
+                raise ValidationError(f"file does not exist: {src_path}")
+            content = src_path.read_text(encoding="utf-8")
+            file_name = args.file_name if args.file_name != "Scratch.lean" else src_path.name
+        res = _make_client(args).ephemeral_check(
+            ephemeral_layer,
+            content,
+            toolchain=args.toolchain,
+            file_name=file_name,
+            timeout_s=args.timeout,
+        )
+    else:
+        if not args.files:
+            raise ValidationError("work check requires at least one file (or --base-layer with --stdin)")
+        wc = _make_work_client(args)
+        res = wc.check(args.files, timeout_s=args.timeout, auto_sync=not args.no_sync)
     if args.json:
         _print_json(res)
         return 0 if res.get("ok") else 1
@@ -407,9 +435,41 @@ def _cmd_work_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_work_goal(args: argparse.Namespace) -> int:
-    wc = _make_work_client(args)
-    line, col = parse_line_col(args.pos, args.col)
-    res = wc.goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+    ephemeral_layer = args.base_layer or (args.layer if args.stdin else None)
+    if args.stdin or args.base_layer is not None:
+        if not ephemeral_layer:
+            raise ValidationError("--stdin requires --base-layer (or --layer)")
+        if args.stdin:
+            if args.pos is None:
+                line, col = parse_line_col(args.file, args.col)
+            else:
+                line, col = parse_line_col(args.file, int(args.pos))
+            content = sys.stdin.read()
+            file_name = args.file_name
+        else:
+            if args.pos is None:
+                raise ValidationError("work goal requires FILE LINE:COL (or --stdin LINE:COL)")
+            line, col = parse_line_col(args.pos, args.col)
+            src_path = Path(args.file)
+            if not src_path.is_file():
+                raise ValidationError(f"file does not exist: {src_path}")
+            content = src_path.read_text(encoding="utf-8")
+            file_name = args.file_name if args.file_name != "Scratch.lean" else src_path.name
+        res = _make_client(args).ephemeral_goal(
+            ephemeral_layer,
+            content,
+            line,
+            col,
+            toolchain=args.toolchain,
+            file_name=file_name,
+            timeout_s=args.timeout,
+        )
+    else:
+        if args.pos is None:
+            raise ValidationError("work goal requires FILE LINE:COL (or FILE LINE COL)")
+        wc = _make_work_client(args)
+        line, col = parse_line_col(args.pos, args.col)
+        res = wc.goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
     if args.json:
         _print_json(res)
         return 0
@@ -651,6 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--build-slots", type=int, default=1)
     p_srun.add_argument("--build-cpus-per-slot", type=int)
     p_srun.add_argument("--max-lsp-sessions", type=int, default=2)
+    p_srun.add_argument("--ephemeral-slots-per-layer", type=int, help="Max concurrent ephemeral LSP slots per (base_layer, toolchain) (default: --max-lsp-sessions).")
     p_srun.add_argument("--max-open-files", type=int, default=12)
     p_srun.add_argument("--max-queued-builds", type=int, default=128)
     p_srun.add_argument("--build-timeout", type=float, default=900.0)
@@ -721,18 +782,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_wsync.add_argument("--cancel-active-builds", action="store_true")
     p_wsync.set_defaults(func=_cmd_work_sync)
 
-    p_wchk = work_sub.add_parser("check", help="Auto-sync and run incremental LSP check on one or more `.lean` files.")
+    p_wchk = work_sub.add_parser("check", help="Auto-sync and run incremental LSP check on `.lean` files, or check a standalone snippet against --base-layer.")
     _add_work_args(p_wchk)
-    p_wchk.add_argument("files", nargs="+")
+    p_wchk.add_argument("files", nargs="*")
+    p_wchk.add_argument("--base-layer", help="Stateless single-file check against a warm registered base layer (no workspace sync).")
+    p_wchk.add_argument("--stdin", action="store_true", help="Read Lean file content from stdin (requires --base-layer).")
+    p_wchk.add_argument("--file-name", default="Scratch.lean", help="Virtual filename inside the ephemeral scratch workspace (default: Scratch.lean).")
     p_wchk.add_argument("--no-sync", action="store_true", help="Skip automatic sync before checking.")
     p_wchk.add_argument("--timeout", type=float, default=120.0)
     p_wchk.set_defaults(func=_cmd_work_check)
 
-    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE:COL (or FILE LINE COL).")
+    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE:COL (or --base-layer --stdin LINE:COL).")
     _add_work_args(p_wgoal)
-    p_wgoal.add_argument("file")
-    p_wgoal.add_argument("pos", help="1-indexed LINE:COL or LINE.")
+    p_wgoal.add_argument("file", help="Target `.lean` file (or LINE:COL / LINE when --stdin is set).")
+    p_wgoal.add_argument("pos", nargs="?", help="1-indexed LINE:COL or LINE (or COL when --stdin LINE COL is used).")
     p_wgoal.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
+    p_wgoal.add_argument("--base-layer", help="Stateless single-file goal query against a warm registered base layer (no workspace sync).")
+    p_wgoal.add_argument("--stdin", action="store_true", help="Read Lean file content from stdin (requires --base-layer).")
+    p_wgoal.add_argument("--file-name", default="Scratch.lean", help="Virtual filename inside the ephemeral scratch workspace (default: Scratch.lean).")
     p_wgoal.add_argument("--no-sync", action="store_true", help="Skip automatic sync before querying goal.")
     p_wgoal.add_argument("--timeout", type=float, default=30.0)
     p_wgoal.set_defaults(func=_cmd_work_goal)

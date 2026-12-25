@@ -138,6 +138,7 @@ class ServerConfig:
     build_slots: int = 1
     build_cpus_per_slot: int | None = None
     max_lsp_sessions: int = 2
+    ephemeral_slots_per_layer: int | None = None
     max_open_files: int = 12
     max_queued_builds: int = 128
     max_retained_builds: int = 500
@@ -167,6 +168,8 @@ class ServerConfig:
             raise ValidationError("ServerConfig requires at least one registered base layer")
         validate_positive_int(self.build_slots, "build_slots")
         validate_positive_int(self.max_lsp_sessions, "max_lsp_sessions")
+        if self.ephemeral_slots_per_layer is not None:
+            validate_positive_int(self.ephemeral_slots_per_layer, "ephemeral_slots_per_layer")
         validate_positive_int(self.max_open_files, "max_open_files")
         validate_positive_int(self.max_queued_builds, "max_queued_builds")
         validate_positive_int(self.max_retained_builds, "max_retained_builds")
@@ -281,6 +284,8 @@ class CompileServerEngine:
 
         self._guard = threading.RLock()
         self._ensure_lock = threading.Lock()
+        self._ephemeral_cond = threading.Condition()
+        self._ephemeral_busy_slots: dict[tuple[str, str], set[int]] = {}
         self._workspaces: dict[str, WorkspaceCustodian] = {}
         self._deleting_workspaces: set[str] = set()
         self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
@@ -407,12 +412,13 @@ class CompileServerEngine:
         with self._guard:
             spec = self._layers.get((toolchain, base_layer))
             avail = [l.to_dict() for l in self._layers.values()]
+            avail_names = sorted({l.name for l in self._layers.values()})
         if spec is None:
             raise ApiError(
                 404,
                 "unknown_layer",
                 f"layer ({toolchain}, {base_layer}) is not registered on this server",
-                details={"available": avail},
+                details={"available_layers": avail_names, "available": avail},
             )
         return spec
 
@@ -1887,6 +1893,164 @@ class CompileServerEngine:
                 goals = self._run_lsp_call(rec, "goal", rel, lambda: sess.goal(rel, line, col, timeout=timeout_s))
             rec.touch()
             return goals
+
+    def _resolve_layer_for_ephemeral(self, base_layer: str, toolchain: str | None = None) -> LayerSpec:
+        validate_identifier(base_layer, "base_layer")
+        if toolchain is not None:
+            return self._resolve_layer(toolchain, base_layer)
+        with self._guard:
+            matches = [spec for (_, name), spec in self._layers.items() if name == base_layer]
+            avail = [l.to_dict() for l in self._layers.values()]
+            avail_names = sorted({l.name for l in self._layers.values()})
+        if not matches:
+            raise ApiError(
+                404,
+                "unknown_layer",
+                f"no registered layer named {base_layer!r}",
+                details={"available_layers": avail_names, "available": avail},
+            )
+        if len(matches) > 1:
+            tcs = ", ".join(sorted(m.toolchain for m in matches))
+            raise ApiError(
+                400,
+                "ambiguous_layer",
+                f"layer {base_layer!r} is registered for multiple toolchains ({tcs}); pass toolchain explicitly",
+            )
+        return matches[0]
+
+    def _prepare_ephemeral_file(self, rec: WorkspaceCustodian, file_name: str, content: str) -> str:
+        rel = validate_workspace_relpath(file_name)
+        if not rel.endswith(".lean"):
+            raise ApiError(400, "invalid_request", f"ephemeral file must end with '.lean': {file_name!r}")
+        if rel in PROTECTED_METADATA_FILES or Path(rel).name in PROTECTED_METADATA_FILES:
+            raise ApiError(400, "invalid_request", f"cannot overwrite protected project metadata file: {rel!r}")
+        target = rec.path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        purge_module_artifacts(rec.path, rel)
+        return rel
+
+    def _ephemeral_slot_limit(self) -> int:
+        configured = self.config.ephemeral_slots_per_layer
+        if configured is None:
+            return self.config.max_lsp_sessions
+        return min(self.config.max_lsp_sessions, configured)
+
+    @contextlib.contextmanager
+    def _acquire_ephemeral_slot(self, layer: LayerSpec, *, timeout_s: float) -> Any:
+        """Lease one exclusive ephemeral scratch workspace from the bounded per-layer pool.
+
+        Picks the lowest-numbered idle slot so sequential callers stay on slot 0 (1 warm
+        LSP session), while concurrent callers fan out across up to `K` parallel slots
+        without clobbering each other's virtual files or single-threading on one lock.
+        """
+        key = (layer.toolchain, layer.name)
+        slot_cap = self._ephemeral_slot_limit()
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        slot: int | None = None
+        with self._ephemeral_cond:
+            busy = self._ephemeral_busy_slots.setdefault(key, set())
+            while slot is None:
+                for candidate in range(slot_cap):
+                    if candidate not in busy:
+                        busy.add(candidate)
+                        slot = candidate
+                        break
+                if slot is not None:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ApiError(
+                        503,
+                        "server_overloaded",
+                        f"all {slot_cap} ephemeral slots for layer {layer.name!r} are busy; retry shortly",
+                        retryable=True,
+                    )
+                self._ephemeral_cond.wait(timeout=min(remaining, 0.25))
+        try:
+            tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer.toolchain)
+            ws_id = f"ephemeral-{layer.name}-{tc_slug}-{slot}"
+            rec = self._get_or_create_workspace(ws_id, layer.toolchain, layer.name)
+            yield rec
+        finally:
+            with self._ephemeral_cond:
+                busy = self._ephemeral_busy_slots.get(key)
+                if busy is not None:
+                    busy.discard(slot)
+                self._ephemeral_cond.notify()
+
+    def check_ephemeral(
+        self,
+        base_layer: str,
+        content: str,
+        *,
+        toolchain: str | None = None,
+        file_name: str = "Scratch.lean",
+        timeout_s: float = 120.0,
+        busy_wait_s: float | None = None,
+    ) -> tuple[LayerSpec, LspCheckResult]:
+        """Statelessly check raw Lean file content against a warm base layer without workspace sync."""
+        self._require_not_draining()
+        self._touch_activity()
+        layer = self._resolve_layer_for_ephemeral(base_layer, toolchain)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        deadline = time.monotonic() + max(0.1, timeout_s)
+
+        with self._acquire_ephemeral_slot(layer, timeout_s=timeout_s) as rec:
+            with rec.fs_lock, self._scheduler.acquire_non_build_access(rec.workspace_id, wait_s=eff_wait):
+                rel = self._prepare_ephemeral_file(rec, file_name, content)
+                rem_acquire = max(0.1, deadline - time.monotonic())
+                with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                    rem_call = max(0.1, deadline - time.monotonic())
+                    res = self._run_lsp_call(
+                        rec,
+                        "ephemeral-check",
+                        rel,
+                        lambda: sess.check(rel, content=content, timeout=rem_call, retry_on_crash=True),
+                    )
+                    if res.recovered:
+                        with rec.meta_lock:
+                            rec.lsp_recoveries += 1
+                        with self._guard:
+                            self._lsp_recoveries_total += 1
+                rec.touch()
+                return layer, res
+
+    def query_goal_ephemeral(
+        self,
+        base_layer: str,
+        content: str,
+        line: int,
+        col: int,
+        *,
+        toolchain: str | None = None,
+        file_name: str = "Scratch.lean",
+        timeout_s: float = 30.0,
+        busy_wait_s: float | None = None,
+    ) -> tuple[LayerSpec, list[str]]:
+        """Statelessly query tactic goals at 1-indexed `(line, col)` against a warm base layer."""
+        self._require_not_draining()
+        self._touch_activity()
+        if line < 1 or col < 1:
+            raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
+        layer = self._resolve_layer_for_ephemeral(base_layer, toolchain)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        deadline = time.monotonic() + max(0.1, timeout_s)
+
+        with self._acquire_ephemeral_slot(layer, timeout_s=timeout_s) as rec:
+            with rec.fs_lock, self._scheduler.acquire_non_build_access(rec.workspace_id, wait_s=eff_wait):
+                rel = self._prepare_ephemeral_file(rec, file_name, content)
+                rem_acquire = max(0.1, deadline - time.monotonic())
+                with self._lsp_pool.acquire(rec, timeout_s=rem_acquire) as sess:
+                    rem_call = max(0.1, deadline - time.monotonic())
+                    goals = self._run_lsp_call(
+                        rec,
+                        "ephemeral-goal",
+                        rel,
+                        lambda: sess.goal(rel, line, col, content=content, timeout=rem_call),
+                    )
+                rec.touch()
+                return layer, goals
 
     def _prune_old_builds_locked(self) -> None:
         while len(self._builds) > self.config.max_retained_builds:
