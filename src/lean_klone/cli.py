@@ -230,6 +230,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         build_slots=args.build_slots,
         build_cpus_per_slot=args.build_cpus_per_slot,
         max_lsp_sessions=args.max_lsp_sessions,
+        ephemeral_slots_per_layer=args.ephemeral_slots_per_layer,
         max_open_files=args.max_open_files,
         max_queued_builds=args.max_queued_builds,
         default_build_timeout_s=args.build_timeout,
@@ -710,6 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--build-slots", type=int, default=1)
     p_srun.add_argument("--build-cpus-per-slot", type=int)
     p_srun.add_argument("--max-lsp-sessions", type=int, default=2)
+    p_srun.add_argument("--ephemeral-slots-per-layer", type=int, help="Max concurrent ephemeral LSP slots per (base_layer, toolchain) (default: --max-lsp-sessions).")
     p_srun.add_argument("--max-open-files", type=int, default=12)
     p_srun.add_argument("--max-queued-builds", type=int, default=128)
     p_srun.add_argument("--build-timeout", type=float, default=900.0)

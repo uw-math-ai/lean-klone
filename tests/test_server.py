@@ -50,7 +50,7 @@ FAKE_SERVER_LSP = r"""
 import contextlib
 import importlib.util
 import io
-import json, pathlib, sys
+import json, pathlib, sys, time
 from urllib.parse import unquote, urlparse
 
 log_path = pathlib.Path(sys.argv[1])
@@ -107,7 +107,13 @@ while True:
     elif m == "textDocument/waitForDiagnostics":
         uri = msg["params"]["uri"]
         ver, text = docs[uri]
+        if "SLEEP_250MS" in text:
+            time.sleep(0.25)
         diags = []
+        if "VERIFY_DISK" in text:
+            disk_path = pathlib.Path(unquote(urlparse(uri).path))
+            if not disk_path.is_file() or disk_path.read_text(encoding="utf-8") != text:
+                diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 1, "message": "DISK_CLOBBERED"})
         if "BAD_TERM" in text:
             diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 8}}, "severity": 1, "message": "unknown identifier 'BAD_TERM'"})
         if "WARN_UNUSED" in text:
@@ -1256,13 +1262,68 @@ echo "ISOLATED_BUILD_OK"
                 self.assertEqual((g["line"], g["col"], g["goal_count"]), (1, 10, 1))
                 self.assertEqual(cli.health()["warm_lsp_sessions"], 1)
 
-                # 4. Protected metadata files and non-.lean filenames are rejected cleanly.
+                # 4. Protected metadata files, non-.lean filenames, and unknown layers are rejected cleanly.
                 with self.assertRaises(ClientApiError) as ctx:
                     cli.ephemeral_check("uwc-base", "-- hijack", file_name="lakefile.lean")
                 self.assertEqual(ctx.exception.status, 400)
                 with self.assertRaises(ClientApiError) as ctx2:
                     cli.ephemeral_check("uwc-base", "oops", file_name="notes.txt")
                 self.assertEqual(ctx2.exception.status, 400)
+                with self.assertRaises(ClientApiError) as ctx3:
+                    cli.ephemeral_check("missing-layer", "theorem t : True := trivial\n")
+                self.assertEqual(ctx3.exception.status, 404)
+                self.assertEqual(ctx3.exception.details.get("available_layers"), ["uwc-base"])
+
+                # 5. Concurrent workers hitting the same base layer + default Scratch.lean fan out
+                # across bounded per-layer slots in parallel without clobbering each other's files.
+                results_by_idx: dict[int, dict] = {}
+                errors_by_idx: dict[int, Exception] = {}
+
+                def _worker(idx: int, src: str) -> None:
+                    try:
+                        c = CompileServerClient(socket_path=sock)
+                        results_by_idx[idx] = c.ephemeral_check("uwc-base", src, file_name="Scratch.lean")
+                    except Exception as exc:
+                        errors_by_idx[idx] = exc
+
+                # Two simultaneous 250ms checks must run in parallel across 2 warm slots (< 0.48s)
+                # and preserve exact per-request on-disk content + diagnostics.
+                t0 = time.monotonic()
+                w1 = threading.Thread(target=_worker, args=(0, "-- SLEEP_250MS VERIFY_DISK\ntheorem ok0 : True := trivial\n"))
+                w2 = threading.Thread(target=_worker, args=(1, "-- SLEEP_250MS VERIFY_DISK\ntheorem bad1 : True := BAD_TERM\n"))
+                w1.start()
+                w2.start()
+                w1.join(timeout=10.0)
+                w2.join(timeout=10.0)
+                par_elapsed = time.monotonic() - t0
+                self.assertEqual(errors_by_idx, {})
+                self.assertTrue(results_by_idx[0]["ok"])
+                self.assertEqual(results_by_idx[0]["error_count"], 0)
+                self.assertFalse(results_by_idx[1]["ok"])
+                self.assertEqual(results_by_idx[1]["error_count"], 1)
+                self.assertNotIn("DISK_CLOBBERED", json.dumps(results_by_idx))
+                self.assertEqual(cli.health()["warm_lsp_sessions"], 2)
+                self.assertLess(par_elapsed, 0.48, f"expected parallel execution across 2 slots, took {par_elapsed:.3f}s")
+
+                # Burst of 4 workers over max_lsp_sessions=2 queues cleanly without clobbering.
+                results_by_idx.clear()
+                burst = [
+                    threading.Thread(
+                        target=_worker,
+                        args=(i, f"-- SLEEP_250MS VERIFY_DISK worker={i}\ntheorem t{i} : True := {'BAD_TERM' if i % 2 else 'trivial'}\n"),
+                    )
+                    for i in range(4)
+                ]
+                for th in burst:
+                    th.start()
+                for th in burst:
+                    th.join(timeout=15.0)
+                self.assertEqual(errors_by_idx, {})
+                self.assertEqual(len(results_by_idx), 4)
+                for i in range(4):
+                    self.assertEqual(results_by_idx[i]["ok"], i % 2 == 0)
+                self.assertNotIn("DISK_CLOBBERED", json.dumps(results_by_idx))
+                self.assertLessEqual(cli.health()["warm_lsp_sessions"], 2)
             finally:
                 srv.close()
                 t.join(timeout=5.0)
