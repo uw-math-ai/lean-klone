@@ -16,7 +16,7 @@ import threading
 import time
 import unittest
 
-from lean_klone.cli import main as cli_main
+from lean_klone.cli import build_parser, main as cli_main
 from lean_klone.client import (
     ClientApiError,
     CompileServerClient,
@@ -38,19 +38,20 @@ from lean_klone.custodian import (
     purge_module_artifacts,
 )
 from lean_klone.http_api import CompileHttpServer
-from lean_klone.server import ServerConfig
+from lean_klone.server import CompileServerEngine, ServerConfig
 from lean_klone.store import (
     TrustedBaseLayer,
     find_missing_upstream_imports,
     publish_package_build_artifacts,
 )
+from lean_klone.validation import ValidationError
 from lean_klone.slurm import render_job_script
 
 FAKE_SERVER_LSP = r"""
 import contextlib
 import importlib.util
 import io
-import json, pathlib, sys, time
+import json, os, pathlib, re, sys, time
 from urllib.parse import unquote, urlparse
 
 log_path = pathlib.Path(sys.argv[1])
@@ -83,6 +84,7 @@ while True:
         break
     m = msg.get("method")
     if m == "initialize":
+        log({"op": "init", "lean_num_threads": os.environ.get("LEAN_NUM_THREADS")})
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
     elif m == "shutdown":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
@@ -107,8 +109,9 @@ while True:
     elif m == "textDocument/waitForDiagnostics":
         uri = msg["params"]["uri"]
         ver, text = docs[uri]
-        if "SLEEP_250MS" in text:
-            time.sleep(0.25)
+        sleep_match = re.search(r"SLEEP_(\d+)MS", text)
+        if sleep_match:
+            time.sleep(int(sleep_match.group(1)) / 1000.0)
         diags = []
         if "VERIFY_DISK" in text:
             disk_path = pathlib.Path(unquote(urlparse(uri).path))
@@ -1324,6 +1327,334 @@ echo "ISOLATED_BUILD_OK"
                     self.assertEqual(results_by_idx[i]["ok"], i % 2 == 0)
                 self.assertNotIn("DISK_CLOBBERED", json.dumps(results_by_idx))
                 self.assertLessEqual(cli.health()["warm_lsp_sessions"], 2)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_lsp_threads_per_session_default_override_validation_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+
+            # Validation rejects non-positive caps.
+            for bad_kwargs in (
+                {"lsp_threads_per_session": 0},
+                {"lsp_threads_per_session": -2},
+                {"max_concurrent_checks": 0},
+                {"max_concurrent_checks": -1},
+            ):
+                with self.assertRaises(ValidationError):
+                    ServerConfig(
+                        work_root=root / "bad",
+                        socket_path=root / "bad" / "api.sock",
+                        layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                        toolchains={"v4.36.0": tc_dir},
+                        inbox=fake_inbox,
+                        lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "bad.jsonl")),
+                        **bad_kwargs,
+                    )
+
+            # CLI exposes --lsp-threads-per-session and --max-concurrent-checks on `server run`.
+            parsed = build_parser().parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "cli_srv"),
+                    "--socket",
+                    str(root / "cli_srv" / "api.sock"),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--layer",
+                    f"uwc-base:v4.36.0={layer_dir}",
+                    "--max-lsp-sessions",
+                    "6",
+                    "--lsp-threads-per-session",
+                    "4",
+                    "--max-concurrent-checks",
+                    "3",
+                ]
+            )
+            self.assertEqual(parsed.lsp_threads_per_session, 4)
+            self.assertEqual(parsed.max_concurrent_checks, 3)
+
+            # Pure calculation across large/small slices via patched sched_getaffinity (no subprocess spawn).
+            orig_getaffinity = getattr(os, "sched_getaffinity", None)
+            try:
+                if orig_getaffinity is not None:
+                    os.sched_getaffinity = lambda _pid: set(range(32))  # type: ignore[assignment]
+                cfg_div = ServerConfig(
+                    work_root=root / "srv_div",
+                    socket_path=root / "srv_div" / "api.sock",
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "div.jsonl")),
+                    cpus=tuple(range(32)),
+                    lsp_cpus=24,
+                    build_slots=1,
+                    build_cpus_per_slot=8,
+                    max_lsp_sessions=6,
+                )
+                eng_div = CompileServerEngine(cfg_div)
+                try:
+                    self.assertEqual(len(eng_div.lsp_cpu_slice), 24)
+                    self.assertEqual(eng_div.health().lsp_threads_per_session, 4)
+                finally:
+                    eng_div.shutdown()
+
+                cfg_floor = ServerConfig(
+                    work_root=root / "srv_floor",
+                    socket_path=root / "srv_floor" / "api.sock",
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "floor.jsonl")),
+                    cpus=(0, 1, 2, 3),
+                    lsp_cpus=2,
+                    build_slots=1,
+                    build_cpus_per_slot=2,
+                    max_lsp_sessions=8,
+                )
+                eng_floor = CompileServerEngine(cfg_floor)
+                try:
+                    self.assertEqual(eng_floor.health().lsp_threads_per_session, 1)
+                finally:
+                    eng_floor.shutdown()
+            finally:
+                if orig_getaffinity is not None:
+                    os.sched_getaffinity = orig_getaffinity  # type: ignore[assignment]
+
+            # Live LSP spawn verifies default LEAN_NUM_THREADS and explicit override.
+            for label, override in (("default", None), ("override", 3)):
+                ev_log = root / f"lsp_{label}.jsonl"
+                sock = root / f"srv_{label}" / "api.sock"
+                cfg = ServerConfig(
+                    work_root=root / f"srv_{label}",
+                    socket_path=sock,
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    isolated=True,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(ev_log)),
+                    max_lsp_sessions=2,
+                    lsp_threads_per_session=override,
+                )
+                srv = CompileHttpServer(cfg)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    cli = CompileServerClient(socket_path=sock)
+                    expected = (
+                        override
+                        if override is not None
+                        else max(1, len(srv.engine.lsp_cpu_slice) // cfg.max_lsp_sessions)
+                    )
+                    self.assertEqual(cli.health()["lsp_threads_per_session"], expected)
+                    res = cli.ephemeral_check("uwc-base", "theorem t : True := trivial\n")
+                    self.assertTrue(res["ok"])
+                    events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+                    init_evs = [e for e in events if e.get("op") == "init"]
+                    self.assertTrue(init_evs)
+                    self.assertEqual(init_evs[0]["lean_num_threads"], str(expected))
+                finally:
+                    srv.close()
+                    t.join(timeout=5.0)
+
+    def test_max_concurrent_checks_gate_queue_telemetry_and_timeout_503(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=2,
+                max_concurrent_checks=1,
+            )
+            srv = CompileHttpServer(cfg)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                co = root / "co"
+                (co / "UWCommons").mkdir(parents=True)
+                for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                    (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+                (co / "UWCommons/Slow.lean").write_text("-- SLEEP_450MS\ntheorem s : True := trivial\n", encoding="utf-8")
+                (co / "UWCommons/Fast.lean").write_text("theorem f : True := trivial\n", encoding="utf-8")
+                cli.sync("ws1", co, toolchain="v4.36.0", base_layer="uwc-base")
+                cli.sync("ws2", co, toolchain="v4.36.0", base_layer="uwc-base")
+                # Warm both LSP sessions so wait timings reflect check gate rather than process startup.
+                self.assertTrue(cli.check("ws1", ["UWCommons/Fast.lean"])["ok"])
+                self.assertTrue(cli.check("ws2", ["UWCommons/Fast.lean"])["ok"])
+
+                h_idle = cli.health()
+                self.assertEqual(h_idle["in_flight_checks"], 0)
+                self.assertEqual(h_idle["queued_checks"], 0)
+                self.assertEqual(h_idle["max_concurrent_checks"], 1)
+
+                results: dict[str, dict] = {}
+                errors: dict[str, Exception] = {}
+
+                def _run_slow() -> None:
+                    try:
+                        c = CompileServerClient(socket_path=sock)
+                        results["slow"] = c.check("ws1", ["UWCommons/Slow.lean"], timeout_s=10.0)
+                    except Exception as exc:
+                        errors["slow"] = exc
+
+                def _run_queued() -> None:
+                    try:
+                        c = CompileServerClient(socket_path=sock)
+                        results["queued"] = c.check("ws2", ["UWCommons/Fast.lean"], timeout_s=10.0)
+                    except Exception as exc:
+                        errors["queued"] = exc
+
+                t_slow = threading.Thread(target=_run_slow)
+                t_slow.start()
+                # Wait until slow check holds the sole permit.
+                for _ in range(100):
+                    if cli.health()["in_flight_checks"] == 1:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(cli.health()["in_flight_checks"], 1)
+
+                # Launch a second check that queues behind the first.
+                t_queued = threading.Thread(target=_run_queued)
+                t_queued.start()
+                observed_queued = False
+                for _ in range(100):
+                    st = cli._request("GET", "/v1/status")
+                    if st["in_flight_checks"] == 1 and st["queued_checks"] >= 1:
+                        observed_queued = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(observed_queued, "expected /v1/status to show in_flight_checks=1 and queued_checks>=1")
+
+                # Requests with a short wait timeout must fail with retryable 503 server_overloaded
+                # across workspace check, workspace goal, ephemeral check, and ephemeral goal.
+                with self.assertRaises(ClientApiError) as chk_ov:
+                    cli.check("ws2", ["UWCommons/Fast.lean"], timeout_s=0.04)
+                self.assertEqual(chk_ov.exception.status, 503)
+                self.assertEqual(chk_ov.exception.code, "server_overloaded")
+                self.assertTrue(chk_ov.exception.retryable)
+
+                with self.assertRaises(ClientApiError) as goal_ov:
+                    cli.goal("ws2", "UWCommons/Fast.lean", 1, 1, timeout_s=0.04)
+                self.assertEqual(goal_ov.exception.status, 503)
+                self.assertEqual(goal_ov.exception.code, "server_overloaded")
+                self.assertTrue(goal_ov.exception.retryable)
+
+                with self.assertRaises(ClientApiError) as eph_chk_ov:
+                    cli.ephemeral_check("uwc-base", "theorem e : True := trivial\n", timeout_s=0.04)
+                self.assertEqual(eph_chk_ov.exception.status, 503)
+                self.assertEqual(eph_chk_ov.exception.code, "server_overloaded")
+                self.assertTrue(eph_chk_ov.exception.retryable)
+
+                with self.assertRaises(ClientApiError) as eph_goal_ov:
+                    cli.ephemeral_goal("uwc-base", "theorem e : True := trivial\n", 1, 1, timeout_s=0.04)
+                self.assertEqual(eph_goal_ov.exception.status, 503)
+                self.assertEqual(eph_goal_ov.exception.code, "server_overloaded")
+                self.assertTrue(eph_goal_ov.exception.retryable)
+
+                t_slow.join(timeout=10.0)
+                t_queued.join(timeout=10.0)
+                self.assertEqual(errors, {})
+                self.assertTrue(results["slow"]["ok"])
+                self.assertTrue(results["queued"]["ok"])
+
+                h_after = cli.health()
+                self.assertEqual(h_after["in_flight_checks"], 0)
+                self.assertEqual(h_after["queued_checks"], 0)
+            finally:
+                srv.close()
+                t.join(timeout=5.0)
+
+    def test_health_and_status_telemetry_and_unknown_layer_available_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc1, z_layer = _make_fake_layer(root, name="zeta-base", toolchain="v4.36.0")
+            _, a_layer = _make_fake_layer(root, name="alpha-base", toolchain="v4.36.0")
+            tc2, a_layer_tc2 = _make_fake_layer(root, name="alpha-base", toolchain="v4.37.0")
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            sock = root / "srv" / "api.sock"
+
+            fake_mem_bytes = 1234567890  # ~1.150 GiB
+            cfg = ServerConfig(
+                work_root=root / "srv",
+                socket_path=sock,
+                layers=(
+                    TrustedBaseLayer(name="zeta-base", toolchain="v4.36.0", path=z_layer),
+                    TrustedBaseLayer(name="alpha-base", toolchain="v4.36.0", path=a_layer),
+                    TrustedBaseLayer(name="alpha-base", toolchain="v4.37.0", path=a_layer_tc2),
+                ),
+                toolchains={"v4.36.0": tc1, "v4.37.0": tc2},
+                inbox=fake_inbox,
+                isolated=True,
+                lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp.jsonl")),
+                cpus=(0, 1),
+                max_lsp_sessions=3,
+                max_concurrent_checks=2,
+                lsp_threads_per_session=2,
+            )
+            srv = CompileHttpServer(cfg, memory_reader=lambda: fake_mem_bytes)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cli = CompileServerClient(socket_path=sock)
+                health = cli.health()
+                status = cli._request("GET", "/v1/status")
+
+                # /v1/status returns the exact same schema & values as /v1/health.
+                self.assertEqual(set(status.keys()), set(health.keys()))
+                for key in health:
+                    if key in ("uptime_s", "walltime_remaining_s", "load_1m", "scratch_free_bytes", "host_limits"):
+                        continue
+                    self.assertEqual(status[key], health[key], f"mismatch on key {key!r}")
+
+                self.assertEqual(health["mounted_layers"], ["alpha-base", "zeta-base"])
+                self.assertEqual(health["in_flight_checks"], 0)
+                self.assertEqual(health["queued_checks"], 0)
+                self.assertEqual(health["max_concurrent_checks"], 2)
+                self.assertEqual(health["lsp_threads_per_session"], 2)
+                self.assertEqual(health["pss_gb"], round(fake_mem_bytes / (1024**3), 3))
+                if hasattr(os, "getloadavg"):
+                    self.assertIsInstance(health["load_1m"], float)
+                    self.assertGreaterEqual(health["load_1m"], 0.0)
+                else:
+                    self.assertIsNone(health["load_1m"])
+
+                # Both sync and ephemeral 404 unknown_layer responses include sorted unique available_layers.
+                co = root / "co"
+                co.mkdir()
+                (co / "A.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+                with self.assertRaises(ClientApiError) as sync_404:
+                    cli.sync("ws-bad", co, toolchain="v4.36.0", base_layer="nonexistent")
+                self.assertEqual(sync_404.exception.status, 404)
+                self.assertEqual(sync_404.exception.code, "unknown_layer")
+                self.assertEqual(sync_404.exception.details.get("available_layers"), ["alpha-base", "zeta-base"])
+
+                with self.assertRaises(ClientApiError) as eph_404:
+                    cli.ephemeral_check("nonexistent", "theorem a : True := trivial\n")
+                self.assertEqual(eph_404.exception.status, 404)
+                self.assertEqual(eph_404.exception.code, "unknown_layer")
+                self.assertEqual(eph_404.exception.details.get("available_layers"), ["alpha-base", "zeta-base"])
             finally:
                 srv.close()
                 t.join(timeout=5.0)

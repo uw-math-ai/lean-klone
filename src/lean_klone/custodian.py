@@ -215,6 +215,13 @@ class ServerHealth:
     lsp_memory_recycles: int = 0
     worker_oom_kills: int = 0
     host_limits: Mapping[str, Any] = field(default_factory=dict)
+    mounted_layers: tuple[str, ...] = ()
+    in_flight_checks: int = 0
+    queued_checks: int = 0
+    max_concurrent_checks: int = 0
+    lsp_threads_per_session: int = 1
+    pss_gb: float = 0.0
+    load_1m: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -246,6 +253,13 @@ class ServerHealth:
             "lsp_memory_recycles": self.lsp_memory_recycles,
             "worker_oom_kills": self.worker_oom_kills,
             "host_limits": dict(self.host_limits),
+            "mounted_layers": list(self.mounted_layers),
+            "in_flight_checks": self.in_flight_checks,
+            "queued_checks": self.queued_checks,
+            "max_concurrent_checks": self.max_concurrent_checks,
+            "lsp_threads_per_session": self.lsp_threads_per_session,
+            "pss_gb": round(self.pss_gb, 3),
+            "load_1m": None if self.load_1m is None else round(self.load_1m, 2),
         }
 
 
@@ -743,6 +757,52 @@ class _BuildScheduler:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+
+
+class _CheckGate:
+    """Thread-safe concurrency gate for LSP check/goal requests with live queue counts."""
+
+    def __init__(self, max_concurrent: int) -> None:
+        validate_positive_int(max_concurrent, "max_concurrent_checks")
+        self.max_concurrent = max_concurrent
+        self._cond = threading.Condition()
+        self._in_flight = 0
+        self._queued = 0
+
+    def stats(self) -> tuple[int, int, int]:
+        with self._cond:
+            return self._in_flight, self._queued, self.max_concurrent
+
+    @contextlib.contextmanager
+    def acquire(self, *, deadline: float) -> Any:
+        with self._cond:
+            if self._in_flight >= self.max_concurrent:
+                self._queued += 1
+                try:
+                    while self._in_flight >= self.max_concurrent:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ApiError(
+                                503,
+                                "server_overloaded",
+                                f"all {self.max_concurrent} concurrent check slots are busy; retry shortly",
+                                retryable=True,
+                                details={
+                                    "in_flight_checks": self._in_flight,
+                                    "queued_checks": max(0, self._queued - 1),
+                                    "max_concurrent_checks": self.max_concurrent,
+                                },
+                            )
+                        self._cond.wait(timeout=remaining)
+                finally:
+                    self._queued -= 1
+            self._in_flight += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._in_flight -= 1
+                self._cond.notify()
 
 
 class _LspPool:

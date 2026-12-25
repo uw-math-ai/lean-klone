@@ -230,6 +230,8 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         build_slots=args.build_slots,
         build_cpus_per_slot=args.build_cpus_per_slot,
         max_lsp_sessions=args.max_lsp_sessions,
+        lsp_threads_per_session=args.lsp_threads_per_session,
+        max_concurrent_checks=args.max_concurrent_checks,
         ephemeral_slots_per_layer=args.ephemeral_slots_per_layer,
         max_open_files=args.max_open_files,
         max_queued_builds=args.max_queued_builds,
@@ -711,6 +713,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_srun.add_argument("--build-slots", type=int, default=1)
     p_srun.add_argument("--build-cpus-per-slot", type=int)
     p_srun.add_argument("--max-lsp-sessions", type=int, default=2)
+    p_srun.add_argument(
+        "--lsp-threads-per-session",
+        type=int,
+        help="Per-LSP-session LEAN_NUM_THREADS cap (default: max(1, len(lsp_cpus) // max_lsp_sessions)).",
+    )
+    p_srun.add_argument(
+        "--max-concurrent-checks",
+        type=int,
+        help="Max concurrent check/goal requests allowed in flight (default: --max-lsp-sessions).",
+    )
     p_srun.add_argument("--ephemeral-slots-per-layer", type=int, help="Max concurrent ephemeral LSP slots per (base_layer, toolchain) (default: --max-lsp-sessions).")
     p_srun.add_argument("--max-open-files", type=int, default=12)
     p_srun.add_argument("--max-queued-builds", type=int, default=128)
