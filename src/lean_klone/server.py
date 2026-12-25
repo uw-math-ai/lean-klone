@@ -168,11 +168,11 @@ def render_axioms_driver(module: str, declarations: Sequence[str]) -> str:
         "  ]\n"
         "  for decl in targets do\n"
         "    if env.contains decl then\n"
-        "      let (axioms, _) ← (Lean.collectAxioms decl).toIO coreCtx coreState\n"
+        "      let (axioms, _) ← ((Lean.collectAxioms decl : CoreM (Array Name))).toIO coreCtx coreState\n"
         "      let obj := Json.mkObj [\n"
         '        ("name", Json.str decl.toString),\n'
         '        ("found", Json.bool true),\n'
-        '        ("axioms", Json.arr (axioms.map (fun n => Json.str n.toString)))\n'
+        '        ("axioms", Json.arr (Array.map (fun n => Json.str n.toString) axioms))\n'
         "      ]\n"
         f'      IO.println ({json.dumps(_AXIOMS_JSON_PREFIX)} ++ obj.compress)\n'
         "    else\n"
