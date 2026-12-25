@@ -98,7 +98,8 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
 
         def _record_trace() -> None:
             if engine.trace_enabled and not (
-                method == "GET" and (parts == ["v1", "health"] or (len(parts) == 3 and parts[:2] == ["v1", "builds"]))
+                method == "GET"
+                and (parts in (["v1", "health"], ["v1", "status"]) or (len(parts) == 3 and parts[:2] == ["v1", "builds"]))
             ):
                 engine.record_http_trace(
                     method=method,
@@ -123,7 +124,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(status, payload)
 
         try:
-            if method == "GET" and parts == ["v1", "health"]:
+            if method == "GET" and parts in (["v1", "health"], ["v1", "status"]):
                 _reply(200, engine.health().to_dict())
                 return
             if method == "GET" and parts == ["v1", "layers"]:
