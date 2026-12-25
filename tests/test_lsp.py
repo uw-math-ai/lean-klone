@@ -421,6 +421,98 @@ while True:
             self.assertTrue(lines[1].endswith(" lake serve"), lines[1])
             self.assertNotIn("--old", lines[1])
 
+    def test_file_progress_fatal_error_forces_reopen_and_timeout_sends_cancel(self) -> None:
+        watchdog_lsp = r"""
+import json, pathlib, sys, time
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+first_fatal = True
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "$/cancelRequest":
+        log({"op": "cancel", "id": msg["params"]["id"]})
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = (td["version"], td["text"])
+        log({"op": "open", "uri": td["uri"]})
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "HANG" in text:
+            # Wait without replying so client times out and sends $/cancelRequest.
+            continue
+        if first_fatal:
+            first_fatal = False
+            # Emit Lean Watchdog fatalError (kind == 2) without English setup-file text.
+            send({"jsonrpc": "2.0", "method": "$/lean/fileProgress", "params": {"textDocument": {"uri": uri, "version": ver}, "processing": [{"kind": 2}]}})
+            send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 1, "message": "opaque worker abort"}]}})
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+            send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            (proj / "A.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+            (proj / "Hang.lean").write_text("-- HANG\n", encoding="utf-8")
+            ev_log = root / "events.jsonl"
+            srv = root / "watchdog_lsp.py"
+            srv.write_text(watchdog_lsp, encoding="utf-8")
+
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(ev_log)]) as sess:
+                # 1. Watchdog $/lean/fileProgress kind==2 marks URI for reopen on next check.
+                r1 = sess.check("A.lean", timeout=5.0)
+                self.assertFalse(r1.ok)
+                r2 = sess.check("A.lean", timeout=5.0)
+                self.assertTrue(r2.ok)
+
+                # 2. Timeout sends $/cancelRequest before closing.
+                with self.assertRaises(TimeoutError):
+                    sess.check("Hang.lean", timeout=0.15, retry_on_crash=False)
+
+            events = [json.loads(ln) for ln in ev_log.read_text(encoding="utf-8").splitlines()]
+            a_ops = [e["op"] for e in events if e.get("uri", "").endswith("/A.lean")]
+            self.assertEqual(a_ops, ["open", "close", "open"])
+            self.assertTrue(any(e["op"] == "cancel" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()
