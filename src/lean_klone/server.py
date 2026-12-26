@@ -120,6 +120,7 @@ class ServerConfig:
     min_ensure_scratch_free_bytes: int = 0
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
+    promoted_layers_export_dir: Path | None = None
 
     def __post_init__(self) -> None:
         validate_layer_config(self.layers, self.lazy_layers, self.toolchains)
@@ -325,9 +326,25 @@ class CompileServerEngine:
         )
 
     def promote_workspace_layer(
-        self, workspace_id: str, *, name: str | None = None, busy_wait_s: float | None = None
+        self,
+        workspace_id: str,
+        *,
+        name: str | None = None,
+        busy_wait_s: float | None = None,
+        export: bool = False,
     ) -> dict[str, Any]:
-        return self._layer_manager.promote_workspace_layer(workspace_id, name=name, busy_wait_s=busy_wait_s)
+        return self._layer_manager.promote_workspace_layer(
+            workspace_id, name=name, busy_wait_s=busy_wait_s, export=export
+        )
+
+    def export_promoted_layer(
+        self,
+        layer_name: str,
+        *,
+        toolchain: str | None = None,
+        export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        return self._layer_manager.export_promoted_layer(layer_name, toolchain=toolchain, export_dir=export_dir)
 
     # -- Workspace sync & analysis facade (delegated to WorkspaceSyncService) --
 

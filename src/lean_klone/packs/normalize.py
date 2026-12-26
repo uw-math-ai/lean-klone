@@ -268,10 +268,25 @@ def normalize_pack_tree(
     )
 
 
-def _add_tree_sorted(tf: tarfile.TarFile, src_dir: Path, arc_prefix: str | None) -> int:
+def _deterministic_tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    return info
+
+
+def _add_tree_sorted(
+    tf: tarfile.TarFile,
+    src_dir: Path,
+    arc_prefix: str | None,
+    *,
+    deterministic: bool = False,
+) -> int:
+    tar_filter = _deterministic_tar_filter if deterministic else None
     count = 0
     if arc_prefix:
-        tf.add(src_dir, arcname=arc_prefix, recursive=False)
+        tf.add(src_dir, arcname=arc_prefix, recursive=False, filter=tar_filter)
         count += 1
     for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
         dirnames.sort()
@@ -282,18 +297,24 @@ def _add_tree_sorted(tf: tarfile.TarFile, src_dir: Path, arc_prefix: str | None)
             p = cur / name
             rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
             arc = f"{arc_prefix}/{rel}" if arc_prefix else rel
-            tf.add(p, arcname=arc, recursive=False)
+            tf.add(p, arcname=arc, recursive=False, filter=tar_filter)
             count += 1
         for name in filenames:
             p = cur / name
             rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
             arc = f"{arc_prefix}/{rel}" if arc_prefix else rel
-            tf.add(p, arcname=arc, recursive=False)
+            tf.add(p, arcname=arc, recursive=False, filter=tar_filter)
             count += 1
     return count
 
 
-def _create_tar_archive(src_dir: Path, dst_tar: Path, *, arc_prefix: str | None) -> int:
+def _create_tar_archive(
+    src_dir: Path,
+    dst_tar: Path,
+    *,
+    arc_prefix: str | None,
+    deterministic: bool = False,
+) -> int:
     lower_name = dst_tar.name.lower()
     if lower_name.endswith((".tar.zst", ".tzst")):
         zstd_bin = shutil.which("zstd")
@@ -308,7 +329,7 @@ def _create_tar_archive(src_dir: Path, dst_tar: Path, *, arc_prefix: str | None)
         try:
             assert proc.stdin is not None
             with tarfile.open(fileobj=proc.stdin, mode="w|") as tf:
-                count = _add_tree_sorted(tf, src_dir, arc_prefix)
+                count = _add_tree_sorted(tf, src_dir, arc_prefix, deterministic=deterministic)
             proc.stdin.close()
             zstd_err = proc.stderr.read() if proc.stderr is not None else b""
             if proc.stderr is not None:
@@ -342,7 +363,7 @@ def _create_tar_archive(src_dir: Path, dst_tar: Path, *, arc_prefix: str | None)
         raise ValidationError(f"unsupported archive format: {dst_tar.name!r}")
 
     with tarfile.open(dst_tar, mode) as tf:
-        return _add_tree_sorted(tf, src_dir, arc_prefix)
+        return _add_tree_sorted(tf, src_dir, arc_prefix, deterministic=deterministic)
 
 
 def _load_receipt_with_kind(ok_file: Path) -> tuple[ArchiveReceipt, Literal["pack", "base-layer"]]:

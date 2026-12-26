@@ -163,6 +163,15 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_layers(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
         return 200, {"ok": True, "layers": ctx.engine.layers()}
 
+    def _handle_layer_export(
+        self, ctx: _RequestContext, layer_name: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+        req_dir = Path(str(body["export_dir"])) if body.get("export_dir") is not None else None
+        exported = ctx.engine.export_promoted_layer(layer_name, toolchain=req_tc, export_dir=req_dir)
+        ctx.trace_meta = {"layer": layer_name, "toolchain": exported.get("toolchain")}
+        return 200, exported
+
     def _handle_list_workspaces(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
         return 200, {"ok": True, "workspaces": [w.to_dict() for w in ctx.engine.list_workspaces()]}
 
@@ -313,8 +322,11 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_workspace_promote_layer(
         self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
     ) -> tuple[int, Mapping[str, Any]]:
-        promoted = ctx.engine.promote_workspace_layer(ws_id, name=body.get("name"), busy_wait_s=body.get("busy_wait_s"))
-        ctx.trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
+        export = bool(body.get("export", False))
+        promoted = ctx.engine.promote_workspace_layer(
+            ws_id, name=body.get("name"), busy_wait_s=body.get("busy_wait_s"), export=export
+        )
+        ctx.trace_meta = {"layer": (promoted.get("layer") or {}).get("name"), "export": export}
         return 201, promoted
 
     def _handle_workspace_materialize(
@@ -445,6 +457,8 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             static_handler = self._STATIC_ROUTES.get((method, tuple(parts)))
             if static_handler is not None:
                 status, payload = static_handler(self, ctx)
+            elif method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "layers"] and parts[3] == "export":
+                status, payload = self._handle_layer_export(ctx, parts[2], self._read_json_body())
             elif method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "workspaces"] and parts[3] in self._WORKSPACE_POST_ROUTES:
                 status, payload = self._WORKSPACE_POST_ROUTES[parts[3]](self, ctx, parts[2], self._read_json_body())
             elif method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "workspaces"]:

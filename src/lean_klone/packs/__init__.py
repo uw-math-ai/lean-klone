@@ -16,6 +16,15 @@ from .compose import (
     module_to_local_lean_path,
     project_source_roots,
 )
+from .export import (
+    PromotedLayerExportReceipt,
+    PromotedLayerReceipt,
+    copy_tree_skipping_symlinks,
+    discover_exported_promoted_layers,
+    export_promoted_layer_archive,
+    read_promoted_layer_receipt,
+    scan_promoted_layer_exports,
+)
 from .models import (
     ArchiveReceipt,
     ArchiveVerificationReport,
@@ -69,6 +78,8 @@ __all__ = [
     "PackReceipt",
     "PackVerificationReport",
     "PackagePin",
+    "PromotedLayerExportReceipt",
+    "PromotedLayerReceipt",
     "RepoPackVerifier",
     "RepoPin",
     "SourceMirrorTree",
@@ -76,6 +87,9 @@ __all__ = [
     "TraceNormalizePolicy",
     "check_layer_compatibility",
     "compose_layered_workspace",
+    "copy_tree_skipping_symlinks",
+    "discover_exported_promoted_layers",
+    "export_promoted_layer_archive",
     "extract_archive_portable",
     "find_non_relocatable_traces",
     "lean_file_to_module",
@@ -90,6 +104,8 @@ __all__ = [
     "project_source_roots",
     "read_manifest_package_pins",
     "read_pack_receipt",
+    "read_promoted_layer_receipt",
+    "scan_promoted_layer_exports",
     "verify_base_layer_tar",
     "verify_pack_tar",
     "write_receipt",
