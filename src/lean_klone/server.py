@@ -61,7 +61,7 @@ from .store import (
     sha256_bytes,
     utc_now,
 )
-from .validation import ValidationError, validate_build_target, validate_positive_int
+from .validation import ValidationError, validate_build_target, validate_non_negative_int, validate_positive_int
 from .workspace_sync import MAX_SYNC_AUTO_MATERIALIZE_FILES, WorkspaceSyncService
 
 DEFAULT_ALLOWED_UPSTREAM_HOSTS = ("github.com", "raw.githubusercontent.com")
@@ -106,6 +106,12 @@ class ServerConfig:
     idle_timeout_s: float = 0.0
     workspace_ttl_s: float = 1800.0
     lsp_idle_ttl_s: float = 0.0
+    file_idle_ttl_s: float = 0.0
+    lsp_max_memory_mb: int | None = None
+    lsp_max_heartbeats: int | None = None
+    lsp_dependency_build_mode: str | None = None
+    max_pending_checks_per_workspace: int | None = None
+    ephemeral_cache_size: int = 256
     lsp_init_timeout_s: float = 180.0
     watchdog_interval_s: float = 2.0
     auto_materialize_imports: bool = False
@@ -130,10 +136,19 @@ class ServerConfig:
         for opt_name in (
             "lsp_threads_per_session", "max_concurrent_checks", "ephemeral_slots_per_layer",
             "max_lazy_layers", "mem_gb", "walltime_s", "lsp_cpus", "build_cpus_per_slot",
+            "lsp_max_memory_mb", "lsp_max_heartbeats", "max_pending_checks_per_workspace",
         ):
             val = getattr(self, opt_name)
             if val is not None:
                 validate_positive_int(val, opt_name)
+        if self.lsp_dependency_build_mode is not None and (
+            not isinstance(self.lsp_dependency_build_mode, str)
+            or self.lsp_dependency_build_mode not in ("always", "once", "never")
+        ):
+            raise ValidationError(
+                f"lsp_dependency_build_mode must be one of ['always', 'never', 'once'], got {self.lsp_dependency_build_mode!r}"
+            )
+        validate_non_negative_int(self.ephemeral_cache_size, "ephemeral_cache_size")
         if not (1 <= self.memory_soft_limit_pct <= 99):
             raise ValidationError("memory_soft_limit_pct must be between 1 and 99")
         if not (1 <= self.max_lsp_session_mem_pct <= 99):
@@ -144,6 +159,7 @@ class ServerConfig:
             raise ValidationError("min_scratch_free_bytes must be non-negative")
         if (
             self.idle_timeout_s < 0 or self.workspace_ttl_s < 0 or self.lsp_idle_ttl_s < 0
+            or self.file_idle_ttl_s < 0
             or self.default_busy_wait_s < 0 or self.default_build_timeout_s <= 0 or self.materialize_timeout_s <= 0
         ):
             raise ValidationError("server timeouts must be non-negative (build/materialize timeouts > 0)")
@@ -216,6 +232,8 @@ class CompileServerEngine:
         self._worker_oom_kills_total = 0
 
         self._guard = threading.RLock()
+        self._ws_pending_lock = threading.Lock()
+        self._ws_pending_checks: dict[str, int] = {}
         self._workspaces: dict[str, WorkspaceCustodian] = {}
         self._deleting_workspaces: set[str] = set()
         self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
@@ -382,6 +400,9 @@ class CompileServerEngine:
 
     # -- Ephemeral runner facade (delegated to EphemeralRunner) --
 
+    def invalidate_ephemeral_cache_for_layer(self, key: tuple[str, str]) -> None:
+        self._ephemeral.invalidate_cache_for_layer(key)
+
     def check_ephemeral(
         self, base_layer: str, content: str, *, toolchain: str | None = None,
         file_name: str = "Scratch.lean", timeout_s: float = 120.0,
@@ -393,10 +414,10 @@ class CompileServerEngine:
         )
 
     def query_goal_ephemeral(
-        self, base_layer: str, content: str, line: int, col: int, *, toolchain: str | None = None,
+        self, base_layer: str, content: str, line: int, col: int | None = None, *, toolchain: str | None = None,
         file_name: str = "Scratch.lean", timeout_s: float = 30.0,
         busy_wait_s: float | None = None, cancel_check: Callable[[], bool] | None = None,
-    ) -> tuple[LayerSpec, list[str]]:
+    ) -> tuple[LayerSpec, list[str] | dict[str, list[str]]]:
         return self._ephemeral.query_goal_ephemeral(
             base_layer, content, line, col, toolchain=toolchain, file_name=file_name,
             timeout_s=timeout_s, busy_wait_s=busy_wait_s, cancel_check=cancel_check,
@@ -406,6 +427,11 @@ class CompileServerEngine:
 
     def _spawn_lsp_session(self, rec: WorkspaceCustodian) -> LeanLspSession:
         lean_home = self.get_toolchain_path(rec.layer.toolchain)
+        dep_build_mode = (
+            "never"
+            if rec.workspace_id.startswith("ephemeral-")
+            else self.config.lsp_dependency_build_mode
+        )
         return LeanLspSession(
             rec.path,
             inbox=None if self.config.lsp_server_argv else self.config.inbox,
@@ -417,6 +443,9 @@ class CompileServerEngine:
             lean_num_threads=self._lsp_threads_per_session,
             cpus=self.lsp_cpu_slice,
             max_open_files=self.config.max_open_files,
+            max_memory_mb=self.config.lsp_max_memory_mb,
+            max_heartbeats=self.config.lsp_max_heartbeats,
+            dependency_build_mode=dep_build_mode,
         )
 
     def _current_memory_bytes(self) -> int:
@@ -553,21 +582,53 @@ class CompileServerEngine:
             ) from exc
 
     @contextlib.contextmanager
+    def _acquire_workspace_check_mailbox(self, workspace_id: str) -> Any:
+        cap = self.config.max_pending_checks_per_workspace
+        if cap is None:
+            yield
+            return
+        with self._ws_pending_lock:
+            cur = self._ws_pending_checks.get(workspace_id, 0)
+            if cur >= cap:
+                raise ApiError(
+                    503,
+                    "server_overloaded",
+                    f"workspace {workspace_id!r} already has {cur} pending check/goal requests (limit {cap}); retry shortly",
+                    retryable=True,
+                    details={
+                        "workspace_id": workspace_id,
+                        "pending_checks": cur,
+                        "max_pending_checks_per_workspace": cap,
+                    },
+                )
+            self._ws_pending_checks[workspace_id] = cur + 1
+        try:
+            yield
+        finally:
+            with self._ws_pending_lock:
+                rem = self._ws_pending_checks.get(workspace_id, 0) - 1
+                if rem <= 0:
+                    self._ws_pending_checks.pop(workspace_id, None)
+                else:
+                    self._ws_pending_checks[workspace_id] = rem
+
+    @contextlib.contextmanager
     def _acquire_workspace_lsp(
         self, workspace_id: str, rel_files: Sequence[str], *, timeout_s: float, busy_wait_s: float | None
     ) -> Any:
         rec = self._require_workspace(workspace_id)
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
-        with self._check_gate.acquire(deadline=deadline):
-            with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
-                for rel in rel_files:
-                    if not (rec.path / rel).is_file():
-                        raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
-                self._workspace_sync.auto_materialize_for_files(rec, rel_files)
-                with self._lsp_pool.acquire(rec, timeout_s=max(0.1, deadline - time.monotonic())) as sess:
-                    yield rec, sess, deadline
-                rec.touch()
+        with self._acquire_workspace_check_mailbox(workspace_id):
+            with self._check_gate.acquire(deadline=deadline):
+                with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+                    for rel in rel_files:
+                        if not (rec.path / rel).is_file():
+                            raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
+                    self._workspace_sync.auto_materialize_for_files(rec, rel_files)
+                    with self._lsp_pool.acquire(rec, timeout_s=max(0.1, deadline - time.monotonic())) as sess:
+                        yield rec, sess, deadline
+                    rec.touch()
 
     def check_files(
         self, workspace_id: str, files: Sequence[str], *, timeout_s: float = 120.0,
@@ -592,16 +653,23 @@ class CompileServerEngine:
         return results
 
     def query_goal(
-        self, workspace_id: str, file_path: str, line: int, col: int, *, timeout_s: float = 30.0,
+        self, workspace_id: str, file_path: str, line: int, col: int | None = None, *, timeout_s: float = 30.0,
         busy_wait_s: float | None = None, cancel_check: Callable[[], bool] | None = None,
-    ) -> list[str]:
+    ) -> list[str] | dict[str, list[str]]:
         self._require_not_draining()
         self._touch_activity()
         rel = validate_workspace_relpath(file_path)
-        if line < 1 or col < 1:
+        if col is None:
+            if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+                raise ApiError(400, "invalid_request", f"line must be >= 1, got {line}")
+        elif isinstance(line, bool) or isinstance(col, bool) or not isinstance(line, int) or not isinstance(col, int) or line < 1 or col < 1:
             raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
         with self._acquire_workspace_lsp(workspace_id, (rel,), timeout_s=timeout_s, busy_wait_s=busy_wait_s) as (rec, sess, deadline):
             rem_call = max(0.1, deadline - time.monotonic())
+            if col is None:
+                return self._run_lsp_call(
+                    rec, "goal", rel, lambda: sess.goal_for_line(rel, line, timeout=rem_call, cancel_check=cancel_check)
+                )
             return self._run_lsp_call(
                 rec, "goal", rel, lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check)
             )
@@ -923,6 +991,8 @@ class CompileServerEngine:
         now = time.monotonic()
         if self.config.lsp_idle_ttl_s > 0:
             self._lsp_pool.evict_idle_older_than(self.config.lsp_idle_ttl_s, now=now)
+        if self.config.file_idle_ttl_s > 0:
+            self._lsp_pool.close_idle_files_older_than(self.config.file_idle_ttl_s, now=now)
 
         if self.config.workspace_ttl_s > 0:
             running_map, queued_map = self._scheduler.workspace_counts()

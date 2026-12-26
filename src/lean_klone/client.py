@@ -571,22 +571,23 @@ class CompileServerClient:
         base_layer: str,
         content: str,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         toolchain: str | None = None,
         file_name: str = "Scratch.lean",
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
     ) -> dict[str, Any]:
-        """Statelessly query tactic goals at 1-indexed `(line, col)` against a warm base layer."""
+        """Statelessly query tactic goals at 1-indexed `(line, col)` or line-only against a warm base layer."""
         payload: dict[str, Any] = {
             "base_layer": base_layer,
             "content": content,
             "line": line,
-            "col": col,
             "file": file_name,
             "timeout_s": timeout_s,
         }
+        if col is not None:
+            payload["col"] = col
         if toolchain is not None:
             payload["toolchain"] = toolchain
         if busy_wait_s is not None:
@@ -690,12 +691,14 @@ class CompileServerClient:
         workspace_id: str,
         file_path: str,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        payload: dict[str, Any] = {"file": file_path, "line": line, "timeout_s": timeout_s}
+        if col is not None:
+            payload["col"] = col
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
         return self._request(
@@ -780,6 +783,7 @@ from .work_client import (  # noqa: E402, F401
     derive_workspace_id,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_build_target,
     resolve_connection_args,

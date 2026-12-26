@@ -252,6 +252,19 @@ def parse_line_col(pos: str, col: int | None = None) -> tuple[int, int]:
     return line_num, col_num
 
 
+def parse_line_or_line_col(pos: str, col: int | None = None) -> tuple[int, int | None]:
+    """Parse `LINE:COL`, `LINE COL`, or `LINE` alone (returning `(line, None)`)."""
+    if ":" in pos or col is not None:
+        return parse_line_col(pos, col)
+    try:
+        line_num = int(pos)
+    except ValueError as exc:
+        raise ValidationError(f"invalid line position: {pos!r}") from exc
+    if line_num < 1:
+        raise ValidationError(f"line must be >= 1, got {line_num}")
+    return line_num, None
+
+
 @dataclass(frozen=True)
 class WorkContext:
     """Resolved project + workspace + layer context for ergonomic `lean-klone work` commands."""
@@ -396,7 +409,7 @@ class WorkClient:
         self,
         file_path: str | Path,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         timeout_s: float = 30.0,
         auto_sync: bool = True,

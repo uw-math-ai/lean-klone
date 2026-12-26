@@ -959,7 +959,7 @@ class _LspPool:
             with self._cond:
                 entry.in_use -= 1
                 entry.last_used_mono = time.monotonic()
-                if broken:
+                if broken or not entry.session.is_alive():
                     entry.evicted = True
                 if entry.evicted and entry.in_use == 0:
                     if self._entries.get(ws_id) is entry:
@@ -1028,6 +1028,41 @@ class _LspPool:
             with contextlib.suppress(Exception):
                 close_now.close()
         return True
+
+    def close_idle_files_older_than(self, max_idle_s: float, *, now: float | None = None) -> int:
+        """Close idle open files in idle (`in_use == 0`) warm LSP sessions without closing the sessions."""
+        if max_idle_s <= 0:
+            return 0
+        with self._cond:
+            ws_ids = list(self._entries.keys())
+        total_closed = 0
+        for ws_id in ws_ids:
+            with self._cond:
+                entry = self._entries.get(ws_id)
+                if entry is None or entry.evicted or entry.in_use > 0 or not entry.session.is_alive():
+                    continue
+                entry.in_use += 1
+            failed = False
+            try:
+                with entry.op_lock:
+                    total_closed += len(entry.session.close_idle_files(max_idle_s, now=now))
+            except Exception:
+                failed = True
+            finally:
+                close_now: LeanLspSession | None = None
+                with self._cond:
+                    entry.in_use -= 1
+                    if failed:
+                        entry.evicted = True
+                    if entry.evicted and entry.in_use == 0:
+                        if self._entries.get(ws_id) is entry:
+                            self._entries.pop(ws_id, None)
+                        close_now = entry.session
+                    self._cond.notify_all()
+                if close_now is not None:
+                    with contextlib.suppress(Exception):
+                        close_now.close()
+        return total_closed
 
     def evict_idle_older_than(self, max_idle_s: float, now: float | None = None) -> list[str]:
         """Evict idle (`in_use == 0`) LSP sessions unused for at least `max_idle_s` seconds."""
