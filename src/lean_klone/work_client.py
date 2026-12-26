@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import socket
 import time
@@ -252,6 +255,19 @@ def parse_line_col(pos: str, col: int | None = None) -> tuple[int, int]:
     return line_num, col_num
 
 
+def parse_line_or_line_col(pos: str, col: int | None = None) -> tuple[int, int | None]:
+    """Parse `LINE:COL`, `LINE COL`, or `LINE` alone (returning `(line, None)`)."""
+    if ":" in pos or col is not None:
+        return parse_line_col(pos, col)
+    try:
+        line_num = int(pos)
+    except ValueError as exc:
+        raise ValidationError(f"invalid line position: {pos!r}") from exc
+    if line_num < 1:
+        raise ValidationError(f"line must be >= 1, got {line_num}")
+    return line_num, None
+
+
 @dataclass(frozen=True)
 class WorkContext:
     """Resolved project + workspace + layer context for ergonomic `lean-klone work` commands."""
@@ -274,6 +290,9 @@ class WorkContext:
         }
 
 
+_TRANSIENT_TRANSPORT_ERRORS = (TimeoutError, OSError, http.client.HTTPException)
+
+
 class WorkClient:
     """Ergonomic, auto-syncing, retry-resilient wrapper over `CompileServerClient`."""
 
@@ -282,11 +301,19 @@ class WorkClient:
         client: CompileServerClient,
         context: WorkContext,
         *,
-        max_retries: int = 12,
+        max_retries: int | None = None,
+        rollover_timeout_s: float = 300.0,
+        max_backoff_s: float = 5.0,
     ) -> None:
+        if rollover_timeout_s < 0:
+            raise ValidationError(f"rollover_timeout_s must be non-negative, got {rollover_timeout_s}")
+        if max_backoff_s <= 0:
+            raise ValidationError(f"max_backoff_s must be positive, got {max_backoff_s}")
         self.client = client
         self.context = context
         self.max_retries = max_retries
+        self.rollover_timeout_s = float(rollover_timeout_s)
+        self.max_backoff_s = float(max_backoff_s)
 
     @classmethod
     def discover(
@@ -300,6 +327,7 @@ class WorkClient:
         exclude: Sequence[str] = (),
         allow_metadata_overlay: bool | None = None,
         env: Mapping[str, str] | None = None,
+        rollover_timeout_s: float = 300.0,
     ) -> WorkClient:
         root = find_project_root(project_dir)
         tc = toolchain.strip() if toolchain else read_toolchain_tag(root)
@@ -319,28 +347,61 @@ class WorkClient:
             excludes=tuple(exclude),
             allow_metadata_overlay=overlay,
         )
-        return cls(client, ctx)
+        return cls(client, ctx, rollover_timeout_s=rollover_timeout_s)
+
+    def _retry_sleep(self, attempt: int, deadline: float) -> bool:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        base = min(self.max_backoff_s, 0.25 * (1.5 ** min(attempt, 12)))
+        delay = min(remaining, base * random.uniform(0.5, 1.0))
+        if delay > 0:
+            time.sleep(delay)
+        return True
 
     def _call_with_retry(
         self,
         op_fn: Callable[[], dict[str, Any]],
         *,
         allow_resync: bool = True,
+        retry_transport: bool = True,
     ) -> dict[str, Any]:
-        resynced = False
-        for attempt in range(self.max_retries):
+        deadline = time.monotonic() + self.rollover_timeout_s
+        attempt = 0
+        resync_count = 0
+        resynced_since_rollover = False
+        while True:
             try:
                 return op_fn()
             except ClientApiError as exc:
-                if allow_resync and exc.status == 404 and exc.code == "workspace_not_found" and not resynced:
-                    resynced = True
+                if (
+                    allow_resync
+                    and exc.status == 404
+                    and exc.code == "workspace_not_found"
+                    and not resynced_since_rollover
+                    and resync_count < 3
+                ):
+                    resynced_since_rollover = True
+                    resync_count += 1
                     self.sync()
                     continue
-                if exc.retryable and attempt + 1 < self.max_retries:
-                    time.sleep(min(2.0, 0.25 * (attempt + 1)))
-                    continue
+                if exc.retryable:
+                    resynced_since_rollover = False
+                    attempt += 1
+                    if self.max_retries is not None and attempt >= self.max_retries:
+                        raise
+                    if self._retry_sleep(attempt - 1, deadline):
+                        continue
                 raise
-        raise RuntimeError("unreachable retry exhaustion")
+            except _TRANSIENT_TRANSPORT_ERRORS:
+                if retry_transport:
+                    resynced_since_rollover = False
+                    attempt += 1
+                    if self.max_retries is not None and attempt >= self.max_retries:
+                        raise
+                    if self._retry_sleep(attempt - 1, deadline):
+                        continue
+                raise
 
     def sync(self, *, cancel_active_builds: bool = False) -> dict[str, Any]:
         return self._call_with_retry(
@@ -417,7 +478,7 @@ class WorkClient:
         self,
         file_path: str | Path,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         timeout_s: float = 30.0,
         auto_sync: bool = True,
@@ -429,6 +490,69 @@ class WorkClient:
             lambda: self.client.goal(self.context.workspace_id, rel, line, col, timeout_s=timeout_s),
             allow_resync=True,
         )
+
+    def wait_build(
+        self,
+        build_id: str,
+        *,
+        poll_interval_s: float = 0.3,
+        on_log: Callable[[str], None] | None = None,
+        cancel_on_interrupt: bool = True,
+        resubmit_fn: Callable[[], dict[str, Any]] | None = None,
+        max_resubmits: int = 3,
+    ) -> dict[str, Any]:
+        """Poll an async build across transient rollovers, re-submitting on `404 build_not_found`."""
+        cur_build_id = build_id
+        offset = 0
+        resubmits = 0
+        try:
+            while True:
+                poll_deadline = time.monotonic() + self.rollover_timeout_s
+                poll_attempt = 0
+                status: dict[str, Any] | None = None
+                while status is None:
+                    try:
+                        status = self.client.get_build(cur_build_id, offset=offset)
+                    except ClientApiError as exc:
+                        if (
+                            exc.status == 404
+                            and exc.code == "build_not_found"
+                            and resubmit_fn is not None
+                            and resubmits < max_resubmits
+                        ):
+                            resubmits += 1
+                            new_info = resubmit_fn()
+                            cur_build_id = str(new_info["build_id"])
+                            offset = 0
+                            break
+                        if exc.retryable:
+                            poll_attempt += 1
+                            if self.max_retries is not None and poll_attempt >= self.max_retries:
+                                raise
+                            if self._retry_sleep(poll_attempt - 1, poll_deadline):
+                                continue
+                        raise
+                    except _TRANSIENT_TRANSPORT_ERRORS:
+                        poll_attempt += 1
+                        if self.max_retries is not None and poll_attempt >= self.max_retries:
+                            raise
+                        if self._retry_sleep(poll_attempt - 1, poll_deadline):
+                            continue
+                        raise
+                if status is None:
+                    continue
+                chunk = status.get("log", "")
+                if chunk and on_log is not None:
+                    on_log(chunk)
+                offset = int(status.get("log_offset", offset))
+                if status.get("state") in ("succeeded", "failed", "cancelled"):
+                    return status
+                time.sleep(poll_interval_s)
+        except KeyboardInterrupt:
+            if cancel_on_interrupt:
+                with contextlib.suppress(Exception):
+                    self.client.cancel_build(cur_build_id)
+            raise
 
     def build(
         self,
@@ -449,25 +573,34 @@ class WorkClient:
             if invalidate_dependents_of is not None
             else None
         )
+
+        def _submit() -> dict[str, Any]:
+            return self._call_with_retry(
+                lambda: self.client.submit_build(
+                    self.context.workspace_id,
+                    targets=norm_targets,
+                    old=old,
+                    timeout_s=timeout_s,
+                    supersede=supersede,
+                    invalidate_dependents_of=norm_inv,
+                ),
+                allow_resync=True,
+            )
+
+        def _resync_and_submit() -> dict[str, Any]:
+            self.sync(cancel_active_builds=supersede)
+            return _submit()
+
         if auto_sync:
             self.sync(cancel_active_builds=supersede)
-        info = self._call_with_retry(
-            lambda: self.client.submit_build(
-                self.context.workspace_id,
-                targets=norm_targets,
-                old=old,
-                timeout_s=timeout_s,
-                supersede=supersede,
-                invalidate_dependents_of=norm_inv,
-            ),
-            allow_resync=True,
-        )
+        info = _submit()
         if not wait:
             return info
-        return self.client.wait_build(
+        return self.wait_build(
             info["build_id"],
             poll_interval_s=poll_interval_s,
             on_log=on_log,
+            resubmit_fn=_resync_and_submit,
         )
 
     def clean(self) -> dict[str, Any]:

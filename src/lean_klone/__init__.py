@@ -13,6 +13,7 @@ from .client import (
     derive_workspace_id,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_build_target,
     resolve_connection_args,
@@ -44,6 +45,7 @@ from .lsp import (
     LspCancelledError,
     LspCheckResult,
     LspDiagnostic,
+    LspProtocolError,
     summarize_check_results,
 )
 from .packs import (
@@ -87,9 +89,10 @@ from .runtime import (
     Runner,
     read_cgroup_memory_bytes,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
 )
-from .scratch import atomic_publish_file, replace_file
+from .scratch import atomic_publish_file, replace_file, sweep_dead_server_dirs
 from .server import CompileServerEngine, ServerConfig
 from .slurm import CapacityAdvice, advise_cluster_capacity
 from .soundness import compute_reverse_import_closure, parse_axioms_output, render_axioms_driver
@@ -148,6 +151,7 @@ __all__ = [
     "LspCancelledError",
     "LspCheckResult",
     "LspDiagnostic",
+    "LspProtocolError",
     "MaterializeMode",
     "NodeLocalTree",
     "PackNormalizeResult",
@@ -204,12 +208,14 @@ __all__ = [
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
+    "read_process_tree_max_vmas",
     "read_process_tree_pss_bytes",
     "render_axioms_driver",
     "replace_file",
     "require_compute_node",
     "scan_workspace_manifest",
     "summarize_check_results",
+    "sweep_dead_server_dirs",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",

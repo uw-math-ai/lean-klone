@@ -383,6 +383,10 @@ class RolloverProxyTests(unittest.TestCase):
                 "ssh",
                 "-N",
                 "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
                 "ExitOnForwardFailure=yes",
                 "-o",
                 "ServerAliveInterval=15",
@@ -482,9 +486,13 @@ class RolloverProxyTests(unittest.TestCase):
                 self.assertEqual(cli.health()["job_id"], "job-remote-a")
                 self.assertEqual(proxy.status()["transport"], "ssh_tunnel")
                 self.assertEqual(len(launched_cmds), 1)
-                self.assertEqual(launched_cmds[0][:8], [
+                self.assertEqual(launched_cmds[0][:12], [
                     "ssh",
                     "-N",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=accept-new",
                     "-o",
                     "ExitOnForwardFailure=yes",
                     "-o",
@@ -692,6 +700,366 @@ class RolloverProxyTests(unittest.TestCase):
             RolloverProxyServer("/tmp/p.json")
         with self.assertRaises(ValidationError):
             RolloverProxyServer("/tmp/p.json", listen_socket="/tmp/a.sock", listen_port=8740)
+
+    def test_pointer_instance_id_prevents_clobber_with_same_job_id_and_stages_in_pointer_parent(self) -> None:
+        import shutil
+        from lean_klone.http_api import _pointer_matches_owner
+
+        with tempfile.TemporaryDirectory(prefix="lk-inst-") as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            lsp_script = root / "fake_lsp.py"
+            lsp_script.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            lsp_log = root / "lsp.jsonl"
+            pointer_file = root / "shared" / "active-server.json"
+            shared_sock = root / "requeued.sock"
+
+            # Server A and Server B share IDENTICAL job_id AND socket_path (Slurm requeue scenario).
+            cfg_a = ServerConfig(
+                work_root=root / "work-a",
+                socket_path=shared_sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                isolated=False,
+                lsp_server_argv=(sys.executable, str(lsp_script), str(lsp_log)),
+                pointer_file=pointer_file,
+                job_id="slurm-requeue-42",
+                host="127.0.0.1",
+            )
+            srv_a = CompileHttpServer(cfg_a)
+            ptr_a = json.loads(pointer_file.read_text(encoding="utf-8"))
+            self.assertEqual(ptr_a["job_id"], "slurm-requeue-42")
+            self.assertEqual(ptr_a["instance_id"], srv_a.engine.instance_id)
+
+            # Requeued Server B boots with the SAME job_id and socket_path, getting a fresh instance_id.
+            cfg_b = ServerConfig(
+                work_root=root / "work-b",
+                socket_path=shared_sock,
+                layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=layer_dir),),
+                toolchains={"v4.36.0": tc_dir},
+                isolated=False,
+                lsp_server_argv=(sys.executable, str(lsp_script), str(lsp_log)),
+                pointer_file=pointer_file,
+                job_id="slurm-requeue-42",
+                host="127.0.0.1",
+            )
+            srv_b = CompileHttpServer(cfg_b)
+            try:
+                self.assertNotEqual(srv_a.engine.instance_id, srv_b.engine.instance_id)
+                ptr_b = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(ptr_b["state"], "ready")
+                self.assertEqual(ptr_b["instance_id"], srv_b.engine.instance_id)
+                self.assertFalse(
+                    _pointer_matches_owner(
+                        pointer_file,
+                        job_id="slurm-requeue-42",
+                        socket_path=str(shared_sock),
+                        instance_id=srv_a.engine.instance_id,
+                    )
+                )
+
+                # Even after Server A's work_root is removed, closing Server A MUST NOT clobber Server B's pointer!
+                shutil.rmtree(cfg_a.work_root)
+                srv_a.engine.drain()
+                srv_a._mark_pointer_stopped()
+                srv_a.engine.shutdown()
+                if srv_a._httpd is not None:
+                    srv_a._httpd.server_close()
+                    srv_a._httpd = None
+                ptr_after_a = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(ptr_after_a["state"], "ready")
+                self.assertEqual(ptr_after_a["instance_id"], srv_b.engine.instance_id)
+
+                # Remove Server B's work_root BEFORE closing Server B: staging in pointer_file.parent still succeeds!
+                shutil.rmtree(cfg_b.work_root)
+                srv_b.close()
+                ptr_after_b = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(ptr_after_b["state"], "stopped")
+                self.assertEqual(ptr_after_b["instance_id"], srv_b.engine.instance_id)
+            finally:
+                srv_b.close()
+
+    def test_proxy_client_disconnect_propagates_to_backend_and_cancels_lsp(self) -> None:
+        import socket
+
+        cancel_lsp = r"""
+import json, pathlib, sys
+
+ev_path = pathlib.Path(sys.argv[1])
+def log(ev):
+    with ev_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b:
+            return None
+        hdr += b
+    n = 0
+    for ln in hdr.decode("ascii").split("\r\n"):
+        if ln.lower().startswith("content-length:"):
+            n = int(ln.split(":", 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+docs = {}
+while True:
+    msg = read()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "$/cancelRequest":
+        log({"op": "cancel", "id": msg["params"]["id"]})
+    elif m in ("textDocument/didOpen", "textDocument/didChange"):
+        td = msg["params"]["textDocument"]
+        text = td["text"] if m.endswith("didOpen") else msg["params"]["contentChanges"][0]["text"]
+        docs[td["uri"]] = (td["version"], text)
+    elif m == "textDocument/didClose":
+        uri = msg["params"]["textDocument"]["uri"]
+        docs.pop(uri, None)
+        log({"op": "close", "uri": uri})
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        ver, text = docs[uri]
+        if "HOLD_FOR_CANCEL" in text:
+            log({"op": "wait_started", "id": msg["id"]})
+            continue
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": ver, "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory(prefix="lk-px-cancel-") as td:
+            root = Path(td)
+            tc_dir, layer_dir = _make_fake_layer(root)
+            lsp_script = root / "cancel_lsp.py"
+            lsp_script.write_text(cancel_lsp, encoding="utf-8")
+            ev_log = root / "events.jsonl"
+            pointer_file = root / "active-server.json"
+
+            co = root / "checkout"
+            (co / "UWCommons").mkdir(parents=True)
+            for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                (co / meta).write_text((layer_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+            (co / "UWCommons" / "Slow.lean").write_text("-- HOLD_FOR_CANCEL\n", encoding="utf-8")
+            (co / "UWCommons" / "Fast.lean").write_text("theorem ok : True := trivial\n", encoding="utf-8")
+
+            srv, t_srv, _ = self._make_server(
+                root,
+                name="pxc",
+                job_id="job-pxc",
+                tc_dir=tc_dir,
+                layer_dir=layer_dir,
+                lsp_script=lsp_script,
+                lsp_log=ev_log,
+                pointer_file=pointer_file,
+            )
+            proxy = RolloverProxyServer(
+                pointer_file,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                poll_interval_s=0.05,
+            )
+            t_proxy = threading.Thread(target=proxy.serve_forever, daemon=True)
+            t_proxy.start()
+            try:
+                assert proxy.url is not None and proxy.listen_port is not None
+                cli = CompileServerClient(url=proxy.url)
+                cli.sync("ws-pxc", co, toolchain="v4.36.0", base_layer="uwc-base")
+
+                body = json.dumps({"files": ["UWCommons/Slow.lean"], "timeout_s": 30.0}).encode("utf-8")
+                req = (
+                    b"POST /v1/workspaces/ws-pxc/check HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                raw_sock = socket.create_connection(("127.0.0.1", proxy.listen_port), timeout=5.0)
+                raw_sock.sendall(req)
+
+                self.assertTrue(
+                    _wait_until(
+                        lambda: ev_log.exists()
+                        and any(
+                            json.loads(ln).get("op") == "wait_started"
+                            for ln in ev_log.read_text(encoding="utf-8").splitlines()
+                            if ln.strip()
+                        ),
+                        timeout_s=5.0,
+                    )
+                )
+                # Drop client connection through the proxy -> backend must see disconnect and send cancel + didClose!
+                raw_sock.close()
+
+                self.assertTrue(
+                    _wait_until(
+                        lambda: any(
+                            json.loads(ln).get("op") == "cancel"
+                            for ln in ev_log.read_text(encoding="utf-8").splitlines()
+                            if ln.strip()
+                        )
+                        and any(
+                            json.loads(ln).get("op") == "close"
+                            for ln in ev_log.read_text(encoding="utf-8").splitlines()
+                            if ln.strip()
+                        ),
+                        timeout_s=3.0,
+                    ),
+                    "expected $/cancelRequest and textDocument/didClose through proxy on client disconnect",
+                )
+
+                # Proxy must NOT have falsely marked the backend failed; next request succeeds immediately!
+                self.assertTrue(proxy.status()["backend_ready"])
+                self.assertEqual(cli.health()["job_id"], "job-pxc")
+                self.assertTrue(cli.check("ws-pxc", ["UWCommons/Fast.lean"])["ok"])
+            finally:
+                proxy.close()
+                t_proxy.join(timeout=5.0)
+                srv.close()
+                t_srv.join(timeout=5.0)
+
+    def test_ssh_tunnel_early_exit_captures_stderr_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="lk-ssh-err-") as td:
+            root = Path(td)
+            pointer_file = root / "active-server.json"
+            pointer_file.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "state": "ready",
+                        "job_id": "job-ssh-fail",
+                        "host": "compute-n9999.hyak.local",
+                        "socket_path": "/scr/missing/api.sock",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_ssh = root / "fake-ssh"
+            fake_ssh.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'Permission denied (publickey).' >&2\n"
+                "exit 255\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(0o755)
+
+            proxy = RolloverProxyServer(
+                pointer_file,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                ssh_target="klone",
+                ssh_binary=str(fake_ssh),
+                poll_interval_s=5.0,
+                tunnel_connect_timeout_s=2.0,
+            )
+            try:
+                st = proxy.status()
+                self.assertFalse(st["backend_ready"])
+                self.assertIn("Permission denied (publickey).", st["unavailable_reason"] or "")
+                self.assertIn("code=255", st["unavailable_reason"] or "")
+            finally:
+                proxy.close()
+
+    def test_work_client_retry_last_attempt_404_transport_errors_and_wait_build_resubmit(self) -> None:
+        import http.client
+        from unittest import mock
+        from lean_klone.client import WorkContext
+
+        with tempfile.TemporaryDirectory(prefix="lk-wc-hard-") as td:
+            root = Path(td)
+            co = root / "proj"
+            (co / "UWCommons").mkdir(parents=True)
+            (co / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (co / "lakefile.toml").write_text('name = "uwc"\n', encoding="utf-8")
+            (co / "UWCommons" / "Demo.lean").write_text("theorem demo : True := trivial\n", encoding="utf-8")
+
+            ctx = WorkContext(project_dir=co, workspace_id="ws-retry", toolchain="v4.36.0", base_layer="uwc-base")
+            fake_cli = mock.MagicMock(spec=CompileServerClient)
+            fake_cli.sync.return_value = {"ok": True, "applied": True}
+
+            # 1. Default rollover_timeout_s is 300s (survives cold Klone rollovers).
+            wc_default = WorkClient(fake_cli, ctx)
+            self.assertEqual(wc_default.rollover_timeout_s, 300.0)
+
+            # 2. 404 workspace_not_found on the LAST retry attempt triggers sync() and succeeds
+            # (never raising RuntimeError("unreachable retry exhaustion")).
+            wc_last = WorkClient(fake_cli, ctx, max_retries=2, rollover_timeout_s=10.0, max_backoff_s=0.05)
+            calls = {"n": 0}
+
+            def _op_404_on_last() -> dict:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise ClientApiError(503, "backend_rollover", "rolling over", retryable=True)
+                if calls["n"] == 2:
+                    raise ClientApiError(404, "workspace_not_found", "gone", retryable=True)
+                return {"ok": True, "attempt": calls["n"]}
+
+            res = wc_last._call_with_retry(_op_404_on_last, allow_resync=True)
+            self.assertEqual(res, {"ok": True, "attempt": 3})
+            self.assertEqual(fake_cli.sync.call_count, 1)
+
+            # 3. Transient transport errors (TimeoutError, ConnectionResetError, RemoteDisconnected) retry cleanly.
+            t_calls = {"n": 0}
+
+            def _op_transport() -> dict:
+                t_calls["n"] += 1
+                if t_calls["n"] == 1:
+                    raise ConnectionResetError("peer reset")
+                if t_calls["n"] == 2:
+                    raise http.client.RemoteDisconnected("closed without response")
+                if t_calls["n"] == 3:
+                    raise TimeoutError("read timed out")
+                return {"ok": True, "recovered": True}
+
+            wc_tr = WorkClient(fake_cli, ctx, rollover_timeout_s=10.0, max_backoff_s=0.02)
+            self.assertEqual(wc_tr._call_with_retry(_op_transport), {"ok": True, "recovered": True})
+            self.assertEqual(t_calls["n"], 4)
+
+            # 4. WorkClient.build() / wait_build() retries 503 + transport errors and transparently
+            # re-syncs + re-submits on 404 build_not_found after a server rollover!
+            fake_cli.reset_mock()
+            fake_cli.sync.return_value = {"ok": True, "applied": True}
+            fake_cli.submit_build.side_effect = [
+                {"build_id": "b-old", "state": "queued"},
+                {"build_id": "b-new", "state": "queued"},
+            ]
+            poll_seq = iter(
+                [
+                    {"build_id": "b-old", "state": "running", "log": "part1\n", "log_offset": 6},
+                    ClientApiError(503, "backend_rollover", "rollover", retryable=True),
+                    ConnectionResetError("tunnel dropped"),
+                    ClientApiError(404, "build_not_found", "unknown build_id 'b-old'", retryable=False),
+                    {"build_id": "b-new", "state": "succeeded", "exit_code": 0, "log": "done\n", "log_offset": 5},
+                ]
+            )
+
+            def _fake_get_build(bid: str, *, offset: int = 0, max_bytes: int = 65536) -> dict:
+                nxt = next(poll_seq)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                self.assertEqual(bid, nxt["build_id"])
+                return nxt
+
+            fake_cli.get_build.side_effect = _fake_get_build
+            logs: list[str] = []
+            wc_bld = WorkClient(fake_cli, ctx, rollover_timeout_s=10.0, max_backoff_s=0.02)
+            final = wc_bld.build(["UWCommons.Demo"], poll_interval_s=0.01, on_log=logs.append)
+            self.assertEqual(final["build_id"], "b-new")
+            self.assertEqual(final["state"], "succeeded")
+            self.assertEqual(fake_cli.submit_build.call_count, 2)
+            self.assertEqual(fake_cli.sync.call_count, 2)  # initial sync + rollover re-sync
+            self.assertIn("done\n", "".join(logs))
 
 
 if __name__ == "__main__":

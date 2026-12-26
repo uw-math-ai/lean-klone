@@ -159,6 +159,7 @@ class LayerManager:
             self._layers[key] = spec
             if isinstance(spec, UntrustedDerivedLayer):
                 self._promoted_last_used.setdefault(key, time.monotonic())
+        self._engine.invalidate_ephemeral_cache_for_layer(key)
         return spec
 
     def get_layer_optional(self, key: tuple[str, str]) -> LayerSpec | None:
@@ -257,6 +258,7 @@ class LayerManager:
                                 shutil.rmtree(shared_parent, ignore_errors=True)
                         else:
                             shutil.rmtree(shared_parent, ignore_errors=True)
+                    self._engine.invalidate_ephemeral_cache_for_layer(victim)
                     evicted.append(victim)
                 else:
                     skipped.add(victim)
@@ -577,6 +579,7 @@ class LayerManager:
                 )
             self._reclaim_detached_workspaces(reap_recs, reason="layer_evicted")
             self._cleanup_promoted_layer_files(spec, own_shared_parent, shared_lock)
+            self._engine.invalidate_ephemeral_cache_for_layer(victim)
             evicted.append(victim)
         if evicted:
             self._evict_lazy_layers_if_needed()
@@ -620,6 +623,7 @@ class LayerManager:
 
         self._reclaim_detached_workspaces(reap_recs, reason="layer_deleted")
         self._cleanup_promoted_layer_files(popped, own_shared_parent, shared_lock)
+        self._engine.invalidate_ephemeral_cache_for_layer(key)
         self._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": popped.name, "toolchain": popped.toolchain}
 
@@ -960,6 +964,22 @@ class LayerManager:
         t0 = time.monotonic()
 
         with rec.fs_lock, self._engine._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            with rec.meta_lock:
+                if rec.reclaimed:
+                    raise ApiError(
+                        404,
+                        "workspace_not_found",
+                        f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                        retryable=True,
+                    )
+                if rec.dirty:
+                    raise ApiError(
+                        409,
+                        "workspace_dirty",
+                        f"workspace {workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                        retryable=True,
+                        details={"workspace_id": workspace_id},
+                    )
             manifest_sha = rec.current_manifest_digest()
             layer_name = name.strip() if name else f"promoted-{workspace_id[:28]}-{manifest_sha[:8]}"
             try:
@@ -1043,5 +1063,6 @@ class LayerManager:
                 with self._engine._guard:
                     self._promoting_layer_names.discard(layer_name)
 
+        self._engine.invalidate_ephemeral_cache_for_layer(key)
         self.evict_promoted_layers_if_needed(exclude_key=key)
         return {"ok": True, "layer": spec.to_dict(), "elapsed_s": round(time.monotonic() - t0, 3)}

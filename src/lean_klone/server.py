@@ -23,6 +23,13 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import uuid
 
+from .build_runner import (
+    MAX_BUILD_LOG_BYTES,
+    BuildRunner,
+    _ALLOWED_BUILD_BINARIES,
+    _build_num_threads,
+    _is_lake_build_argv,
+)
 from .custodian import (
     BuildJobInfo,
     ServerHealth,
@@ -41,6 +48,7 @@ from .custodian import (
 from .ephemeral import EphemeralRunner
 from .layer_manager import LayerManager, validate_layer_config
 from .lsp import WATCHED_FILE_CHANGED, LeanLspSession, LspCancelledError, LspCheckResult
+from .metrics import MetricsHeartbeatWriter, peak_process_tree_vmas, read_open_fd_count as _read_open_fd_count, validate_metrics_config
 from .packs import extract_archive_portable
 from .runtime import (
     HostResourceLimits,
@@ -49,7 +57,7 @@ from .runtime import (
     read_host_resource_limits,
     read_process_tree_pss_bytes,
 )
-from .scratch import replace_file
+from .scratch import acquire_server_dir_lock, release_server_dir_lock, replace_file, sweep_dead_server_dirs
 from .soundness import (
     execute_axioms_inspection,
     parse_axioms_output,
@@ -67,12 +75,12 @@ from .store import (
     sha256_bytes,
     utc_now,
 )
-from .validation import ValidationError, validate_build_target, validate_positive_int
+from .validation import ValidationError, validate_build_target, validate_non_negative_int, validate_positive_int
 from .workspace_sync import MAX_SYNC_AUTO_MATERIALIZE_FILES, WorkspaceSyncService
 
 DEFAULT_ALLOWED_UPSTREAM_HOSTS = ("github.com", "raw.githubusercontent.com")
 TRACE_INLINE_MANIFEST_MAX_FILES = 500
-_ALLOWED_BUILD_BINARIES = frozenset({"lake", "lean"})
+BLOB_PRUNE_INTERVAL_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -112,6 +120,12 @@ class ServerConfig:
     idle_timeout_s: float = 0.0
     workspace_ttl_s: float = 1800.0
     lsp_idle_ttl_s: float = 0.0
+    file_idle_ttl_s: float = 0.0
+    lsp_max_memory_mb: int | None = None
+    lsp_max_heartbeats: int | None = None
+    lsp_dependency_build_mode: str | None = None
+    max_pending_checks_per_workspace: int | None = None
+    ephemeral_cache_size: int = 256
     lsp_init_timeout_s: float = 180.0
     watchdog_interval_s: float = 2.0
     auto_materialize_imports: bool = False
@@ -119,6 +133,9 @@ class ServerConfig:
     lake_config_file: Path | None = None
     trace_jsonl: Path | None = None
     trace_blob_dir: Path | None = None
+    metrics_jsonl: Path | None = None
+    metrics_interval_s: float = 60.0
+    metrics_max_bytes: int = 10 * 1024 * 1024
     toolchain_packs_dir: Path | None = None
     allowed_upstream_hosts: tuple[str, ...] = DEFAULT_ALLOWED_UPSTREAM_HOSTS
     ensure_timeout_s: float = 1800.0
@@ -127,6 +144,9 @@ class ServerConfig:
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
     max_promoted_layers: int | None = None
+    sweep_dead_servers: bool = False
+    blob_ttl_s: float = 0.0
+    max_blob_store_bytes: int = 0
 
     def __post_init__(self) -> None:
         validate_layer_config(self.layers, self.lazy_layers, self.toolchains)
@@ -137,10 +157,23 @@ class ServerConfig:
         for opt_name in (
             "lsp_threads_per_session", "max_concurrent_checks", "ephemeral_slots_per_layer",
             "max_lazy_layers", "max_promoted_layers", "mem_gb", "walltime_s", "lsp_cpus", "build_cpus_per_slot",
+            "lsp_max_memory_mb", "lsp_max_heartbeats", "max_pending_checks_per_workspace",
         ):
             val = getattr(self, opt_name)
             if val is not None:
                 validate_positive_int(val, opt_name)
+        if self.lsp_dependency_build_mode is not None and (
+            not isinstance(self.lsp_dependency_build_mode, str)
+            or self.lsp_dependency_build_mode not in ("always", "once", "never")
+        ):
+            raise ValidationError(
+                f"lsp_dependency_build_mode must be one of ['always', 'never', 'once'], got {self.lsp_dependency_build_mode!r}"
+            )
+        validate_non_negative_int(self.ephemeral_cache_size, "ephemeral_cache_size")
+        if self.blob_ttl_s < 0:
+            raise ValidationError("blob_ttl_s must be non-negative")
+        if self.max_blob_store_bytes < 0:
+            raise ValidationError("max_blob_store_bytes must be non-negative")
         if not (1 <= self.memory_soft_limit_pct <= 99):
             raise ValidationError("memory_soft_limit_pct must be between 1 and 99")
         if not (1 <= self.max_lsp_session_mem_pct <= 99):
@@ -151,9 +184,11 @@ class ServerConfig:
             raise ValidationError("min_scratch_free_bytes must be non-negative")
         if (
             self.idle_timeout_s < 0 or self.workspace_ttl_s < 0 or self.lsp_idle_ttl_s < 0
+            or self.file_idle_ttl_s < 0
             or self.default_busy_wait_s < 0 or self.default_build_timeout_s <= 0 or self.materialize_timeout_s <= 0
         ):
             raise ValidationError("server timeouts must be non-negative (build/materialize timeouts > 0)")
+        validate_metrics_config(self.metrics_interval_s, self.metrics_max_bytes)
         if self.isolated and self.inbox is None and self.lsp_server_argv is None:
             raise ValidationError("isolated server mode requires --inbox")
 
@@ -200,73 +235,113 @@ class CompileServerEngine:
             d.mkdir(parents=True, exist_ok=True)
         os.chmod(self.work_root, 0o700)
 
-        self._host = config.host or socket.gethostname()
-        self._started_mono = time.monotonic()
-        self._started_utc = utc_now()
-        self._last_activity_mono = self._started_mono
-        self._draining = False
-        self._stopped = False
-        self._memory_reader = memory_reader
-        self._limits_reader = limits_reader
-        self._axioms_runner = axioms_runner
-        self._on_drain = on_drain
-        self._on_shutdown = on_shutdown
-        self._memory_soft_limit_bytes: int | None = (
-            int(config.mem_gb * (1024**3) * config.memory_soft_limit_pct / 100) if config.mem_gb is not None else None
-        )
-        self._lsp_session_mem_limit_bytes: int | None = (
-            config.max_lsp_session_mem_bytes
-            if config.max_lsp_session_mem_bytes is not None
-            else (int(config.mem_gb * (1024**3) * config.max_lsp_session_mem_pct / 100) if config.mem_gb is not None else None)
-        )
-        self._lsp_crashes_total = 0
-        self._lsp_recoveries_total = 0
-        self._lsp_memory_recycles_total = 0
-        self._worker_oom_kills_total = 0
+        self._server_lock_fh = acquire_server_dir_lock(self.work_root)
+        try:
+            self._swept_dead_server_dirs: list[Path] = (
+                sweep_dead_server_dirs(self.work_root.parent, exclude=self.work_root) if config.sweep_dead_servers else []
+            )
+            self._instance_id = uuid.uuid4().hex
+            self._host = config.host or socket.gethostname()
+            self._started_mono = time.monotonic()
+            self._started_utc = utc_now()
+            self._last_activity_mono = self._started_mono
+            self._draining = False
+            self._stopped = False
+            self._memory_reader = memory_reader
+            self._limits_reader = limits_reader
+            self._axioms_runner = axioms_runner
+            self._on_drain = on_drain
+            self._on_shutdown = on_shutdown
+            self._memory_soft_limit_bytes: int | None = (
+                int(config.mem_gb * (1024**3) * config.memory_soft_limit_pct / 100) if config.mem_gb is not None else None
+            )
+            critical_ratio = min(0.95, max(0.88, config.memory_soft_limit_pct / 100.0 + 0.08))
+            self._memory_critical_limit_bytes: int | None = (
+                int(config.mem_gb * (1024**3) * critical_ratio) if config.mem_gb is not None else None
+            )
+            self._max_build_log_bytes: int | None = None
+            self._lsp_session_mem_limit_bytes: int | None = (
+                config.max_lsp_session_mem_bytes
+                if config.max_lsp_session_mem_bytes is not None
+                else (int(config.mem_gb * (1024**3) * config.max_lsp_session_mem_pct / 100) if config.mem_gb is not None else None)
+            )
+            self._lsp_crashes_total = 0
+            self._lsp_recoveries_total = 0
+            self._lsp_memory_recycles_total = 0
+            self._worker_oom_kills_total = 0
 
-        self._guard = threading.RLock()
-        self._workspaces: dict[str, WorkspaceCustodian] = {}
-        self._deleting_workspaces: set[str] = set()
-        self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
-        self._blob_store = BlobStore(self.blob_store_dir)
-        self._lsp_threads_per_session: int = (
-            config.lsp_threads_per_session
-            if config.lsp_threads_per_session is not None
-            else max(1, len(self.lsp_cpu_slice) // config.max_lsp_sessions)
-        )
-        eff_max_checks = config.max_concurrent_checks if config.max_concurrent_checks is not None else config.max_lsp_sessions
-        self._check_gate = _CheckGate(eff_max_checks)
-        self._scheduler = _BuildScheduler(max_queued=config.max_queued_builds)
-        self._lsp_pool = _LspPool(config.max_lsp_sessions, self._spawn_lsp_session, pss_reader=session_pss_reader)
-        self._tracer = TraceRecorder(config.trace_jsonl, config.trace_blob_dir, self._started_mono)
+            self._guard = threading.RLock()
+            self._ws_pending_lock = threading.Lock()
+            self._ws_pending_checks: dict[str, int] = {}
+            self._ws_create_cond = threading.Condition(self._guard)
+            self._workspaces: dict[str, WorkspaceCustodian] = {}
+            self._creating_workspaces: set[str] = set()
+            self._deleting_workspaces: set[str] = set()
+            self._builds: OrderedDict[str, _BuildRecord] = OrderedDict()
+            self._blob_store = BlobStore(self.blob_store_dir)
+            self._blob_prune_interval_s = BLOB_PRUNE_INTERVAL_S
+            self._last_blob_prune_mono: float | None = None
+            self._lsp_threads_per_session: int = (
+                config.lsp_threads_per_session
+                if config.lsp_threads_per_session is not None
+                else max(1, len(self.lsp_cpu_slice) // config.max_lsp_sessions)
+            )
+            eff_max_checks = config.max_concurrent_checks if config.max_concurrent_checks is not None else config.max_lsp_sessions
+            self._check_gate = _CheckGate(eff_max_checks)
+            self._scheduler = _BuildScheduler(max_queued=config.max_queued_builds)
+            self._lsp_pool = _LspPool(config.max_lsp_sessions, self._spawn_lsp_session, pss_reader=session_pss_reader)
+            self._tracer = TraceRecorder(config.trace_jsonl, config.trace_blob_dir, self._started_mono)
+            self._metrics = MetricsHeartbeatWriter(
+                config.metrics_jsonl, interval_s=config.metrics_interval_s,
+                max_bytes=config.metrics_max_bytes, started_mono=self._started_mono,
+            )
 
-        self._layer_manager = LayerManager(
-            self,
-            env_builder=env_builder,
-            extract_archive_fn=lambda *a, **kw: extract_archive_portable(*a, **kw),
-            run_trusted_fn=lambda *a, **kw: run_trusted_command(*a, **kw),
-        )
-        self._materializer = UpstreamMaterializer(
-            self.work_root,
-            inbox=config.inbox,
-            default_lake_config_file=config.lake_config_file,
-            toolchain_resolver=self.get_toolchain_path,
-            layer_resolver=self._get_layer_optional,
-        )
-        self._workspace_sync = WorkspaceSyncService(self, replace_file_fn=lambda src, dst: replace_file(src, dst))
-        self._ephemeral = EphemeralRunner(self)
+            self._layer_manager = LayerManager(
+                self,
+                env_builder=env_builder,
+                extract_archive_fn=lambda *a, **kw: extract_archive_portable(*a, **kw),
+                run_trusted_fn=lambda *a, **kw: run_trusted_command(*a, **kw),
+            )
+            self._materializer = UpstreamMaterializer(
+                self.work_root,
+                inbox=config.inbox,
+                default_lake_config_file=config.lake_config_file,
+                toolchain_resolver=self.get_toolchain_path,
+                layer_resolver=self._get_layer_optional,
+            )
+            self._workspace_sync = WorkspaceSyncService(self, replace_file_fn=lambda src, dst: replace_file(src, dst))
+            self._ephemeral = EphemeralRunner(self)
+            self._build_runner = BuildRunner(self)
 
-        self._stop_event = threading.Event()
-        self._workers: list[threading.Thread] = []
-        for idx, cpu_slice in enumerate(self.build_cpu_slices):
-            t = threading.Thread(target=self._build_worker_loop, args=(idx, cpu_slice), name=f"lk-build-{idx}", daemon=True)
-            t.start()
-            self._workers.append(t)
-        self._watchdog_thread = threading.Thread(target=self._watchdog_loop, name="lk-watchdog", daemon=True)
-        self._watchdog_thread.start()
+            self._stop_event = threading.Event()
+            self._workers: list[threading.Thread] = []
+            for idx, cpu_slice in enumerate(self.build_cpu_slices):
+                t = threading.Thread(target=self._build_worker_loop, args=(idx, cpu_slice), name=f"lk-build-{idx}", daemon=True)
+                t.start()
+                self._workers.append(t)
+            if self._metrics.enabled:
+                self._metrics.emit(self.health(), now=self._started_mono)
+            self._watchdog_thread = threading.Thread(target=self._watchdog_loop, name="lk-watchdog", daemon=True)
+            self._watchdog_thread.start()
+        except BaseException:
+            release_server_dir_lock(self._server_lock_fh)
+            self._server_lock_fh = None
+            raise
+
+    @property
+    def _last_metrics_mono(self) -> float:
+        return self._metrics.last_emit_mono
+
+    @_last_metrics_mono.setter
+    def _last_metrics_mono(self, value: float) -> None:
+        self._metrics.last_emit_mono = value
 
     def _touch_activity(self) -> None:
         self._last_activity_mono = time.monotonic()
+
+    @property
+    def instance_id(self) -> str:
+        return self._instance_id
 
     @property
     def started_utc(self) -> str:
@@ -394,6 +469,9 @@ class CompileServerEngine:
 
     # -- Ephemeral runner facade (delegated to EphemeralRunner) --
 
+    def invalidate_ephemeral_cache_for_layer(self, key: tuple[str, str]) -> None:
+        self._ephemeral.invalidate_cache_for_layer(key)
+
     def check_ephemeral(
         self, base_layer: str, content: str, *, toolchain: str | None = None,
         file_name: str = "Scratch.lean", timeout_s: float = 120.0,
@@ -405,10 +483,10 @@ class CompileServerEngine:
         )
 
     def query_goal_ephemeral(
-        self, base_layer: str, content: str, line: int, col: int, *, toolchain: str | None = None,
+        self, base_layer: str, content: str, line: int, col: int | None = None, *, toolchain: str | None = None,
         file_name: str = "Scratch.lean", timeout_s: float = 30.0,
         busy_wait_s: float | None = None, cancel_check: Callable[[], bool] | None = None,
-    ) -> tuple[LayerSpec, list[str]]:
+    ) -> tuple[LayerSpec, list[str] | dict[str, list[str]]]:
         return self._ephemeral.query_goal_ephemeral(
             base_layer, content, line, col, toolchain=toolchain, file_name=file_name,
             timeout_s=timeout_s, busy_wait_s=busy_wait_s, cancel_check=cancel_check,
@@ -418,6 +496,11 @@ class CompileServerEngine:
 
     def _spawn_lsp_session(self, rec: WorkspaceCustodian) -> LeanLspSession:
         lean_home = self.get_toolchain_path(rec.layer.toolchain)
+        dep_build_mode = (
+            "never"
+            if rec.workspace_id.startswith("ephemeral-")
+            else self.config.lsp_dependency_build_mode
+        )
         return LeanLspSession(
             rec.path,
             inbox=None if self.config.lsp_server_argv else self.config.inbox,
@@ -429,6 +512,9 @@ class CompileServerEngine:
             lean_num_threads=self._lsp_threads_per_session,
             cpus=self.lsp_cpu_slice,
             max_open_files=self.config.max_open_files,
+            max_memory_mb=self.config.lsp_max_memory_mb,
+            max_heartbeats=self.config.lsp_max_heartbeats,
+            dependency_build_mode=dep_build_mode,
         )
 
     def _current_memory_bytes(self) -> int:
@@ -448,6 +534,13 @@ class CompileServerEngine:
 
     def _read_host_limits(self) -> HostResourceLimits:
         return self._limits_reader() if self._limits_reader is not None else read_host_resource_limits()
+
+    def _peak_child_vmas(self) -> int | None:
+        pids = self._lsp_pool.active_pids()
+        with self._guard:
+            running_builds = [b for b in self._builds.values() if b.state == "running"]
+        pids.extend(b.proc.pid for b in running_builds if b.proc is not None and b.proc.poll() is None)
+        return peak_process_tree_vmas(pids)
 
     def _current_oom_kills(self) -> int:
         val = self._read_host_limits().cgroup_oom_kills
@@ -513,6 +606,7 @@ class CompileServerEngine:
             in_flight_checks=in_flight_checks, queued_checks=queued_checks,
             max_concurrent_checks=max_concurrent_checks, lsp_threads_per_session=self._lsp_threads_per_session,
             pss_gb=round(mem_used / (1024**3), 3), load_1m=load_1m,
+            open_fds=_read_open_fd_count(), peak_child_vmas=self._peak_child_vmas(),
         )
 
     def list_workspaces(self) -> list[WorkspaceInfo]:
@@ -565,21 +659,69 @@ class CompileServerEngine:
             ) from exc
 
     @contextlib.contextmanager
+    def _acquire_workspace_check_mailbox(self, workspace_id: str) -> Any:
+        cap = self.config.max_pending_checks_per_workspace
+        if cap is None:
+            yield
+            return
+        with self._ws_pending_lock:
+            cur = self._ws_pending_checks.get(workspace_id, 0)
+            if cur >= cap:
+                raise ApiError(
+                    503,
+                    "server_overloaded",
+                    f"workspace {workspace_id!r} already has {cur} pending check/goal requests (limit {cap}); retry shortly",
+                    retryable=True,
+                    details={
+                        "workspace_id": workspace_id,
+                        "pending_checks": cur,
+                        "max_pending_checks_per_workspace": cap,
+                    },
+                )
+            self._ws_pending_checks[workspace_id] = cur + 1
+        try:
+            yield
+        finally:
+            with self._ws_pending_lock:
+                rem = self._ws_pending_checks.get(workspace_id, 0) - 1
+                if rem <= 0:
+                    self._ws_pending_checks.pop(workspace_id, None)
+                else:
+                    self._ws_pending_checks[workspace_id] = rem
+
+    @contextlib.contextmanager
     def _acquire_workspace_lsp(
         self, workspace_id: str, rel_files: Sequence[str], *, timeout_s: float, busy_wait_s: float | None
     ) -> Any:
         rec = self._require_workspace(workspace_id)
         eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         deadline = time.monotonic() + max(0.0, timeout_s)
-        with self._check_gate.acquire(deadline=deadline):
-            with self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
-                for rel in rel_files:
-                    if not (rec.path / rel).is_file():
-                        raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
-                self._workspace_sync.auto_materialize_for_files(rec, rel_files)
-                with self._lsp_pool.acquire(rec, timeout_s=max(0.1, deadline - time.monotonic())) as sess:
-                    yield rec, sess, deadline
-                rec.touch()
+        with self._acquire_workspace_check_mailbox(workspace_id):
+            with self._check_gate.acquire(deadline=deadline):
+                with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+                    with rec.meta_lock:
+                        if rec.reclaimed:
+                            raise ApiError(
+                                404,
+                                "workspace_not_found",
+                                f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                                retryable=True,
+                            )
+                        if rec.dirty:
+                            raise ApiError(
+                                409,
+                                "workspace_dirty",
+                                f"workspace {workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                                retryable=True,
+                                details={"workspace_id": workspace_id},
+                            )
+                    for rel in rel_files:
+                        if not (rec.path / rel).is_file():
+                            raise ApiError(404, "file_not_found", f"file not found in workspace {workspace_id!r}: {rel}")
+                    self._workspace_sync.auto_materialize_for_files(rec, rel_files)
+                    with self._lsp_pool.acquire(rec, timeout_s=max(0.1, deadline - time.monotonic())) as sess:
+                        yield rec, sess, deadline
+                    rec.touch()
 
     def check_files(
         self, workspace_id: str, files: Sequence[str], *, timeout_s: float = 120.0,
@@ -604,40 +746,34 @@ class CompileServerEngine:
         return results
 
     def query_goal(
-        self, workspace_id: str, file_path: str, line: int, col: int, *, timeout_s: float = 30.0,
+        self, workspace_id: str, file_path: str, line: int, col: int | None = None, *, timeout_s: float = 30.0,
         busy_wait_s: float | None = None, cancel_check: Callable[[], bool] | None = None,
-    ) -> list[str]:
+    ) -> list[str] | dict[str, list[str]]:
         self._require_not_draining()
         self._touch_activity()
         rel = validate_workspace_relpath(file_path)
-        if line < 1 or col < 1:
+        if col is None:
+            if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+                raise ApiError(400, "invalid_request", f"line must be >= 1, got {line}")
+        elif isinstance(line, bool) or isinstance(col, bool) or not isinstance(line, int) or not isinstance(col, int) or line < 1 or col < 1:
             raise ApiError(400, "invalid_request", f"line and col must be >= 1, got ({line}, {col})")
         with self._acquire_workspace_lsp(workspace_id, (rel,), timeout_s=timeout_s, busy_wait_s=busy_wait_s) as (rec, sess, deadline):
             rem_call = max(0.1, deadline - time.monotonic())
+            if col is None:
+                return self._run_lsp_call(
+                    rec, "goal", rel, lambda: sess.goal_for_line(rel, line, timeout=rem_call, cancel_check=cancel_check)
+                )
             return self._run_lsp_call(
                 rec, "goal", rel, lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check)
             )
 
-    # -- Build queue, cancellation, and worker loop --
+    # -- Build queue, cancellation, and worker loop (delegated to BuildRunner) --
 
     def _cancel_workspace_builds(self, workspace_id: str, *, reason: str) -> list[str]:
-        active_id, queued_ids = self._scheduler.workspace_build_ids(workspace_id)
-        cancelled: list[str] = []
-        for bid in (*queued_ids, *([active_id] if active_id is not None else [])):
-            with contextlib.suppress(ApiError):
-                self.cancel_build(bid, reason=reason)
-                cancelled.append(bid)
-        return cancelled
+        return self._build_runner.cancel_workspace_builds(workspace_id, reason=reason)
 
     def _prune_old_builds_locked(self) -> None:
-        while len(self._builds) > self.config.max_retained_builds:
-            victim_id = next(
-                (bid for bid, b in self._builds.items() if b.state in ("succeeded", "failed", "cancelled")),
-                None,
-            )
-            if victim_id is None:
-                break
-            self._builds.pop(victim_id).log_path.unlink(missing_ok=True)
+        self._build_runner.prune_old_builds_locked()
 
     def inspect_axioms(
         self,
@@ -693,225 +829,27 @@ class CompileServerEngine:
         invalidate_dependents_of: Sequence[str] | None = None,
     ) -> BuildJobInfo:
         """Enqueue an asynchronous isolated build in the fair per-workspace scheduler."""
-        self._require_not_draining()
-        self._require_scratch_headroom()
-        self._touch_activity()
-        rec = self._require_workspace(workspace_id)
-
-        eff_timeout = self.config.default_build_timeout_s if timeout_s is None else float(timeout_s)
-        if eff_timeout <= 0:
-            raise ApiError(400, "invalid_request", "timeout_s must be positive")
-
-        inv_files: list[str] = []
-        if invalidate_dependents_of is not None:
-            if isinstance(invalidate_dependents_of, (str, bytes)) or not isinstance(invalidate_dependents_of, Sequence):
-                raise ApiError(400, "invalid_request", "invalidate_dependents_of must be a list of workspace-relative paths")
-            inv_files = [validate_workspace_relpath(f) for f in invalidate_dependents_of]
-
-        if argv is not None:
-            cmd = tuple(str(a) for a in argv)
-            if not cmd or cmd[0] not in _ALLOWED_BUILD_BINARIES:
-                raise ApiError(
-                    400, "invalid_request",
-                    f"custom argv must start with one of {sorted(_ALLOWED_BUILD_BINARIES)}, got {cmd[:1]!r}",
-                )
-            norm_targets: tuple[str, ...] = ()
-        else:
-            try:
-                norm_targets = tuple(validate_build_target(t) for t in targets)
-            except ValidationError as exc:
-                raise ApiError(400, "invalid_request", str(exc)) from exc
-            base_cmd = ["lake", "--old", "build", "--no-ansi"] if old else ["lake", "build", "--no-ansi"]
-            cmd = tuple([*base_cmd, *norm_targets])
-
-        if supersede:
-            self._cancel_workspace_builds(workspace_id, reason="superseded")
-
-        if inv_files:
-            with rec.fs_lock, self._scheduler.acquire_non_build_access(
-                workspace_id, wait_s=self.config.default_busy_wait_s
-            ):
-                closure, _ = purge_reverse_import_closure_locked(rec, inv_files, lsp_pool=self._lsp_pool)
-            if argv is None and closure["affected_modules"]:
-                merged: list[str] = list(norm_targets)
-                seen_targets = set(merged)
-                for mod in closure["affected_modules"]:
-                    try:
-                        val_mod = validate_build_target(mod)
-                    except ValidationError as exc:
-                        raise ApiError(400, "invalid_request", str(exc)) from exc
-                    if val_mod not in seen_targets:
-                        seen_targets.add(val_mod)
-                        merged.append(val_mod)
-                norm_targets = tuple(merged)
-                base_cmd = ["lake", "--old", "build", "--no-ansi"] if old else ["lake", "build", "--no-ansi"]
-                cmd = tuple([*base_cmd, *norm_targets])
-
-        build_id = f"b-{uuid.uuid4().hex[:12]}"
-        log_path = self.builds_dir / f"{build_id}.log"
-        log_path.touch()
-        job = _BuildRecord(
-            build_id=build_id, workspace_id=rec.workspace_id, targets=norm_targets,
-            argv=cmd, log_path=log_path, timeout_s=eff_timeout, old=old,
+        return self._build_runner.submit_build(
+            workspace_id,
+            targets=targets,
+            argv=argv,
+            old=old,
+            timeout_s=timeout_s,
+            supersede=supersede,
+            invalidate_dependents_of=invalidate_dependents_of,
         )
-        with self._guard:
-            self._builds[build_id] = job
-            self._prune_old_builds_locked()
-        try:
-            self._scheduler.enqueue(rec.workspace_id, build_id)
-        except ApiError:
-            with self._guard:
-                self._builds.pop(build_id, None)
-            log_path.unlink(missing_ok=True)
-            raise
-        return job.info()
 
     def get_build(self, build_id: str, *, log_offset: int = 0, max_log_bytes: int = 65536) -> dict[str, Any]:
-        with self._guard:
-            job = self._builds.get(build_id)
-        if job is None:
-            raise ApiError(404, "build_not_found", f"unknown build_id {build_id!r}")
-        if log_offset < 0 or max_log_bytes < 0:
-            raise ApiError(400, "invalid_request", "log_offset and max_log_bytes must be >= 0")
-        info = job.info().to_dict()
-        log_chunk, next_offset = "", log_offset
-        if max_log_bytes > 0 and job.log_path.is_file():
-            with job.log_path.open("rb") as stream:
-                stream.seek(log_offset)
-                raw = stream.read(max_log_bytes)
-                next_offset = stream.tell()
-                log_chunk = raw.decode("utf-8", errors="replace")
-        info["log"] = log_chunk
-        info["log_offset"] = next_offset
-        return info
+        return self._build_runner.get_build(build_id, log_offset=log_offset, max_log_bytes=max_log_bytes)
 
     def cancel_build(self, build_id: str, *, reason: str = "cancelled") -> BuildJobInfo:
-        with self._guard:
-            job = self._builds.get(build_id)
-        if job is None:
-            raise ApiError(404, "build_not_found", f"unknown build_id {build_id!r}")
-        proc_to_kill: subprocess.Popen[bytes] | None = None
-        already_terminal = False
-        with job.lock:
-            if job.state in ("succeeded", "failed", "cancelled"):
-                already_terminal = True
-            else:
-                job.cancel_requested = True
-                job.reason = reason
-                if job.state == "queued":
-                    self._scheduler.remove_queued(job.workspace_id, build_id)
-                    job.state = "cancelled" if reason in ("cancelled", "superseded", "superseded_by_sync") else "failed"
-                    job.finished_utc = utc_now()
-                    job.finished_mono = time.monotonic()
-                else:
-                    proc_to_kill = job.proc
-        if not already_terminal and proc_to_kill is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc_to_kill.pid, signal.SIGKILL)
-        return job.info()
+        return self._build_runner.cancel_build(build_id, reason=reason)
 
     def _build_worker_loop(self, slot_idx: int, cpu_slice: tuple[int, ...]) -> None:
-        _ = slot_idx
-        while not self._stop_event.is_set():
-            item = self._scheduler.pop_next(timeout=0.5)
-            if item is None:
-                continue
-            ws_id, build_id = item
-            try:
-                with self._guard:
-                    job = self._builds.get(build_id)
-                    rec = self._workspaces.get(ws_id)
-                if job is None:
-                    continue
-                with job.lock:
-                    if job.cancel_requested or job.state != "queued":
-                        continue
-                    if rec is None:
-                        job.state, job.reason = "failed", "workspace_not_found"
-                        job.finished_utc, job.finished_mono = utc_now(), time.monotonic()
-                        continue
-                    job.state = "running"
-                    job.started_utc, job.started_mono = utc_now(), time.monotonic()
-                self._execute_build(job, rec, cpu_slice)
-            finally:
-                self._scheduler.mark_finished(ws_id, build_id)
+        self._build_runner.worker_loop(slot_idx, cpu_slice)
 
     def _execute_build(self, job: _BuildRecord, rec: WorkspaceCustodian, cpu_slice: tuple[int, ...]) -> None:
-        lean_home = self.get_toolchain_path(rec.layer.toolchain)
-        extra_env = {"LEAN_HOME": str(lean_home), "LEAN_NUM_THREADS": str(max(1, len(cpu_slice))), "TZ": "UTC"}
-        with job.log_path.open("ab") as log_stream:
-            log_stream.write(f"$ {' '.join(job.argv)}\n".encode("utf-8"))
-            log_stream.flush()
-            if self.config.inbox is not None:
-                runner = Runner(self.config.inbox, default_timeout=int(job.timeout_s))
-                proc = runner.popen(
-                    rec.path, log_stream, *job.argv,
-                    isolated=self.config.isolated, rw_lake=True, extra_env=extra_env, cpus=cpu_slice,
-                )
-            else:
-                env = {**os.environ, **extra_env}
-                proc = subprocess.Popen(
-                    list(job.argv), cwd=str(rec.path), stdout=log_stream,
-                    stderr=subprocess.STDOUT, start_new_session=True, env=env,
-                )
-            with job.lock:
-                job.proc = proc
-                was_cancelled = job.cancel_requested
-            if was_cancelled:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-
-            timed_out = False
-            oom_before = self._current_oom_kills()
-            try:
-                rc: int | None = proc.wait(timeout=job.timeout_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                rc = proc.wait()
-            oom_delta = max(0, self._current_oom_kills() - oom_before)
-
-        fail_reason: str | None = None
-        if not timed_out and rc != 0:
-            tail = ""
-            with contextlib.suppress(OSError):
-                with job.log_path.open("rb") as lf:
-                    lf.seek(0, os.SEEK_END)
-                    lf.seek(max(0, lf.tell() - 4096))
-                    tail = lf.read(4096).decode("utf-8", errors="replace")
-            _, _, fail_reason = classify_worker_failure(tail, oom_kill_delta=oom_delta, exit_code=rc)
-            if fail_reason == "cgroup_oom_kill":
-                with self._guard:
-                    self._worker_oom_kills_total += 1
-
-        with job.lock:
-            job.proc = None
-            job.exit_code = rc
-            job.finished_utc, job.finished_mono = utc_now(), time.monotonic()
-            if job.cancel_requested:
-                job.state = "cancelled" if job.reason in ("cancelled", "superseded", "superseded_by_sync") else "failed"
-            elif timed_out:
-                job.state, job.reason = "failed", "timeout"
-            elif rc == 0:
-                job.state = "succeeded"
-            else:
-                job.state, job.reason = "failed", fail_reason or f"exit_{rc}"
-
-        rec.touch()
-        with rec.meta_lock:
-            lean_files = [(p, WATCHED_FILE_CHANGED) for p in sorted(rec.files) if p.endswith(".lean")]
-        if job.state == "succeeded":
-            self._lsp_pool.notify_if_warm(rec.workspace_id, lean_files, close_open_files=True)
-        if self._tracer.enabled:
-            binfo = job.info()
-            self._tracer.record(
-                {
-                    "kind": "build_completed", "workspace_id": binfo.workspace_id, "build_id": binfo.build_id,
-                    "state": binfo.state, "exit_code": binfo.exit_code, "reason": binfo.reason,
-                    "targets": list(binfo.targets), "elapsed_ms": round(binfo.elapsed_s * 1000.0, 2),
-                }
-            )
+        self._build_runner.execute_build(job, rec, cpu_slice)
 
     # -- Workspace deletion, lifecycle, and watchdog --
 
@@ -921,6 +859,11 @@ class CompileServerEngine:
             if workspace_id in self._deleting_workspaces:
                 raise ApiError(
                     409, "workspace_busy", f"workspace {workspace_id!r} is already being deleted; retry shortly",
+                    retryable=True, details={"workspace_id": workspace_id},
+                )
+            if workspace_id in self._creating_workspaces:
+                raise ApiError(
+                    409, "workspace_busy", f"workspace {workspace_id!r} is currently being created; retry shortly",
                     retryable=True, details={"workspace_id": workspace_id},
                 )
             rec = self._workspaces.pop(workspace_id, None)
@@ -971,6 +914,11 @@ class CompileServerEngine:
         self._lsp_pool.evict_all()
         for t in self._workers:
             t.join(timeout=5.0)
+        if self._metrics.enabled:
+            with contextlib.suppress(Exception):
+                self._metrics.emit(self.health())
+        release_server_dir_lock(self._server_lock_fh)
+        self._server_lock_fh = None
         if self._on_shutdown is not None:
             with contextlib.suppress(Exception):
                 self._on_shutdown()
@@ -979,8 +927,8 @@ class CompileServerEngine:
         while not self._stop_event.wait(self.config.watchdog_interval_s):
             self.run_watchdog_tick()
 
-    def run_watchdog_tick(self) -> None:
-        """One housekeeping pass: per-session PSS cap, node soft-cap guard, workspace TTL GC, and idle shutdown."""
+    def run_watchdog_tick(self, *, force_blob_prune: bool = False) -> None:
+        """One housekeeping pass: per-session PSS cap, node soft/critical-cap guard, TTL GC, and idle shutdown."""
         if self._lsp_session_mem_limit_bytes is not None:
             pss_map = self._lsp_pool.session_pss_map()
             for ws_id, pss in sorted(pss_map.items(), key=lambda kv: kv[1], reverse=True):
@@ -1004,10 +952,26 @@ class CompileServerEngine:
                 if running:
                     victim = max(running, key=lambda b: b.started_mono or 0.0)
                     self.cancel_build(victim.build_id, reason="memory_limit_exceeded")
+                if (
+                    self._memory_critical_limit_bytes is not None
+                    and self._current_memory_bytes() >= self._memory_critical_limit_bytes
+                ):
+                    pss_map = self._lsp_pool.session_pss_map()
+                    for ws_id in sorted(pss_map.keys(), key=lambda k: pss_map[k], reverse=True):
+                        if self._lsp_pool.evict(ws_id, only_if_idle=False, force_kill=True):
+                            with self._guard:
+                                self._lsp_memory_recycles_total += 1
+                                rec = self._workspaces.get(ws_id)
+                            if rec is not None:
+                                with rec.meta_lock:
+                                    rec.lsp_memory_recycles += 1
+                            break
 
         now = time.monotonic()
         if self.config.lsp_idle_ttl_s > 0:
             self._lsp_pool.evict_idle_older_than(self.config.lsp_idle_ttl_s, now=now)
+        if self.config.file_idle_ttl_s > 0:
+            self._lsp_pool.close_idle_files_older_than(self.config.file_idle_ttl_s, now=now)
 
         if self.config.workspace_ttl_s > 0:
             running_map, queued_map = self._scheduler.workspace_counts()
@@ -1020,6 +984,8 @@ class CompileServerEngine:
                         self.delete_workspace(ws_id)
 
         self._layer_manager.evict_promoted_layers_if_needed()
+        self._metrics.emit_if_due(now, self.health)
+        self._prune_blob_store_if_needed(now_mono=now, force=force_blob_prune)
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()
@@ -1027,3 +993,24 @@ class CompileServerEngine:
             if active_builds == 0 and queued_builds == 0 and busy_lsp == 0:
                 if (now - self._last_activity_mono) >= self.config.idle_timeout_s:
                     self.shutdown()
+
+    def _prune_blob_store_if_needed(
+        self,
+        *,
+        now_mono: float | None = None,
+        force: bool = False,
+    ) -> tuple[int, int]:
+        max_age = self.config.blob_ttl_s if self.config.blob_ttl_s > 0 else None
+        max_bytes = self.config.max_blob_store_bytes if self.config.max_blob_store_bytes > 0 else None
+        if max_age is None and max_bytes is None:
+            return 0, 0
+        eff_mono = time.monotonic() if now_mono is None else float(now_mono)
+        with self._guard:
+            if (
+                not force
+                and self._last_blob_prune_mono is not None
+                and (eff_mono - self._last_blob_prune_mono) < self._blob_prune_interval_s
+            ):
+                return 0, 0
+            self._last_blob_prune_mono = eff_mono
+        return self._blob_store.prune(max_age_s=max_age, max_bytes=max_bytes)

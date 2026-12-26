@@ -190,6 +190,8 @@ def _cmd_pack_list(args: argparse.Namespace) -> int:
 def _cmd_job_render(args: argparse.Namespace) -> int:
     if args.base_layer and args.kind != "compile-server":
         raise ValidationError("--base-layer is only supported for 'compile-server' jobs")
+    if args.pointer_file and args.kind != "compile-server":
+        raise ValidationError("--pointer-file is only supported for 'compile-server' jobs")
     cfg: KloneConfig = load_config(args.config)
     script = render_job_script(
         args.kind,
@@ -201,6 +203,7 @@ def _cmd_job_render(args: argparse.Namespace) -> int:
         base_layer=args.base_layer,
         shell_dir=args.shell_dir,
         use_ckpt=args.ckpt,
+        pointer_file=args.pointer_file,
     )
     if args.out:
         out_path = Path(args.out)
@@ -297,16 +300,27 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         idle_timeout_s=args.idle_timeout,
         workspace_ttl_s=args.workspace_ttl,
         lsp_idle_ttl_s=args.lsp_idle_ttl,
+        file_idle_ttl_s=args.file_idle_ttl,
+        lsp_max_memory_mb=args.lsp_max_memory_mb,
+        lsp_max_heartbeats=args.lsp_max_heartbeats,
+        lsp_dependency_build_mode=args.lsp_dependency_build_mode,
+        max_pending_checks_per_workspace=args.max_pending_checks_per_workspace,
+        ephemeral_cache_size=args.ephemeral_cache_size,
         auto_materialize_imports=args.auto_materialize_imports,
         materialize_timeout_s=args.materialize_timeout,
         lake_config_file=args.lake_config_file,
         trace_jsonl=args.trace_jsonl,
         trace_blob_dir=args.trace_blob_dir,
+        metrics_jsonl=args.metrics_jsonl,
+        metrics_interval_s=args.metrics_interval,
         toolchain_packs_dir=args.toolchain_packs_dir,
         max_ensure_mem_pct=args.max_ensure_mem_pct,
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
         lazy_layers=lazy_layers,
         max_lazy_layers=args.max_lazy_layers,
+        sweep_dead_servers=args.sweep_dead_servers,
+        blob_ttl_s=args.blob_ttl,
+        max_blob_store_bytes=int(args.max_blob_store_gb * (1024**3)),
         max_promoted_layers=args.max_promoted_layers,
     )
     server = CompileHttpServer(cfg)
@@ -388,6 +402,12 @@ def _cmd_server_shutdown(args: argparse.Namespace) -> int:
 
 
 def _cmd_server_proxy(args: argparse.Namespace) -> int:
+    if args.listen_port is not None and is_login_node() and not args.allow_login_tcp:
+        raise ValidationError(
+            "refusing unauthenticated loopback TCP (--listen-port) on a shared login node: "
+            "use --listen-socket <path> (0600 inside a 0700 directory) instead, "
+            "or pass --allow-login-tcp explicitly for debugging"
+        )
     proxy = RolloverProxyServer(
         pointer_file=args.pointer_file,
         listen_socket=args.listen_socket,
@@ -466,6 +486,9 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
     p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
+    p_srun.add_argument("--sweep-dead-servers", action="store_true", help="At startup, remove dead sibling server dirs whose .server.lock is unheld and older than 60s.")
+    p_srun.add_argument("--blob-ttl", type=float, default=0.0, help="Prune cached sync blobs older than this many seconds (0 disables).")
+    p_srun.add_argument("--max-blob-store-gb", type=float, default=0.0, help="Cap on-disk sync blob store size in GiB, pruning oldest blobs first (0 disables).")
     p_srun.add_argument("--max-promoted-layers", type=int, help="Optional LRU cap on retained promoted layers on scratch (default: unlimited).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
@@ -503,11 +526,46 @@ def _register_server_subcommands(sub: Any) -> None:
         default=0.0,
         help="Evict idle warm LSP sessions after this many seconds without deleting workspace files (0 disables).",
     )
+    p_srun.add_argument(
+        "--file-idle-ttl",
+        type=float,
+        default=0.0,
+        help="Close idle open documents via textDocument/didClose after this many seconds without closing the LSP session (0 disables).",
+    )
+    p_srun.add_argument(
+        "--lsp-max-memory-mb",
+        type=int,
+        help="Optional Lean LSP per-process memory cap passed via lake serve -- -M <MB>.",
+    )
+    p_srun.add_argument(
+        "--lsp-max-heartbeats",
+        type=int,
+        help="Optional Lean LSP maxHeartbeats cap passed via lake serve -- -Dweak.maxHeartbeats=<N>.",
+    )
+    p_srun.add_argument(
+        "--lsp-dependency-build-mode",
+        choices=("always", "once", "never"),
+        default=None,
+        help="Optional Lake dependencyBuildMode passed on textDocument/didOpen for regular workspaces (ephemeral slots always use 'never').",
+    )
+    p_srun.add_argument(
+        "--max-pending-checks-per-workspace",
+        type=int,
+        help="Optional max pending check/goal requests per workspace before fast-failing with 503 server_overloaded.",
+    )
+    p_srun.add_argument(
+        "--ephemeral-cache-size",
+        type=int,
+        default=256,
+        help="Bounded in-memory LRU cache entries for stateless ephemeral checks (default: 256, 0 disables).",
+    )
     p_srun.add_argument("--auto-materialize-imports", action="store_true", help="Automatically materialize missing upstream package `.olean`s on sync.")
     p_srun.add_argument("--materialize-timeout", type=float, default=600.0)
     p_srun.add_argument("--lake-config-file", type=Path, help="Optional LAKE_CONFIG file passed to trusted upstream fetches.")
     p_srun.add_argument("--trace-jsonl", type=Path, help="Optional JSONL path to record all requests and completed builds.")
     p_srun.add_argument("--trace-blob-dir", type=Path, help="Optional content-addressed directory to archive synced blobs for trace replay.")
+    p_srun.add_argument("--metrics-jsonl", type=Path, help="Optional JSONL path to append periodic /v1/health heartbeat snapshots.")
+    p_srun.add_argument("--metrics-interval", type=float, default=60.0, help="Seconds between periodic health heartbeat snapshots (default: 60).")
     p_srun.add_argument("--toolchain-packs-dir", type=Path, help="Optional directory containing toolchain-<tag>.tar packs for dynamic ensure.")
     p_srun.add_argument("--max-ensure-mem-pct", type=int, default=75, help="Emit 409 capacity_advisory above this RAM pct on ensure.")
     p_srun.add_argument("--min-ensure-scratch-free-gb", type=float, default=0.0, help="Emit 409 capacity_advisory below this free /scr floor (GiB) on ensure.")
@@ -540,6 +598,11 @@ def _register_server_subcommands(sub: Any) -> None:
     listen_grp.add_argument("--listen-socket", type=Path, help="Local Unix domain socket path to listen on.")
     listen_grp.add_argument("--listen-port", type=int, help="Local loopback TCP port to listen on.")
     p_sproxy.add_argument("--listen-host", default="127.0.0.1", help="TCP bind host when using --listen-port (default: 127.0.0.1).")
+    p_sproxy.add_argument(
+        "--allow-login-tcp",
+        action="store_true",
+        help="Allow --listen-port loopback TCP binding on a shared login node (debugging only; prefer --listen-socket).",
+    )
     p_sproxy.add_argument("--ssh-target", help="Optional SSH destination (e.g. 'klone' or 'auto') for managed SSH Unix-socket forwarding.")
     p_sproxy.add_argument("--poll-interval", type=float, default=1.0, help="Pointer file poll interval in seconds (default: 1.0).")
     p_sproxy.set_defaults(func=_cmd_server_proxy)
@@ -589,6 +652,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_jr.add_argument("--base-layer")
     p_jr.add_argument("--shell-dir", type=Path)
     p_jr.add_argument("--ckpt", action="store_true")
+    p_jr.add_argument(
+        "--pointer-file",
+        type=Path,
+        help="Optional shared active-server pointer JSON path for compile-server jobs (enables --requeue with --ckpt).",
+    )
     p_jr.add_argument("--out", type=Path)
     p_jr.set_defaults(func=_cmd_job_render)
 

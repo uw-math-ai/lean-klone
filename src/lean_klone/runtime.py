@@ -294,7 +294,7 @@ class Runner:
             raise RuntimeError(f"{argv[0]} exited with status {code}")
 
 
-def _descendant_pids(root_pid: int) -> list[int]:
+def _descendant_pids(root_pid: int, *, proc_root: Path = Path("/proc")) -> list[int]:
     """Walk `/proc/<pid>/task/*/children` to collect `root_pid` and all live descendants."""
     seen: set[int] = set()
     stack = [root_pid]
@@ -303,7 +303,7 @@ def _descendant_pids(root_pid: int) -> list[int]:
         if pid in seen or pid <= 0:
             continue
         seen.add(pid)
-        task_dir = Path(f"/proc/{pid}/task")
+        task_dir = proc_root / str(pid) / "task"
         try:
             entries = list(task_dir.iterdir())
         except OSError:
@@ -349,6 +349,36 @@ def _read_pid_pss_bytes(pid: int) -> int:
 def read_process_tree_pss_bytes(root_pid: int) -> int:
     """Sum `Pss` across `root_pid` and its descendants (avoids double-counting shared `.olean` mmaps)."""
     return sum(_read_pid_pss_bytes(pid) for pid in _descendant_pids(root_pid))
+
+
+def _read_pid_vma_count(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Count virtual memory areas (lines in `/proc/<pid>/maps`) for one process, or return None."""
+    maps_path = proc_root / str(pid) / "maps"
+    try:
+        with maps_path.open("rb") as fh:
+            count = 0
+            trailing = False
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                count += chunk.count(b"\n")
+                trailing = not chunk.endswith(b"\n")
+            return count + (1 if trailing else 0)
+    except OSError:
+        return None
+
+
+def read_process_tree_max_vmas(root_pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Return peak VMA count (`/proc/<pid>/maps` lines) across `root_pid` and its descendants."""
+    if root_pid <= 0:
+        return None
+    peak: int | None = None
+    for pid in _descendant_pids(root_pid, proc_root=proc_root):
+        count = _read_pid_vma_count(pid, proc_root=proc_root)
+        if count is not None and (peak is None or count > peak):
+            peak = count
+    return peak
 
 
 def _read_cgroup_stat_field(stat_path: Path, *keys: str) -> int:

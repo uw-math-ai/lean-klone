@@ -57,6 +57,15 @@ def _require_fields(body: Mapping[str, Any], *keys: str) -> None:
             raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
 
 
+def _parse_int_arg(value: Any, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ApiError(400, "invalid_request", f"{field_name} must be an integer, got boolean")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(400, "invalid_request", f"invalid integer for {field_name}: {value!r}") from exc
+
+
 def _attach_trace_mapping(
     engine: CompileServerEngine,
     meta: dict[str, Any],
@@ -74,22 +83,41 @@ def _attach_trace_mapping(
 
 
 def _goal_payload(
-    file_name: str, line: int, col: int, goals: list[str], started_mono: float, *, layer: LayerSpec | None = None
+    file_name: str,
+    line: int,
+    col: int | None,
+    goals: list[str] | Mapping[str, list[str]],
+    started_mono: float,
+    *,
+    layer: LayerSpec | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"ok": True}
     if layer is not None:
         payload["base_layer"] = layer.name
         payload["toolchain"] = layer.toolchain
-    payload.update(
-        {
-            "file": file_name,
-            "line": line,
-            "col": col,
-            "goals": goals,
-            "goal_count": len(goals),
-            "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
-        }
-    )
+    if col is None:
+        assert isinstance(goals, Mapping)
+        payload.update(
+            {
+                "file": file_name,
+                "line": line,
+                "goals_before": goals["before"],
+                "goals_after": goals["after"],
+                "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            }
+        )
+    else:
+        assert isinstance(goals, list)
+        payload.update(
+            {
+                "file": file_name,
+                "line": line,
+                "col": col,
+                "goals": goals,
+                "goal_count": len(goals),
+                "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            }
+        )
     return payload
 
 
@@ -203,19 +231,23 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout_s=float(body.get("timeout_s", 120.0)), busy_wait_s=body.get("busy_wait_s"),
             cancel_check=ctx.cancel_check,
         )
-        ctx.trace_meta.update({"toolchain": layer.toolchain, "recovered": res.recovered})
+        ctx.trace_meta.update({"toolchain": layer.toolchain, "recovered": res.recovered, "cache_hit": res.cache_hit})
         payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
-        payload.update({"base_layer": layer.name, "toolchain": layer.toolchain, "file": res.file})
+        payload.update({"base_layer": layer.name, "toolchain": layer.toolchain, "file": res.file, "cache_hit": res.cache_hit})
         return 200, payload
 
     def _handle_ephemeral_goal(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
         body = self._read_json_body()
-        _require_fields(body, "base_layer", "content", "line", "col")
+        _require_fields(body, "base_layer", "content", "line")
         req_layer = str(body["base_layer"])
         req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
         req_file = str(body.get("file") or "Scratch.lean")
-        req_line, req_col = int(body["line"]), int(body["col"])
-        ctx.trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line, "col": req_col}
+        req_line = _parse_int_arg(body["line"], "line")
+        raw_col = body.get("col")
+        req_col = _parse_int_arg(raw_col, "col") if raw_col is not None else None
+        ctx.trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line}
+        if req_col is not None:
+            ctx.trace_meta["col"] = req_col
         t_goal = time.monotonic()
         layer, goals = ctx.engine.query_goal_ephemeral(
             req_layer, str(body["content"]), req_line, req_col, toolchain=req_tc, file_name=req_file,
@@ -359,9 +391,14 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_workspace_goal(
         self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
     ) -> tuple[int, Mapping[str, Any]]:
-        _require_fields(body, "file", "line", "col")
-        req_file, req_line, req_col = str(body["file"]), int(body["line"]), int(body["col"])
-        ctx.trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+        _require_fields(body, "file", "line")
+        req_file = str(body["file"])
+        req_line = _parse_int_arg(body["line"], "line")
+        raw_col = body.get("col")
+        req_col = _parse_int_arg(raw_col, "col") if raw_col is not None else None
+        ctx.trace_meta = {"file": req_file, "line": req_line}
+        if req_col is not None:
+            ctx.trace_meta["col"] = req_col
         t_goal = time.monotonic()
         goals = ctx.engine.query_goal(
             ws_id, req_file, req_line, req_col,
@@ -532,13 +569,26 @@ def write_ready_metadata(config: ServerConfig, engine: CompileServerEngine) -> P
         tmp.unlink(missing_ok=True)
 
 
-def _pointer_matches_owner(pointer_file: Path, *, job_id: str, socket_path: str) -> bool:
-    """Return True if `pointer_file` currently points to `(job_id, socket_path)`."""
+def _pointer_matches_owner(
+    pointer_file: Path,
+    *,
+    job_id: str,
+    socket_path: str,
+    instance_id: str | None = None,
+) -> bool:
+    """Return True if `pointer_file` currently points to this server instance."""
     try:
         data = json.loads(pointer_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return isinstance(data, dict) and data.get("job_id") == job_id and data.get("socket_path") == socket_path
+    if not isinstance(data, dict):
+        return False
+    if data.get("job_id") != job_id or data.get("socket_path") != socket_path:
+        return False
+    file_instance_id = data.get("instance_id")
+    if instance_id is not None and file_instance_id is not None:
+        return file_instance_id == instance_id
+    return True
 
 
 def write_pointer_metadata(
@@ -551,18 +601,25 @@ def write_pointer_metadata(
     """Atomically write a zero-secret `0600` active-server pointer file.
 
     When `only_if_owner=True` (used on drain/shutdown), the file is updated only if its
-    current `job_id` and `socket_path` match this server so an exiting server never
-    clobbers a newer replacement server's pointer.
+    current `(job_id, socket_path, instance_id)` match this server so an exiting server
+    (including a requeued Slurm job sharing `SLURM_JOB_ID`) never clobbers a newer
+    replacement server's pointer.
     """
     if config.pointer_file is None:
         return None
     sock_str = str(config.socket_path)
-    if only_if_owner and not _pointer_matches_owner(config.pointer_file, job_id=config.job_id, socket_path=sock_str):
+    if only_if_owner and not _pointer_matches_owner(
+        config.pointer_file,
+        job_id=config.job_id,
+        socket_path=sock_str,
+        instance_id=engine.instance_id,
+    ):
         return None
     payload = {
         "schema": 1,
         "state": state,
         "job_id": config.job_id,
+        "instance_id": engine.instance_id,
         "host": engine.health().host,
         "socket_path": sock_str,
         "started_utc": engine.started_utc,
@@ -570,13 +627,14 @@ def write_pointer_metadata(
         "layers": engine.layers(),
         "toolchains": engine.registered_toolchains(),
     }
-    tmp = config.work_root / f".pointer-{uuid.uuid4().hex[:8]}.json"
+    config.pointer_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.pointer_file.parent / f".pointer-{uuid.uuid4().hex[:8]}.json"
     try:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
-        published = atomic_publish_file(tmp, config.pointer_file)
-        os.chmod(published, 0o600)
-        return published
+        os.replace(tmp, config.pointer_file)
+        os.chmod(config.pointer_file, 0o600)
+        return config.pointer_file
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -597,6 +655,7 @@ class CompileHttpServer:
     ) -> None:
         self.config = config
         self._httpd: _ThreadingUnixHTTPServer | None = None
+        self._serving = False
         self._user_on_shutdown = on_shutdown
         self._pointer_lock = threading.Lock()
         self._pointer_stopped = False
@@ -638,34 +697,78 @@ class CompileHttpServer:
 
     def _request_http_shutdown(self) -> None:
         httpd = self._httpd
-        if httpd is not None:
+        if httpd is not None and self._serving:
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     def serve_forever(self) -> None:
         assert self._httpd is not None
         prev_term = None
         prev_int = None
+        wake_r: int | None = None
+        wake_w: int | None = None
+        stop_sig_watcher: threading.Event | None = None
+        sig_thread: threading.Thread | None = None
         if threading.current_thread() is threading.main_thread():
-            prev_term = signal.signal(signal.SIGTERM, lambda *_: self.engine.shutdown())
-            prev_int = signal.signal(signal.SIGINT, lambda *_: self.engine.shutdown())
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_w, False)
+            stop_sig_watcher = threading.Event()
+
+            def _signal_watcher() -> None:
+                assert wake_r is not None and stop_sig_watcher is not None
+                try:
+                    while not stop_sig_watcher.is_set():
+                        ready, _, _ = select.select([wake_r], [], [], 0.2)
+                        if ready:
+                            with contextlib.suppress(OSError):
+                                os.read(wake_r, 64)
+                            if not stop_sig_watcher.is_set():
+                                self._request_http_shutdown()
+                            return
+                except OSError:
+                    return
+
+            sig_thread = threading.Thread(target=_signal_watcher, name="lk-signal-shutdown", daemon=True)
+            sig_thread.start()
+
+            def _on_signal(_signum: int, _frame: Any) -> None:
+                if wake_w is not None:
+                    with contextlib.suppress(OSError):
+                        os.write(wake_w, b"\x01")
+
+            prev_term = signal.signal(signal.SIGTERM, _on_signal)
+            prev_int = signal.signal(signal.SIGINT, _on_signal)
+        self._serving = True
         try:
             self._httpd.serve_forever(poll_interval=0.2)
         finally:
+            self._serving = False
             if prev_term is not None:
                 signal.signal(signal.SIGTERM, prev_term)
             if prev_int is not None:
                 signal.signal(signal.SIGINT, prev_int)
+            if stop_sig_watcher is not None and wake_r is not None and wake_w is not None:
+                stop_sig_watcher.set()
+                with contextlib.suppress(OSError):
+                    os.write(wake_w, b"\x01")
+                if sig_thread is not None:
+                    sig_thread.join(timeout=2.0)
+                with contextlib.suppress(OSError):
+                    os.close(wake_r)
+                with contextlib.suppress(OSError):
+                    os.close(wake_w)
             self.close()
 
     def close(self) -> None:
         self._mark_pointer_stopped()
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            if self._serving:
+                with contextlib.suppress(Exception):
+                    httpd.shutdown()
+            with contextlib.suppress(Exception):
+                httpd.server_close()
         self.engine.shutdown()
-        if self._httpd is not None:
-            with contextlib.suppress(Exception):
-                self._httpd.shutdown()
-            with contextlib.suppress(Exception):
-                self._httpd.server_close()
-            self._httpd = None
         self.config.socket_path.unlink(missing_ok=True)
         if self.config.ready_file is not None:
             self.config.ready_file.unlink(missing_ok=True)

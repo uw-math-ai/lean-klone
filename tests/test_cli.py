@@ -152,6 +152,44 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc5, 2)
         self.assertIn("lean-klone: error:", err5)
 
+    def test_server_proxy_refuses_listen_port_on_login_node_unless_allowed(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            ptr = Path(td) / "active-server.json"
+            sock = Path(td) / "proxy.sock"
+            with mock.patch("lean_klone.cli.is_login_node", return_value=True):
+                rc, _, err = _run_cli_both(
+                    ["server", "proxy", "--pointer-file", str(ptr), "--listen-port", "8740"]
+                )
+                self.assertEqual(rc, 2)
+                self.assertIn("--listen-socket", err)
+                self.assertIn("--allow-login-tcp", err)
+
+                with mock.patch("lean_klone.cli.RolloverProxyServer") as mock_proxy:
+                    rc_allow, _, err_allow = _run_cli_both(
+                        [
+                            "server",
+                            "proxy",
+                            "--pointer-file",
+                            str(ptr),
+                            "--listen-port",
+                            "8740",
+                            "--allow-login-tcp",
+                        ]
+                    )
+                    self.assertEqual(rc_allow, 0, err_allow)
+                    mock_proxy.assert_called_once()
+                    mock_proxy.return_value.serve_forever.assert_called_once()
+
+                with mock.patch("lean_klone.cli.RolloverProxyServer") as mock_unix:
+                    rc_sock, _, err_sock = _run_cli_both(
+                        ["server", "proxy", "--pointer-file", str(ptr), "--listen-socket", str(sock)]
+                    )
+                    self.assertEqual(rc_sock, 0, err_sock)
+                    mock_unix.assert_called_once()
+                    mock_unix.return_value.serve_forever.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
