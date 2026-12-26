@@ -8,6 +8,7 @@ machine in `server.py`. See `ARCHITECTURE.md` §4.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 import errno
 import http.server
 import json
@@ -27,7 +28,7 @@ from .lsp import LeanLspSession, LspCancelledError, summarize_check_results
 from .runtime import HostResourceLimits
 from .scratch import atomic_publish_file
 from .server import TRACE_INLINE_MANIFEST_MAX_FILES, CompileServerEngine, ServerConfig
-from .store import ApiError, sha256_bytes
+from .store import ApiError, LayerSpec, sha256_bytes
 from .validation import ValidationError
 
 
@@ -42,14 +43,64 @@ def _client_disconnected(sock: socket.socket | None) -> bool:
         if not ready:
             return False
         flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
-        peeked = sock.recv(1, flags)
-        return peeked == b""
+        return sock.recv(1, flags) == b""
     except (BlockingIOError, InterruptedError):
         return False
     except OSError as exc:
-        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
-            return False
-        return True
+        return exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR)
+
+
+def _require_fields(body: Mapping[str, Any], *keys: str) -> None:
+    """Raise 400 `invalid_request` if any required key is missing from `body`."""
+    for req_key in keys:
+        if req_key not in body:
+            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
+
+
+def _attach_trace_mapping(
+    engine: CompileServerEngine,
+    meta: dict[str, Any],
+    inline_key: str,
+    blob_key: str,
+    mapping: Mapping[str, Any],
+) -> None:
+    if len(mapping) <= TRACE_INLINE_MANIFEST_MAX_FILES:
+        meta[inline_key] = dict(mapping)
+    else:
+        raw = json.dumps(mapping, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sha = sha256_bytes(raw)
+        engine.save_trace_blob(sha, raw)
+        meta[blob_key] = sha
+
+
+def _goal_payload(
+    file_name: str, line: int, col: int, goals: list[str], started_mono: float, *, layer: LayerSpec | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"ok": True}
+    if layer is not None:
+        payload["base_layer"] = layer.name
+        payload["toolchain"] = layer.toolchain
+    payload.update(
+        {
+            "file": file_name,
+            "line": line,
+            "col": col,
+            "goals": goals,
+            "goal_count": len(goals),
+            "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+        }
+    )
+    return payload
+
+
+@dataclass
+class _RequestContext:
+    engine: CompileServerEngine
+    qs: dict[str, list[str]]
+    trace_ws: str | None
+    trace_meta: dict[str, Any] = field(default_factory=dict)
+    cancel_check: Callable[[], bool] = lambda: False
+    after_reply: Callable[[], None] | None = None
 
 
 class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -106,360 +157,308 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             raise ApiError(400, "invalid_request", "request body must be a JSON object")
         return obj
 
+    def _handle_health(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        return 200, ctx.engine.health().to_dict()
+
+    def _handle_layers(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        return 200, {"ok": True, "layers": ctx.engine.layers()}
+
+    def _handle_list_workspaces(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        return 200, {"ok": True, "workspaces": [w.to_dict() for w in ctx.engine.list_workspaces()]}
+
+    def _handle_store_blobs(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        body = self._read_json_body()
+        _require_fields(body, "blobs")
+        res_blobs = ctx.engine.store_blobs(body["blobs"])
+        ctx.trace_meta = {"stored": res_blobs["stored"], "bytes": res_blobs["bytes"]}
+        return 200, res_blobs
+
+    def _handle_ensure_environment(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        body = self._read_json_body()
+        _require_fields(body, "toolchain")
+        res_env = ctx.engine.ensure_environment(
+            toolchain=str(body["toolchain"]),
+            packages=body.get("packages") or (),
+            name=body.get("name"),
+            force=bool(body.get("force", False)),
+            fetch_mathlib_cache=bool(body.get("fetch_mathlib_cache", True)),
+        )
+        ctx.trace_meta = {
+            "toolchain": str(body["toolchain"]),
+            "reused": bool(res_env.get("reused", False)),
+            "layer": (res_env.get("layer") or {}).get("name"),
+        }
+        return (200 if res_env.get("reused") else 201), res_env
+
+    def _handle_ephemeral_check(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        body = self._read_json_body()
+        _require_fields(body, "base_layer", "content")
+        req_layer = str(body["base_layer"])
+        req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+        req_file = str(body.get("file") or "Scratch.lean")
+        ctx.trace_meta = {"base_layer": req_layer, "file": req_file}
+        t_check = time.monotonic()
+        layer, res = ctx.engine.check_ephemeral(
+            req_layer, str(body["content"]), toolchain=req_tc, file_name=req_file,
+            timeout_s=float(body.get("timeout_s", 120.0)), busy_wait_s=body.get("busy_wait_s"),
+            cancel_check=ctx.cancel_check,
+        )
+        ctx.trace_meta.update({"toolchain": layer.toolchain, "recovered": res.recovered})
+        payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
+        payload.update({"base_layer": layer.name, "toolchain": layer.toolchain, "file": res.file})
+        return 200, payload
+
+    def _handle_ephemeral_goal(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        body = self._read_json_body()
+        _require_fields(body, "base_layer", "content", "line", "col")
+        req_layer = str(body["base_layer"])
+        req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
+        req_file = str(body.get("file") or "Scratch.lean")
+        req_line, req_col = int(body["line"]), int(body["col"])
+        ctx.trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line, "col": req_col}
+        t_goal = time.monotonic()
+        layer, goals = ctx.engine.query_goal_ephemeral(
+            req_layer, str(body["content"]), req_line, req_col, toolchain=req_tc, file_name=req_file,
+            timeout_s=float(body.get("timeout_s", 30.0)), busy_wait_s=body.get("busy_wait_s"),
+            cancel_check=ctx.cancel_check,
+        )
+        ctx.trace_meta["toolchain"] = layer.toolchain
+        return 200, _goal_payload(req_file, req_line, req_col, goals, t_goal, layer=layer)
+
+    def _handle_work_close(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        body = self._read_json_body()
+        raw_ws = body.get("workspace_id")
+        if not isinstance(raw_ws, str) or not raw_ws.strip():
+            raise ApiError(400, "invalid_request", "missing required field 'workspace_id'")
+        ws_id = raw_ws.strip()
+        ctx.trace_ws = ws_id
+        return 200, ctx.engine.delete_workspace(ws_id)
+
+    def _handle_admin_drain(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        return 200, ctx.engine.drain()
+
+    def _handle_admin_shutdown(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
+        ctx.after_reply = lambda: threading.Thread(target=ctx.engine.shutdown, daemon=True).start()
+        return 200, {"ok": True, "shutting_down": True}
+
+    def _handle_workspace_sync(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        _require_fields(body, "toolchain", "base_layer")
+        has_manifest = "manifest" in body and body["manifest"] is not None
+        has_base_sha = "base_manifest_sha256" in body and body["base_manifest_sha256"] is not None
+        if not has_manifest and not has_base_sha:
+            raise ApiError(
+                400, "invalid_request",
+                "missing required field 'manifest' (or 'base_manifest_sha256' for delta sync)",
+            )
+        allow_overlay = bool(body.get("allow_metadata_overlay", False))
+        res = ctx.engine.sync_workspace(
+            ws_id,
+            toolchain=str(body["toolchain"]),
+            base_layer=str(body["base_layer"]),
+            manifest=body.get("manifest"),
+            base_manifest_sha256=body.get("base_manifest_sha256"),
+            delta_manifest=body.get("delta_manifest"),
+            deleted_files=body.get("deleted_files") or (),
+            blobs=body.get("blobs"),
+            keep_dirs=body.get("keep_dirs") or (),
+            busy_wait_s=body.get("busy_wait_s"),
+            cancel_active_builds=bool(body.get("cancel_active_builds", False)),
+            allow_metadata_overlay=allow_overlay,
+        )
+        if res.applied:
+            meta: dict[str, Any] = {
+                "toolchain": str(body["toolchain"]),
+                "base_layer": str(body["base_layer"]),
+                "manifest_sha256": res.manifest_sha256,
+                "delta_applied": res.delta_applied,
+                "allow_metadata_overlay": allow_overlay,
+                "keep_dirs": list(body.get("keep_dirs") or ()),
+                "written_count": len(res.written),
+                "written": list(res.written[:50]),
+                "deleted_count": len(res.deleted),
+                "deleted": list(res.deleted[:50]),
+                "materialized_imports": list(res.materialized_imports),
+            }
+            if res.delta_applied:
+                delta_obj = dict(body.get("delta_manifest") or {})
+                meta["base_manifest_sha256"] = str(body.get("base_manifest_sha256", ""))
+                meta["delta_count"] = len(delta_obj)
+                meta["deleted_files"] = list(body.get("deleted_files") or ())
+                _attach_trace_mapping(ctx.engine, meta, "delta_manifest", "delta_manifest_blob_sha256", delta_obj)
+            else:
+                manifest_obj = body["manifest"]
+                meta["file_count"] = len(manifest_obj)
+                _attach_trace_mapping(ctx.engine, meta, "manifest", "manifest_blob_sha256", manifest_obj)
+            ctx.trace_meta = meta
+        else:
+            ctx.trace_meta = {"applied": False, "need_blobs": len(res.need_blobs)}
+        return 200, res.to_dict()
+
+    def _handle_workspace_analyze(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        analysis = ctx.engine.analyze_workspace(ws_id, files=body.get("files"), busy_wait_s=body.get("busy_wait_s"))
+        ctx.trace_meta = {
+            "files": list(analysis.files),
+            "ready_count": analysis.ready_count,
+            "missing_local_count": len(analysis.missing_local),
+            "missing_upstream_count": len(analysis.missing_upstream),
+            "cold_local_closure": analysis.cold_local_closure,
+            "interface_warnings_count": len(analysis.interface_warnings),
+        }
+        return 200, analysis.to_dict()
+
+    def _handle_workspace_promote_layer(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        promoted = ctx.engine.promote_workspace_layer(ws_id, name=body.get("name"), busy_wait_s=body.get("busy_wait_s"))
+        ctx.trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
+        return 201, promoted
+
+    def _handle_workspace_materialize(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        res_mat = ctx.engine.materialize_workspace_imports(
+            ws_id, modules=body.get("modules"), busy_wait_s=body.get("busy_wait_s")
+        )
+        ctx.trace_meta = {"materialized_imports": res_mat["materialized_imports"]}
+        return 200, res_mat
+
+    def _handle_workspace_check(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        req_files = list(body.get("files") or ())
+        ctx.trace_meta = {"files": req_files}
+        t_check = time.monotonic()
+        results = ctx.engine.check_files(
+            ws_id, req_files, timeout_s=float(body.get("timeout_s", 120.0)),
+            busy_wait_s=body.get("busy_wait_s"), cancel_check=ctx.cancel_check,
+        )
+        ctx.trace_meta["recovered"] = any(r.recovered for r in results)
+        # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
+        # is summed per-file LSP time. Top-level `diagnostics` duplicates
+        # `results[].diagnostics` as a flat convenience view.
+        return 200, summarize_check_results(results, elapsed_s=time.monotonic() - t_check)
+
+    def _handle_workspace_goal(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        _require_fields(body, "file", "line", "col")
+        req_file, req_line, req_col = str(body["file"]), int(body["line"]), int(body["col"])
+        ctx.trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+        t_goal = time.monotonic()
+        goals = ctx.engine.query_goal(
+            ws_id, req_file, req_line, req_col,
+            timeout_s=float(body.get("timeout_s", 30.0)), busy_wait_s=body.get("busy_wait_s"),
+            cancel_check=ctx.cancel_check,
+        )
+        return 200, _goal_payload(req_file, req_line, req_col, goals, t_goal)
+
+    def _handle_workspace_builds(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        old = bool(body.get("old", True))
+        supersede = bool(body.get("supersede", False))
+        info = ctx.engine.submit_build(
+            ws_id, targets=body.get("targets") or (), argv=body.get("argv"),
+            old=old, timeout_s=body.get("timeout_s"), supersede=supersede,
+        )
+        ctx.trace_meta = {
+            "build_id": info.build_id,
+            "targets": list(info.targets),
+            "argv": list(info.argv),
+            "old": old,
+            "supersede": supersede,
+        }
+        return 202, info.to_dict()
+
+    def _handle_build_request(
+        self, ctx: _RequestContext, method: str, build_id: str
+    ) -> tuple[int, Mapping[str, Any]] | None:
+        ctx.trace_meta = {"build_id": build_id}
+        if method == "GET":
+            offset = int(ctx.qs.get("offset", ["0"])[0])
+            max_bytes = int(ctx.qs.get("max_bytes", ["65536"])[0])
+            return 200, ctx.engine.get_build(build_id, log_offset=offset, max_log_bytes=max_bytes)
+        if method == "DELETE":
+            return 200, ctx.engine.cancel_build(build_id).to_dict()
+        return None
+
+    _STATIC_ROUTES: Mapping[tuple[str, tuple[str, ...]], Callable[..., tuple[int, Mapping[str, Any]]]] = {
+        ("GET", ("v1", "health")): _handle_health,
+        ("GET", ("v1", "status")): _handle_health,
+        ("GET", ("v1", "layers")): _handle_layers,
+        ("GET", ("v1", "workspaces")): _handle_list_workspaces,
+        ("POST", ("v1", "blobs")): _handle_store_blobs,
+        ("POST", ("v1", "environments", "ensure")): _handle_ensure_environment,
+        ("POST", ("v1", "ephemeral", "check")): _handle_ephemeral_check,
+        ("POST", ("v1", "ephemeral", "goal")): _handle_ephemeral_goal,
+        ("POST", ("v1", "work", "close")): _handle_work_close,
+        ("POST", ("v1", "admin", "drain")): _handle_admin_drain,
+        ("POST", ("v1", "admin", "shutdown")): _handle_admin_shutdown,
+    }
+
+    _WORKSPACE_POST_ROUTES: Mapping[str, Callable[..., tuple[int, Mapping[str, Any]]]] = {
+        "sync": _handle_workspace_sync,
+        "analyze": _handle_workspace_analyze,
+        "promote-layer": _handle_workspace_promote_layer,
+        "materialize": _handle_workspace_materialize,
+        "check": _handle_workspace_check,
+        "goal": _handle_workspace_goal,
+        "builds": _handle_workspace_builds,
+    }
+
     def _dispatch(self, method: str) -> None:
         server: _ThreadingUnixHTTPServer = self.server  # type: ignore[assignment]
         engine = server.engine
         parsed = urlparse(self.path)
         parts = [unquote(p) for p in parsed.path.strip("/").split("/") if p]
-        qs = parse_qs(parsed.query)
         t0 = time.monotonic()
-        trace_ws: str | None = parts[2] if len(parts) >= 3 and parts[:2] == ["v1", "workspaces"] else None
-        trace_action: str = parts[3] if len(parts) == 4 and parts[:2] == ["v1", "workspaces"] else "/".join(parts[1:])
-        trace_meta: dict[str, Any] = {}
-        resp_status = 500
-        resp_ok = False
-        resp_err_code: str | None = None
+        trace_action = parts[3] if len(parts) == 4 and parts[:2] == ["v1", "workspaces"] else "/".join(parts[1:])
+        ctx = _RequestContext(
+            engine=engine,
+            qs=parse_qs(parsed.query),
+            trace_ws=parts[2] if len(parts) >= 3 and parts[:2] == ["v1", "workspaces"] else None,
+            cancel_check=lambda: _client_disconnected(self.connection),
+        )
 
-        def _record_trace() -> None:
+        def _reply(status: int, payload: Mapping[str, Any]) -> None:
             if engine.trace_enabled and not (
                 method == "GET"
                 and (parts in (["v1", "health"], ["v1", "status"]) or (len(parts) == 3 and parts[:2] == ["v1", "builds"]))
             ):
+                err = payload.get("error")
                 engine.record_http_trace(
-                    method=method,
-                    path=parsed.path,
-                    workspace_id=trace_ws,
-                    action=trace_action,
-                    status=resp_status,
-                    ok=resp_ok,
-                    error_code=resp_err_code,
-                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
-                    meta=trace_meta,
+                    method=method, path=parsed.path, workspace_id=ctx.trace_ws, action=trace_action,
+                    status=status, ok=bool(payload.get("ok", status < 400)),
+                    error_code=str(err.get("code")) if isinstance(err, Mapping) else None,
+                    duration_ms=round((time.monotonic() - t0) * 1000.0, 2), meta=ctx.trace_meta,
                 )
-
-        def _reply(status: int, payload: Mapping[str, Any]) -> None:
-            nonlocal resp_status, resp_ok, resp_err_code
-            resp_status = status
-            resp_ok = bool(payload.get("ok", status < 400))
-            err = payload.get("error")
-            if isinstance(err, Mapping):
-                resp_err_code = str(err.get("code"))
-            _record_trace()
             try:
                 self._send_json(status, payload)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 self.close_connection = True
 
-        cancel_check = lambda: _client_disconnected(self.connection)
-
         try:
-            if method == "GET" and parts in (["v1", "health"], ["v1", "status"]):
-                _reply(200, engine.health().to_dict())
-                return
-            if method == "GET" and parts == ["v1", "layers"]:
-                _reply(200, {"ok": True, "layers": engine.layers()})
-                return
-            if method == "GET" and parts == ["v1", "workspaces"]:
-                _reply(200, {"ok": True, "workspaces": [w.to_dict() for w in engine.list_workspaces()]})
-                return
-            if method == "POST" and parts == ["v1", "blobs"]:
-                body = self._read_json_body()
-                if "blobs" not in body:
-                    raise ApiError(400, "invalid_request", "missing required field 'blobs'")
-                res_blobs = engine.store_blobs(body["blobs"])
-                trace_meta = {"stored": res_blobs["stored"], "bytes": res_blobs["bytes"]}
-                _reply(200, res_blobs)
-                return
-            if method == "POST" and parts == ["v1", "environments", "ensure"]:
-                body = self._read_json_body()
-                if "toolchain" not in body:
-                    raise ApiError(400, "invalid_request", "missing required field 'toolchain'")
-                res_env = engine.ensure_environment(
-                    toolchain=str(body["toolchain"]),
-                    packages=body.get("packages") or (),
-                    name=body.get("name"),
-                    force=bool(body.get("force", False)),
-                    fetch_mathlib_cache=bool(body.get("fetch_mathlib_cache", True)),
-                )
-                trace_meta = {
-                    "toolchain": str(body["toolchain"]),
-                    "reused": bool(res_env.get("reused", False)),
-                    "layer": (res_env.get("layer") or {}).get("name"),
-                }
-                _reply(200 if res_env.get("reused") else 201, res_env)
-                return
-            if method == "POST" and parts == ["v1", "ephemeral", "check"]:
-                body = self._read_json_body()
-                for req_key in ("base_layer", "content"):
-                    if req_key not in body:
-                        raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
-                req_layer = str(body["base_layer"])
-                req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
-                req_file = str(body.get("file") or "Scratch.lean")
-                trace_meta = {"base_layer": req_layer, "file": req_file}
-                t_check = time.monotonic()
-                layer, res = engine.check_ephemeral(
-                    req_layer,
-                    str(body["content"]),
-                    toolchain=req_tc,
-                    file_name=req_file,
-                    timeout_s=float(body.get("timeout_s", 120.0)),
-                    busy_wait_s=body.get("busy_wait_s"),
-                    cancel_check=cancel_check,
-                )
-                trace_meta["toolchain"] = layer.toolchain
-                trace_meta["recovered"] = res.recovered
-                payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
-                payload["base_layer"] = layer.name
-                payload["toolchain"] = layer.toolchain
-                payload["file"] = res.file
-                _reply(200, payload)
-                return
-            if method == "POST" and parts == ["v1", "ephemeral", "goal"]:
-                body = self._read_json_body()
-                for req_key in ("base_layer", "content", "line", "col"):
-                    if req_key not in body:
-                        raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
-                req_layer = str(body["base_layer"])
-                req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
-                req_file = str(body.get("file") or "Scratch.lean")
-                req_line = int(body["line"])
-                req_col = int(body["col"])
-                trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line, "col": req_col}
-                t_goal = time.monotonic()
-                layer, goals = engine.query_goal_ephemeral(
-                    req_layer,
-                    str(body["content"]),
-                    req_line,
-                    req_col,
-                    toolchain=req_tc,
-                    file_name=req_file,
-                    timeout_s=float(body.get("timeout_s", 30.0)),
-                    busy_wait_s=body.get("busy_wait_s"),
-                    cancel_check=cancel_check,
-                )
-                trace_meta["toolchain"] = layer.toolchain
-                _reply(
-                    200,
-                    {
-                        "ok": True,
-                        "base_layer": layer.name,
-                        "toolchain": layer.toolchain,
-                        "file": req_file,
-                        "line": req_line,
-                        "col": req_col,
-                        "goals": goals,
-                        "goal_count": len(goals),
-                        "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
-                    },
-                )
-                return
-            if method == "POST" and parts == ["v1", "work", "close"]:
-                body = self._read_json_body()
-                raw_ws = body.get("workspace_id")
-                if not isinstance(raw_ws, str) or not raw_ws.strip():
-                    raise ApiError(400, "invalid_request", "missing required field 'workspace_id'")
-                ws_id = raw_ws.strip()
-                trace_ws = ws_id
-                _reply(200, engine.delete_workspace(ws_id))
-                return
-            if method == "POST" and parts == ["v1", "admin", "drain"]:
-                _reply(200, engine.drain())
-                return
-            if method == "POST" and parts == ["v1", "admin", "shutdown"]:
-                _reply(200, {"ok": True, "shutting_down": True})
-                threading.Thread(target=engine.shutdown, daemon=True).start()
-                return
-
-            if len(parts) == 4 and parts[:2] == ["v1", "workspaces"]:
-                ws_id, action = parts[2], parts[3]
-                body = self._read_json_body()
-                if method == "POST" and action == "sync":
-                    for req_key in ("toolchain", "base_layer"):
-                        if req_key not in body:
-                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
-                    has_manifest = "manifest" in body and body["manifest"] is not None
-                    has_base_sha = "base_manifest_sha256" in body and body["base_manifest_sha256"] is not None
-                    if not has_manifest and not has_base_sha:
-                        raise ApiError(
-                            400,
-                            "invalid_request",
-                            "missing required field 'manifest' (or 'base_manifest_sha256' for delta sync)",
-                        )
-                    allow_overlay = bool(body.get("allow_metadata_overlay", False))
-                    res = engine.sync_workspace(
-                        ws_id,
-                        toolchain=str(body["toolchain"]),
-                        base_layer=str(body["base_layer"]),
-                        manifest=body.get("manifest"),
-                        base_manifest_sha256=body.get("base_manifest_sha256"),
-                        delta_manifest=body.get("delta_manifest"),
-                        deleted_files=body.get("deleted_files") or (),
-                        blobs=body.get("blobs"),
-                        keep_dirs=body.get("keep_dirs") or (),
-                        busy_wait_s=body.get("busy_wait_s"),
-                        cancel_active_builds=bool(body.get("cancel_active_builds", False)),
-                        allow_metadata_overlay=allow_overlay,
-                    )
-                    if res.applied:
-                        trace_meta = {
-                            "toolchain": str(body["toolchain"]),
-                            "base_layer": str(body["base_layer"]),
-                            "manifest_sha256": res.manifest_sha256,
-                            "delta_applied": res.delta_applied,
-                            "allow_metadata_overlay": allow_overlay,
-                            "keep_dirs": list(body.get("keep_dirs") or ()),
-                            "written_count": len(res.written),
-                            "written": list(res.written[:50]),
-                            "deleted_count": len(res.deleted),
-                            "deleted": list(res.deleted[:50]),
-                            "materialized_imports": list(res.materialized_imports),
-                        }
-                        if res.delta_applied:
-                            delta_obj = dict(body.get("delta_manifest") or {})
-                            deleted_obj = list(body.get("deleted_files") or ())
-                            trace_meta["base_manifest_sha256"] = str(body.get("base_manifest_sha256", ""))
-                            trace_meta["delta_count"] = len(delta_obj)
-                            trace_meta["deleted_files"] = deleted_obj
-                            if len(delta_obj) <= TRACE_INLINE_MANIFEST_MAX_FILES:
-                                trace_meta["delta_manifest"] = delta_obj
-                            else:
-                                dbytes = json.dumps(delta_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                                dsha = sha256_bytes(dbytes)
-                                engine.save_trace_blob(dsha, dbytes)
-                                trace_meta["delta_manifest_blob_sha256"] = dsha
-                        else:
-                            manifest_obj = body["manifest"]
-                            trace_meta["file_count"] = len(manifest_obj)
-                            if len(manifest_obj) <= TRACE_INLINE_MANIFEST_MAX_FILES:
-                                trace_meta["manifest"] = dict(manifest_obj)
-                            else:
-                                mbytes = json.dumps(manifest_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                                msha = sha256_bytes(mbytes)
-                                engine.save_trace_blob(msha, mbytes)
-                                trace_meta["manifest_blob_sha256"] = msha
-                    else:
-                        trace_meta = {"applied": False, "need_blobs": len(res.need_blobs)}
-                    _reply(200, res.to_dict())
-                    return
-                if method == "POST" and action == "analyze":
-                    analysis = engine.analyze_workspace(
-                        ws_id,
-                        files=body.get("files"),
-                        busy_wait_s=body.get("busy_wait_s"),
-                    )
-                    trace_meta = {
-                        "files": list(analysis.files),
-                        "ready_count": analysis.ready_count,
-                        "missing_local_count": len(analysis.missing_local),
-                        "missing_upstream_count": len(analysis.missing_upstream),
-                        "cold_local_closure": analysis.cold_local_closure,
-                        "interface_warnings_count": len(analysis.interface_warnings),
-                    }
-                    _reply(200, analysis.to_dict())
-                    return
-                if method == "POST" and action == "promote-layer":
-                    promoted = engine.promote_workspace_layer(
-                        ws_id,
-                        name=body.get("name"),
-                        busy_wait_s=body.get("busy_wait_s"),
-                    )
-                    trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
-                    _reply(201, promoted)
-                    return
-                if method == "POST" and action == "materialize":
-                    res_mat = engine.materialize_workspace_imports(
-                        ws_id,
-                        modules=body.get("modules"),
-                        busy_wait_s=body.get("busy_wait_s"),
-                    )
-                    trace_meta = {"materialized_imports": res_mat["materialized_imports"]}
-                    _reply(200, res_mat)
-                    return
-                if method == "POST" and action == "check":
-                    req_files = list(body.get("files") or ())
-                    trace_meta = {"files": req_files}
-                    t_check = time.monotonic()
-                    results = engine.check_files(
-                        ws_id,
-                        req_files,
-                        timeout_s=float(body.get("timeout_s", 120.0)),
-                        busy_wait_s=body.get("busy_wait_s"),
-                        cancel_check=cancel_check,
-                    )
-                    trace_meta["recovered"] = any(r.recovered for r in results)
-                    # `elapsed_ms` is handler wall time (matching `/goal`); `lsp_elapsed_ms`
-                    # is summed per-file LSP time. Top-level `diagnostics` duplicates
-                    # `results[].diagnostics` as a flat convenience view.
-                    _reply(200, summarize_check_results(results, elapsed_s=time.monotonic() - t_check))
-                    return
-                if method == "POST" and action == "goal":
-                    for req_key in ("file", "line", "col"):
-                        if req_key not in body:
-                            raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
-                    req_file = str(body["file"])
-                    req_line = int(body["line"])
-                    req_col = int(body["col"])
-                    trace_meta = {"file": req_file, "line": req_line, "col": req_col}
-                    t_goal = time.monotonic()
-                    goals = engine.query_goal(
-                        ws_id,
-                        req_file,
-                        req_line,
-                        req_col,
-                        timeout_s=float(body.get("timeout_s", 30.0)),
-                        busy_wait_s=body.get("busy_wait_s"),
-                        cancel_check=cancel_check,
-                    )
-                    _reply(
-                        200,
-                        {
-                            "ok": True,
-                            "file": req_file,
-                            "line": req_line,
-                            "col": req_col,
-                            "goals": goals,
-                            "goal_count": len(goals),
-                            "elapsed_ms": round((time.monotonic() - t_goal) * 1000.0, 2),
-                        },
-                    )
-                    return
-                if method == "POST" and action == "builds":
-                    info = engine.submit_build(
-                        ws_id,
-                        targets=body.get("targets") or (),
-                        argv=body.get("argv"),
-                        old=bool(body.get("old", True)),
-                        timeout_s=body.get("timeout_s"),
-                        supersede=bool(body.get("supersede", False)),
-                    )
-                    trace_meta = {
-                        "build_id": info.build_id,
-                        "targets": list(info.targets),
-                        "argv": list(info.argv),
-                        "old": bool(body.get("old", True)),
-                        "supersede": bool(body.get("supersede", False)),
-                    }
-                    _reply(202, info.to_dict())
-                    return
-
-            if method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "workspaces"]:
-                _reply(200, engine.delete_workspace(parts[2]))
-                return
-
-            if len(parts) == 3 and parts[:2] == ["v1", "builds"]:
-                build_id = parts[2]
-                trace_meta = {"build_id": build_id}
-                if method == "GET":
-                    offset = int(qs.get("offset", ["0"])[0])
-                    max_bytes = int(qs.get("max_bytes", ["65536"])[0])
-                    _reply(200, engine.get_build(build_id, log_offset=offset, max_log_bytes=max_bytes))
-                    return
-                if method == "DELETE":
-                    _reply(200, engine.cancel_build(build_id).to_dict())
-                    return
-
-            raise ApiError(404, "not_found", f"unknown endpoint: {method} {parsed.path}")
+            static_handler = self._STATIC_ROUTES.get((method, tuple(parts)))
+            if static_handler is not None:
+                status, payload = static_handler(self, ctx)
+            elif method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "workspaces"] and parts[3] in self._WORKSPACE_POST_ROUTES:
+                status, payload = self._WORKSPACE_POST_ROUTES[parts[3]](self, ctx, parts[2], self._read_json_body())
+            elif method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "workspaces"]:
+                status, payload = 200, engine.delete_workspace(parts[2])
+            elif len(parts) == 3 and parts[:2] == ["v1", "builds"]:
+                res = self._handle_build_request(ctx, method, parts[2])
+                if res is None:
+                    raise ApiError(404, "not_found", f"unknown endpoint: {method} {parsed.path}")
+                status, payload = res
+            else:
+                raise ApiError(404, "not_found", f"unknown endpoint: {method} {parsed.path}")
+            _reply(status, payload)
+            if ctx.after_reply is not None:
+                ctx.after_reply()
         except LspCancelledError as exc:
             _reply(499, ApiError(499, "client_disconnected", str(exc), retryable=True).to_dict())
         except ApiError as exc:
@@ -514,9 +513,7 @@ def _pointer_matches_owner(pointer_file: Path, *, job_id: str, socket_path: str)
         data = json.loads(pointer_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if not isinstance(data, dict):
-        return False
-    return data.get("job_id") == job_id and data.get("socket_path") == socket_path
+    return isinstance(data, dict) and data.get("job_id") == job_id and data.get("socket_path") == socket_path
 
 
 def write_pointer_metadata(
@@ -535,9 +532,7 @@ def write_pointer_metadata(
     if config.pointer_file is None:
         return None
     sock_str = str(config.socket_path)
-    if only_if_owner and not _pointer_matches_owner(
-        config.pointer_file, job_id=config.job_id, socket_path=sock_str
-    ):
+    if only_if_owner and not _pointer_matches_owner(config.pointer_file, job_id=config.job_id, socket_path=sock_str):
         return None
     payload = {
         "schema": 1,
