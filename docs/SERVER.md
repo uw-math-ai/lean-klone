@@ -1,170 +1,123 @@
-# `lean-klone` Shared Compile Server Design (v2)
+# `lean-klone` Shared Compile Server Operations & API Reference
 
-> **Status:** Audited v2 design (Phase 1 implemented in `lean_klone.server`, `lean_klone.client`, `lean_klone.lsp`, `lean_klone.slurm`).
-> **Scope:** Cluster-mechanics compile & incremental LSP server on UW Hyak **Klone** for multi-agent Lean 4.36/4.37+ library formalization (e.g., `uw-commons`, `TauCeti`, `lean-to-`, standalone packages).
+> **Status:** Production v2 architecture (modularized across `server.py`, `http_api.py`, `layer_manager.py`, `env_provisioner.py`, `workspace_sync.py`, `ephemeral.py`, `build_runner.py`, `soundness.py`, `lsp.py`, `lsp_pool.py`, `blobs.py`, `store.py`, `custodian.py`, `metrics.py`, `proxy.py`, `client.py`, `work_client.py`, `slurm.py`).
+> **Scope:** Cluster-mechanics compile & incremental LSP server on UW Hyak **Klone** for multi-agent Lean 4.36/4.37+ library formalization (e.g., `uw-commons`, `TauCeti`, `CFSG`, `Stacks`, standalone packages).
 
 ---
 
 ## 1. Purpose, Goals, and Non-Goals
 
-### Problem statement
-
-Agents formalizing papers into a Mathlib-scale Lean 4 library (such as `uw-commons`, depending on Mathlib, Tau Ceti, Lean Pool, and PaperLib on Lean `v4.36.0` / Lake 5) need fast incremental checks (`lake serve`) and full module builds (`lake build`) without paying ~10–16 s cold startup per edit or duplicating 20+ GB of compiled `.olean` trees per worktree.
-
 ### Goals
 
-- **One warm Klone compute-node compile server serving multiple named workspaces:** Unpacks `noble-scm.sif`, Lean toolchain(s), and base dependency layer(s) onto node-local NVMe `/scr` once, then serves isolated per-branch/per-PR workspaces over a `0700` Unix domain socket (`api.sock`).
-- **Lean 4.36/4.37 `module`-system native:** Handles `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.trace`, and `.lake/build/ir/*` properly (full artifact purge on file deletion/rename, `workspace/didChangeWatchedFiles` refresh after builds, `lake --old build` for cached layers).
-- **Zero-token, zero-TCP security on shared Klone nodes:** Binds only a `0700` Unix domain socket under `/scr/$USER/lean-klone/server/<job_id>/api.sock` (forwarded over `ssh -L 127.0.0.1:<port>:/scr/$USER/.../api.sock` when accessed from a workstation). No TCP ports on shared compute nodes and no bearer tokens written to GPFS (`AGENTS.md` Invariant #2).
-- **Honest two-stage dependency model:** Cleanly separates *trusted* dependency materialization (when a branch adds a brand-new upstream import missing from the base layer) from *hardened offline* `inbox --isolated` execution.
-- **Asynchronous builds & userspace memory guard:** Long `lake build` calls return `202 Accepted` with a `build_id` (pollable logs + `killpg` cancellation) instead of blocking an HTTP request for 30–60 minutes, and a userspace `Pss` + cgroup memory watchdog aborts runaway builds before Slurm's step-wide `OOMKillStep` kills the whole node.
-- **Strict `lean-klone` boundaries:** Python >= 3.11 stdlib only, cluster mechanics only (no hardcoded `sorry`/axiom verdict parsing—downstream repos run their own `AuditAxioms.lean` or `lake check` through generic commands), offline-testable.
+- **One warm Klone compute-node compile server serving multiple named workspaces & stateless ephemeral queries:** Unpacks `noble-scm.sif`, Lean toolchain(s), and base dependency layer(s) (eagerly or lazily on first use) onto node-local NVMe `/scr` once, then serves isolated workspaces and pooled ephemeral scratch slots over a `0700` Unix domain socket (`api.sock`).
+- **Lean 4.36/4.37 `module`-system native:** Handles `.olean`, `.olean.server`, `.olean.private`, `.ilean`, `.trace`, `.hash`, and `.lake/build/ir/*` properly — full artifact purge on file deletion/rename (including untracked base-layer files), reverse-import closure invalidation on builds, `workspace/didChangeWatchedFiles` refresh after syncs/builds, and `lake --old` for cached layers.
+- **Zero-token, zero-TCP security on shared Klone nodes:** Binds only a `0700` Unix domain socket under `/scr/$USER/lean-klone/server/<job_id>/api.sock` (accessed via `lean-klone server proxy` or `ssh -L`). No TCP ports on shared compute nodes and no bearer tokens written to GPFS (`AGENTS.md` Invariant #3).
+- **Preemption-resilient rollover:** `compile-server --ckpt --pointer-file ...` pairs with `lean-klone server proxy` and `WorkClient`'s rollover retry/re-sync loop to bridge Slurm requeues transparently.
+- **Honest two-stage dependency model & policy-free soundness primitives:** Keeps *trusted* upstream materialization strictly isolated from *hardened offline* `inbox --isolated` candidate checks/builds, and exposes raw read-only `Lean.collectAxioms` inspection (`POST /v1/workspaces/{id}/axioms`) without embedding grading policy.
+- **Userspace memory & scratch guards:** Async builds (`202 Accepted`) + `Pss`/cgroup watchdog + per-session LSP memory/heartbeat/idle caps + TOCTOU-safe blob pruning + `.server.lock` dead-server sweeping keep long-running (48 h+) allocations healthy without triggering step-wide `OOMKillStep`.
 
 ### Non-Goals
 
-- **Not a step-by-step tactic-tree REPL server:** Uses stock `lake serve` and `lake build` shipped in every Lean 4 toolchain.
-- **Not a login-node daemon:** Hyak Klone forbids persistent services on login nodes; `server run` enforces `require_compute_node()`.
-- **Not an unattended Azure-to-Klone Duo-bypassing proxy:** Hyak Klone login nodes require interactive UW NetID Duo 2FA. Remote callers connect over an established SSH tunnel (`ssh -L`), or run directly on a Klone-side host/allocation.
-- **Not a multi-node cloud autoscaler (in Phase 1):** Phase 1 ships a rock-solid single-node Klone server. Optional caller-side make-before-break node rollover/resizing is scoped as Phase 2 once Phase 1 is live-validated (see §8).
+- **Not a login-node daemon:** Hyak Klone forbids persistent compute services on login nodes; `server run` enforces `require_compute_node()`, and `server proxy` refuses `--listen-port` on login nodes unless `--allow-login-tcp` is explicitly passed.
+- **Not an unattended Duo-bypassing proxy:** Remote workstation callers forward over an authenticated SSH session or ControlMaster (`--ssh-target`).
+- **Not a grading or policy engine:** Downstream repos interpret diagnostics and raw kernel axioms (`sorryAx`, etc.) themselves.
 
 ---
 
 ## 2. Architecture Overview
 
 ```text
-  Agent / Client (workstation via `ssh -L` or same Klone node)
-    • Keeps full git worktree (+ optional read-only `.lake/packages` source mirror for grep)
-    • `lean-klone client` walks workspace → sends `{rel_path: sha256}` manifest
+  Agent / Client (workstation via `lean-klone server proxy` / `ssh -L`, or same Klone node)
+    • `lean-klone work` auto-discovers project root, toolchain, base layer, and workspace ID
+    • Sends full/delta `{rel_path: sha256}` manifest (or stateless `--base-layer --stdin` snippet)
           │
-          │ HTTP/1.1 over `0700` Unix domain socket (or `ssh -L` local tunnel)
+          │ HTTP/1.1 JSON over `0700` Unix socket (or local proxy / `ssh -L` tunnel)
           ▼
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ Klone Compute Node (`compile-server` Slurm job, NO `--requeue`)     │
-  │ `lean-klone server run` (Python 3.12 stdlib, `ThreadingUnixServer`) │
+  │ Klone Compute Node (`compile-server` Slurm job)                     │
+  │ `lean-klone server run` (Python 3.12 stdlib, `CompileHttpServer`)   │
   │                                                                     │
   │  /scr/$USER/lean-klone/                                             │
   │    ├── toolchains/<V>/                 (ro, flock-staged once)      │
-  │    ├── layers/<name>-<sha12>/          (ro, receipt-verified once,  │
-  │    │                                    .git/index refreshed once)  │
-  │    └── server/<job_id>/                                             │
-  │          ├── api.sock                  (0700 Unix domain socket)    │
+  │    ├── layers/<name>-<sha12>/          (ro, receipt-verified once)  │
+  │    └── server/<job_id>/                (exclusive `.server.lock`)   │
+  │          ├── api.sock                  (0600 inside 0700 dir)       │
   │          ├── shared-packages/<l>-<tc>/ (hardlinked once, :ro bound) │
+  │          ├── lazy-layers/<l>-<tc>/     (unpacked on first use)      │
+  │          ├── promoted-layers/<name>/   (immutable snapshots)        │
+  │          ├── blobs/                    (content-addressed, pruned)  │
   │          └── workspaces/<ws_id>/       (private .lake + symlinked   │
   │                                         .lake/packages)             │
   │                                                                     │
-  │  Disjoint CPU Budgets (allocated explicitly, never overlapping):    │
-  │    • LSP Pool: Workspace LRU `LeanLspSession` (`lake --old serve`)  │
-  │      - per-session open-file LRU (`didClose` eviction)              │
-  │      - single silent file-worker crash recovery                     │
-  │      - `workspace/didChangeWatchedFiles` after sync/build           │
-  │    • Async Build Pool (`202 Accepted` → `build_id` + poll + cancel) │
-  │      - `inbox --isolated` (`--env LEAN_NUM_THREADS=N`, `--env TZ`)  │
-  │      - `lake --old build --no-ansi` + `killpg` timeout/cancel       │
-  │    • Userspace Memory Guard (`smaps_rollup` Pss + cgroup current)   │
+  │  Disjoint CPU Budgets & Pools:                                      │
+  │    • LSP Pool (`_LspPool` + `_CheckGate` + `EphemeralRunner`)       │
+  │      - `lake --old serve` with ranged `didChange`, `editDelay=0`    │
+  │      - per-session open-file LRU & idle file/session TTL eviction   │
+  │      - pooled ephemeral slots with bounded content-hash LRU cache   │
+  │    • Async Build Pool (`BuildRunner` + `_BuildScheduler`)           │
+  │      - `inbox --isolated` (`LEAN_NUM_THREADS`, `TZ`, `LAKE_NO_CACHE`)│
+  │      - `lake --old build --no-ansi`, reverse-import invalidation    │
+  │    • Watchdog + Heartbeat Metrics (`MetricsHeartbeatWriter`)        │
+  │      - cgroup/Pss soft & critical guards, blob pruning, `.1` rotate │
   └─────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 3. Workspace Model, Dependencies & Sync Semantics
+## 3. Workspaces, Layers, Sync & Soundness Mechanics
 
-### 3.1 Workspace composition & the dependency-closure rule
+### 3.1 Base layers, lazy layers, promoted layers & durable export
 
-Each `workspace_id` binds to a registered `(toolchain, base_layer)` on the server and is lazily composed under `/scr/$USER/lean-klone/server/<job_id>/workspaces/<workspace_id>/` using `compose_layered_workspace(..., private_lake=True, shared_packages_dir=...)`:
+- **Shared per-layer `.lake/packages`:** Populated once per layer via `cp -al` hardlinks (with refreshed `.git/index` and `core.trustctime=false`) and bind-mounted `:ro` at its realpath inside `inbox --isolated`. Each workspace reflinks `.lake/build` and `.lake/config` and symlinks `.lake/packages`, making workspace setup/teardown `<0.2 s`.
+- **Lazy layers (`--lazy-layer NAME:TOOLCHAIN=/path/to/archive.tar`):** Registered at boot without paying unpack latency until first use; bounded on `/scr` via `--max-lazy-layers`.
+- **Strictly immutable promoted layers (`POST /v1/workspaces/{id}/promote-layer`):** Copies built `.lake/build` and **preserves `.lake/config`** (stripping any symlinks via `copy_tree_skipping_symlinks`) while symlinking `.lake/packages` to Tier 0 shared packages. Reusing an existing layer name fails closed with `409 layer_already_exists`.
+- **Refcounted deletion & LRU GC:** `DELETE /v1/layers/{name}` (`work delete-layer`) and `--max-promoted-layers` delete only unreferenced promoted (`UntrustedDerivedLayer`) layers — auto-reaping idle `ephemeral-*` workspaces, rejecting active workspace/derived-layer/pin references with `409 layer_in_use`, and forbidding base-layer deletion with `403 cannot_delete_base_layer`.
+- **Durable export & startup lazy auto-reload (`--promoted-layers-export-dir`):** `POST /v1/layers/{name}/export` (or `promote-layer --export` / `work export-layer`) normalizes traces (`normalize_pack_tree`), strips symlinks, omits node-local `.lake/packages` symlinks (recording `parent_layer` in `<name>--<tc_slug>.tar.ok`), and atomically publishes a relocatable `.tar` + `.tar.ok` receipt. On restart, any server configured with `--promoted-layers-export-dir` discovers verified receipts and registers them as lazy layers that re-attach their parent's shared packages on first use.
 
-- **One-time `.git/index` refresh on unpack (`base_layer_setup`):** Right after `tar -xf` extracts a base layer (and before the atomic `mv -T`), `base_layer_setup` runs `git -C "$pkg" update-index --refresh -q` in parallel (bounded to 8 workers) across `.lake/packages/*`. Fresh tar inodes otherwise make `.git/index` stale, causing Lake's git checks inside `:ro` `.lake/packages` to re-SHA1 hundreds of thousands of tracked files (~25.5 s per `lake` call on `uw-commons`).
-- **Shared per-layer `.lake/packages` (zero per-workspace copy):** The server lazily populates one server-private directory `shared-packages/<layer>-<toolchain>/packages` per layer via hardlinks (`cp -al`, preserving exact inodes so the refreshed `.git/index` stays 100% valid while keeping the base layer immutable; falling back to `_reflink_copy` + `.git/index` refresh across filesystems). Each workspace reflinks only its small `.lake/build` / `.lake/config` and symlinks `.lake/packages -> shared-packages/.../packages` (making workspace creation/deletion `<0.2 s` instead of copying ~392k files). In `inbox --isolated`, `.lake/packages` is resolved to its physical path (`pwd -P`) and bind-mounted `:ro` at that realpath so the symlink resolves read-only inside the container.
-- **Handling missing upstream imports (e.g. `uw-commons` with empty `UWCommons.lean`):**
-  - If a repo's base layer already includes the full dependency closure for the branch, offline `inbox --isolated` builds work immediately.
-  - When a branch introduces a *new* upstream import missing from the base layer (e.g. a new `Mathlib`, `TauCeti`, `PaperLib`, or source-compiled `LeanPool` module), an offline container with `.lake/packages:ro` cannot fetch or compile it.
-  - Therefore, the server keeps **trusted upstream materialization** strictly separate from **isolated candidate compilation**:
-    - With `--auto-materialize-imports` (default on in `compile-server` via `AUTO_MATERIALIZE_IMPORTS=1`) or `POST /v1/workspaces/{id}/materialize`, the server parses Lean `import` headers in pure Python (<1 ms) and checks for upstream `.olean`s missing from `.lake/packages/*/.lake/build/lib/lean/`.
-    - Only the validated upstream module names are fetched/built inside a **shared per-layer immutable-base staging directory** (`upstream-stage/<layer>-<tc>`) under trusted `inbox` (`LAKE_RESTORE_ARTIFACTS=true`, optional `LAKE_CONFIG`)—**zero agent code ever enters trusted mode**.
-    - Newly materialized upstream `.olean`/`.trace` files are published into `shared-packages/<layer>-<toolchain>/packages` via atomic temp-file + `os.replace()` (add-only: existing files are skipped so hardlinked base-layer files in `layer.path` are never mutated in place). Because every workspace symlinks `.lake/packages` to `shared-packages`, newly materialized upstream `.olean`s are immediately visible across all workspaces on that layer without per-workspace copying; the agent's own `lake --old serve` and `lake --old build` remain 100% offline inside `inbox --isolated`.
+### 3.2 Manifest-addressed full & delta sync + ghost-`.olean` purge
 
-### 3.2 Manifest-addressed sync (crash-proof, restart-proof)
+1. Clients upload missing blobs in bounded chunks (`<=256` files / `<=12 MiB`) to `POST /v1/blobs` (server pins candidate digests via `BlobStore.pin_blobs` against concurrent pruning).
+2. `POST /v1/workspaces/{id}/sync` accepts either a full `manifest` or a fast-path delta (`base_manifest_sha256` + `delta_manifest` + `deleted_files`; returns `409 manifest_base_mismatch` if stale so `CompileServerClient` transparently falls back to full sync).
+3. **Ghost-`.olean` purge:** Removing a `.lean` file — including untracked base-layer `.lean` files omitted from a full sync or named in `deleted_files` — unlinks the source and purges all matching project-local artifacts (`.lake/build/lib/lean/<mod>.{olean,olean.server,olean.private,ilean,trace,hash}` and `.lake/build/ir/<mod>.{c,ir,o,c.o.export,c.o.noexport,setup.json,irsetup.json,hash}`), resolving `srcDir` from both `lakefile.toml` and `lakefile.lean`.
+4. **Strict write-before-LSP ordering:** Atomic `replace_file` writes and artifact purges finish before notifying any warm `LeanLspSession`.
 
-Instead of fragile incremental "dirty diff" assumptions, sync uses a **two-step content-addressed manifest handshake**:
+### 3.3 Reverse-import invalidation & policy-free kernel axiom inspection
 
-1. Client walks the local project (skipping `.git/`, `.lake/`, build outputs, and configured excludes) and sends `POST /v1/workspaces/{id}/sync`:
-   ```json
-   {
-     "toolchain": "v4.36.0",
-     "base_layer": "uw-commons-v4360",
-     "manifest": {
-       "UWCommons/KleeMinty/DeformedCube.lean": "<sha256>",
-       "formalizations/klee-minty.json": "<sha256>"
-     },
-     "keep_dirs": ["UWCommons"],
-     "blobs": {}
-   }
-   ```
-2. Server compares `manifest` against its current workspace files and returns `need_blobs: [<sha256>, ...]` for any hash it does not yet have (zero re-uploads for unchanged files; instant recovery if the server restarted on a fresh node).
-3. Client uploads only missing blobs (`blobs: {<sha256>: "<base64>"}`), and the server atomically applies the exact workspace state:
-   - **Hardlink-safe writes:** Modified files are written via `scratch.replace_file()` (unlinks before writing) so untouched files retain their `mtime` and base-layer inodes are never modified.
-   - **Strict path & metadata validation:** Rejects absolute paths, `..`, `.lake/*`, `.git/*`, symlinks escaping the workspace root, and live mutations to `lean-toolchain`, `lakefile.toml`, `lakefile.lean`, or `lake-manifest.json` (`409 metadata_change_requires_layer_rebuild`).
-   - **Full Lean 4 `module`-system artifact purge on delete/rename:** When a tracked `.lean` file `A/B/Foo.lean` is removed from `manifest`, the server unlinks `A/B/Foo.lean` **and** removes every corresponding project-local artifact under `.lake/build/`:
-     - `.lake/build/lib/lean/A/B/Foo.{olean,olean.server,olean.private,ilean,trace}`
-     - `.lake/build/ir/A/B/Foo.{c,ir,o,setup.json,irsetup.json,hash}`
-     This eliminates the "ghost `.olean` soundness hole" where deleted modules keep compiling locally.
-   - **Empty globbed directory preservation:** Preserves directories listed in `keep_dirs` (e.g. `UWCommons/` when `lakefile.toml` declares `globs = ["UWCommons.*"]`) so Lake 5 never aborts with `ENOENT`.
-   - **Strict write-before-LSP ordering:** All disk writes and deletions complete *before* notifying any warm `LeanLspSession` (`didClose` deleted URIs + `workspace/didChangeWatchedFiles`).
+- **Reverse-import closure invalidation (`invalidate_dependents_of`):** Passing `invalidate_dependents_of: ["Foo/Defs.lean", ...]` on `POST /v1/workspaces/{id}/builds` (or `lean-klone work build --invalidate-dependents-of Foo/Defs.lean`) scans local workspace imports (`compute_reverse_import_closure`), purges all affected `.olean`/`.ilean`/IR artifacts under `rec.fs_lock`, closes affected warm LSP files, and appends the topologically ordered affected modules to the Lake build targets.
+- **Kernel axiom inspection (`POST /v1/workspaces/{id}/axioms` / `lean-klone work axioms`):** Runs a minimal read-only Lean 4 driver over `lake env lean --stdin` inside `inbox --isolated` (`rw_lake=False`) using `Lean.importModules ... (loadExts := false)` and `Lean.collectAxioms`, returning `{ok, workspace_id, module, declarations: {<name>: {found, axioms}}, elapsed_ms}` without running candidate macros/initializers or imposing grading policy.
 
 ---
 
-## 4. Container Hardening, LSP Pool & Async Builds
+## 4. LSP Pool, Ephemeral Checks, Line-Only Goals & Async Builds
 
-### 4.1 Safe env allowlist in `inbox --isolated`
+### 4.1 Interactive LSP Pool (`LeanLspSession` & `_LspPool`)
 
-`inbox --isolated` keeps all existing hardening (`--containall --cleanenv --no-mount bind-paths,hostfs,home,cwd --net --network none`, scrubbing `APPTAINER_*` / `SINGULARITY_*`, mounting `$LEAN_HOME` and `.lake/packages` `:ro`, hiding `/gscratch`) while adding an explicit, strictly validated allowlist for two safe runtime variables:
+- **Ranged `didChange` & low-latency init:** Initializes `lake --old serve` with `editDelay=0`, `hasWidgets=false`, and `-Dweak.server.reportDelayMs=0`. When re-checking an already-open document, `_sync_file` computes a line-aligned ranged edit (`_incremental_text_change`) so unchanged `import` headers stay cached in Lean's `FileWorker` instead of re-elaborating from line 0.
+- **Line-only goal queries:** Omitting `col` on `/goal` or `/ephemeral/goal` (or passing `LINE` without `:COL` to `work goal`) runs `goal_for_line`, querying `$/lean/plainGoal` at character `0` and the UTF-16 end-of-line column and returning `{goals_before, goals_after}` under a single shared deadline.
+- **Safety & resource guards:**
+  - `--lsp-max-memory-mb` (`-M <MB>`) and `--lsp-max-heartbeats` (`-Dweak.maxHeartbeats=<N>`).
+  - `--lsp-dependency-build-mode {always,once,never}` on regular workspaces (`ephemeral` sessions always pass `dependencyBuildMode='never'`).
+  - `--max-open-files` (default `12`), `--file-idle-ttl` (closes idle docs via `didClose` without closing `lake serve`), `--lsp-idle-ttl` (evicts idle sessions without deleting `/scr` workspace files).
+  - `--max-concurrent-checks` (`_CheckGate`), `--max-pending-checks-per-workspace` (fast-fails mailbox backlog with `503 server_overloaded`), client-disconnect cancellation (`499 client_disconnected` + `didClose`), bounded 4 MiB LSP stderr capture, and non-retrying `LspProtocolError` on malformed or `>64 MiB` frames.
 
-- `LEAN_NUM_THREADS` (validated positive integer) — prevents Lean inside the container from reading `/sys/devices/system/cpu/online` (64–192 host cores on Klone) and spawning a 100+ thread pool inside a 4-CPU `taskset` slice.
-- `TZ` (validated timezone string, e.g. `UTC`) — preserves deterministic timezone inside `--cleanenv`.
+### 4.2 Stateless Ephemeral Check & Goal (`EphemeralRunner`)
 
-No other variables pass through `--cleanenv`.
+- `POST /v1/ephemeral/check` and `POST /v1/ephemeral/goal` (CLI: `work check --base-layer ... --stdin` / `work goal --base-layer ... --stdin <line>`) evaluate single-file Lean snippets against any warm registered base or promoted layer without creating or syncing a user workspace.
+- Uses bounded per-layer scratch workspace pools (`--ephemeral-slots-per-layer`, default `--max-lsp-sessions`), CoW-seeds base-layer root source files so `lake setup-file --no-build` verifies root `.olean` traces cleanly, rejects virtual filenames that would shadow a prebuilt base-layer `.olean` (`400 invalid_request`), cleans up non-`Scratch.lean` virtual files after each call, and caches `check` results in an in-memory content-hash LRU (`--ephemeral-cache-size`, default `256`, invalidated on layer registration/eviction/deletion).
 
-### 4.2 Interactive LSP Pool (`LeanLspSession`)
+### 4.3 Async Build Pool (`BuildRunner`)
 
-- **Workspace-level LRU pool (`--max-lsp-sessions`):** Bounds concurrent warm `lake --old serve` processes to fit available node RAM (`compile-server` defaults to `6` for `>= 96 GB`, `4` for `>= 48 GB`, or `2` below 48 GB, overridable via `MAX_LSP_SESSIONS`). Passing `--old` matches `lake --old build` and prevents trace-hash recomputation on cached layers. Evicts least-recently-used idle sessions cleanly (`close()` + `killpg`) while leaving `/scr` `.olean`s intact.
-- **Writable workspace `.lake` (`rw_lake=True` on private CoW workspace):** Allows `lake setup-file` inside `inbox --isolated` (`INBOX_RW_LAKE=1`, `.lake/packages:ro`) to resolve multi-file workspace `importArts` without hitting `EROFS`.
-- **Per-session open-file LRU cap (`--max-open-files`, configurable; default `12`):** Automatically sends `textDocument/didClose` for the oldest open URI when the cap is exceeded, bounding per-session `FileWorker` memory without thrashing small multi-file edits.
-- **Silent file-worker crash recovery:** On a timeout or server crash for a specific URI, `LeanLspSession` executes at most **one** automatic `didClose` → `didOpen` retry and records `recovered: true` on `LspCheckResult`.
-- **Live module refresh:** Exposes `notify_watched_files(changes)` sending `workspace/didChangeWatchedFiles` after workspace syncs and after `lake build` completes so dependent open files pick up new `.olean`s.
-
-### 4.3 Async Build Pool (`POST /v1/workspaces/{id}/builds`)
-
-- **Non-blocking `202 Accepted` lifecycle:**
-  - `POST /v1/workspaces/{id}/builds` enqueues a build on a dedicated CPU-pinned build slot (`taskset -c <slice>`, disjoint from LSP CPUs!) and immediately returns `202` with `build_id`.
-  - `GET /v1/builds/{build_id}` returns `{build_id, workspace_id, state, exit_code, elapsed_s, log_tail, log_offset}` (supports incremental log polling with `?offset=N`).
-  - `DELETE /v1/builds/{build_id}` cancels a queued or running build immediately via `os.killpg(..., SIGKILL)`.
-- **Build command mechanics:**
-  - Defaults to `lake build --no-ansi [targets...]` (or `lake --old build --no-ansi` when `old: true` is passed for restored/cached layers, per `AGENTS.md` Tip #4).
-  - Never passes nonexistent `lake build -j`; bounds parallelism via `--env LEAN_NUM_THREADS=<slot_cpus>` + `taskset -c <slice>`.
-  - Optionally accepts a generic argv command (e.g. `["lake", "env", "lean", "..."]` or downstream audit scripts) so `lean-klone` stays 100% cluster-mechanics-only without embedding `sorry`/axiom policy (`AGENTS.md` Invariant #9).
-- **Post-build LSP notification:** On build completion (`exit_code == 0`), notifies the workspace's active `LeanLspSession` via `workspace/didChangeWatchedFiles` for newly built artifacts/sources.
+- `POST /v1/workspaces/{id}/builds` enqueues `lake --old build --no-ansi [targets...]` (or `lake build` with `old: false`, or allowlisted `["lake"|"lean", ...]` custom `argv`) onto a CPU-pinned build slot (`taskset -c <slice>`, disjoint from LSP CPUs) and returns `202 Accepted` with `build_id`.
+- Bounds `LEAN_NUM_THREADS` inside the CPU slice (`min(2, len(slice))` for `lake build`), caps build logs at 64 MiB via a bounded stdout pump, supports `supersede: true` and `DELETE /v1/builds/{build_id}` (`os.killpg(..., SIGKILL)`), and notifies warm LSP sessions on completion.
 
 ---
 
-## 5. Honest Memory Sizing, CPU Partitioning & Userspace OOM Guard
+## 5. Memory Guard, Heartbeat Metrics & Dead-Server Sweeping
 
-### 5.1 Sizing by concurrency (not a fixed 128 GB tax)
-
-Working on a single paper over prebuilt Mathlib/TauCeti fits comfortably in ~4–12 GB; what drives server RAM is **how many concurrent Lean processes** (`lake serve` `FileWorker`s + parallel `lake build` modules) you allow on one shared Slurm cgroup:
-
-| Use case | Suggested Klone Profile | LSP CPUs / Sessions | Build Slots × CPUs | Target RAM budget |
-| --- | --- | --- | --- | --- |
-| Single agent / personal dev | `8 CPUs / 48–64 GB` | 4 CPUs / 4 sessions | 1 slot × 4 CPUs | ~6–10 GB/worker + headroom |
-| Small multi-agent team (2–4 agents) | `16 CPUs / 128 GB` | 8 CPUs / 6 sessions | 2 slots × 4 CPUs | ~80% soft guard (~102 GB) |
-| Heavy multi-agent (`uw-commons` burst) | `32 CPUs / 192–320 GB` | 16 CPUs / 6+ sessions | 2–3 slots × 8 CPUs | ~80% soft guard (~153–256 GB) |
-
-Note: LSP CPUs and build-slot CPUs are **explicitly partitioned into disjoint core sets** (never 100% assigned to builds), fixing the `partition_cpus(1) == []` single-slot edge case cleanly. When `--lsp-cpus` is omitted on nodes with `>= 8` cores, `allocate_server_cpu_slices` splits cores roughly 50/50 between LSP and build slots (e.g., 16 cores with `build_slots=2` → `8` LSP CPUs + `2×4` build CPUs).
-
-### 5.2 Userspace Memory Guard (`Pss` + Cgroup `memory.current`)
-
-Under Slurm cgroups (`OOMKillStep` / `memory.oom.group=1`), hitting 100% of `mem_gb` kills the **entire** server job simultaneously. To prevent one runaway build from taking down every workspace:
-
-1. **Accurate per-session accounting:** Read `Pss` (Proportional Set Size) from `/proc/<pid>/smaps_rollup` across child processes rather than summing `VmRSS` (which double-counts shared `mmap`'d `.olean` files across `FileWorker`s).
-2. **Soft ceiling guard (`--memory-soft-limit-pct 80`):** A lightweight watchdog thread reads cgroup `memory.current` (falling back to summed tree `Pss`). Above the soft threshold, it first evicts idle LSP sessions; if still above the threshold, it aborts the newest/largest active build via `killpg`, marks that build `state = "failed"`, `reason = "memory_limit_exceeded"`, and keeps the server and all other workspaces alive!
+- **Userspace memory guard:** Watchdog reads cgroup v2 `memory.current - inactive_file` (falling back to summed `Pss` from `/proc/<pid>/smaps_rollup`). Per-session bloat above `--max-lsp-session-mem-pct` recycles that LSP session; crossing `--memory-soft-limit-pct` (default `80%`) evicts idle LSP sessions and then aborts the newest/largest active build (`memory_limit_exceeded`); crossing the critical ceiling (`min(95%, max(88%, soft + 8%))`) force-kills the highest-PSS busy LSP session before Slurm's `OOMKillStep` can fire.
+- **Rotating heartbeat metrics (`--metrics-jsonl`, `--metrics-interval`):** Appends compact JSONL `/v1/health` snapshots (`uptime_s`, `workspaces`, `warm_lsp_sessions`, `busy_lsp_sessions`, `in_flight_checks`, `queued_checks`, `active_builds`, `queued_builds`, `pss_gb`, `load_1m`, `open_fds`, `peak_child_vmas`, `cgroup_pids_current/max`, `cgroup_oom_kills`, `scratch_free_bytes`, `lsp_crashes`, `lsp_evictions`, `mounted_layers`) on each interval (default `60 s`), rotating to `<name>.1` at 10 MiB.
+- **Dead-server `.server.lock` sweeping (`--sweep-dead-servers`):** Every server holds an exclusive non-blocking `flock` on `<work_root>/.server.lock`. With `--sweep-dead-servers`, a booting server inspects sibling directories under `work_root.parent` and removes only directories that contain a regular `.server.lock` whose lock is unheld and mtime is older than 60 s (never touching live servers, symlinks, or unmanaged directories).
+- **Blob store pruning (`--blob-ttl`, `--max-blob-store-gb`):** Watchdog prunes expired/oldest sync blobs every 60 s while skipping any digest actively pinned via `BlobStore.pin_blobs`.
 
 ---
 
@@ -174,83 +127,119 @@ All endpoints speak HTTP/1.1 JSON over `/scr/$USER/lean-klone/server/<job_id>/ap
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /v1/health` | Non-blocking counters: `state` (`ready`/`draining`), active builds, warm LSP count, `/scr` free bytes, cgroup/`Pss` bytes, walltime remaining |
-| `GET /v1/layers` | Registered `(toolchain, base_layer, path, sha256, packages, allow_metadata_overlay, trusted_for_materialize)` entries |
+| `GET /v1/health` (`GET /v1/status`) | Non-blocking server counters (`state`, builds, warm/busy LSP, in-flight/queued checks, `/scr` free bytes, cgroup/`Pss`, open FDs, peak child VMAs, `mounted_layers`, walltime remaining) |
+| `GET /v1/layers` | Registered eager, lazy, and promoted `(toolchain, name, path, sha256, packages, mounted, lazy, allow_metadata_overlay, trusted_for_materialize, artifact_mode)` entries |
+| `POST /v1/layers/{name}/export` | Export a promoted layer as a normalized, relocatable `.tar` + `.tar.ok` receipt (`toolchain`, optional `export_dir`) |
+| `DELETE /v1/layers/{name}[?toolchain=TAG]` | Delete an unreferenced promoted layer (`403` for base layers, `409 layer_in_use` if referenced) |
 | `GET /v1/workspaces` | List active workspaces on `/scr` |
-| `POST /v1/blobs` | Stage bounded chunks of content-addressed file blobs for large-repo (e.g. 64k-file) syncs |
-| `POST /v1/environments/ensure` | Reuse or dynamically provision a trusted dependency layer (with `409 capacity_advisory` when node headroom is tight) |
-| `POST /v1/workspaces/{id}/sync` | Manifest handshake (`manifest` + optional `blobs` + `keep_dirs` + `allow_metadata_overlay`) → returns `need_blobs` or applies atomically |
-| `POST /v1/workspaces/{id}/analyze` | Transitive local/upstream `.olean` readiness scan (handles `lakefile.toml` & `lakefile.lean` `srcDir`, cycle-safe) |
-| `POST /v1/workspaces/{id}/promote-layer` | Promote a warm workspace's `.lake/build` into a read-only live layer (`trusted_for_materialize=False`, symlinked shared packages) |
-| `POST /v1/workspaces/{id}/materialize` | Explicitly fetch/build missing upstream package `.olean`s via the isolated base-layer staging dir |
-| `POST /v1/workspaces/{id}/check` | Incremental LSP diagnostics on file(s) via warm `LeanLspSession` |
-| `POST /v1/workspaces/{id}/goal` | Tactic goal (`$/lean/plainGoal`) at 1-indexed `(file, line, col)` |
-| `POST /v1/workspaces/{id}/builds` | Enqueue async build (`202 Accepted` → `build_id`) |
-| `GET /v1/builds/{build_id}` | Poll build status, exit code, and incremental log tail (`?offset=N`) |
-| `DELETE /v1/builds/{build_id}` | Cancel queued or running build (`killpg`) |
+| `POST /v1/blobs` | Stage bounded chunks of base64 content-addressed blobs (`blobs: {sha256: b64}`) |
+| `POST /v1/environments/ensure` | Reuse or dynamically provision a trusted dependency layer (`200` reused / `201` created; `409 capacity_advisory` when headroom is tight) |
+| `POST /v1/ephemeral/check` | Stateless single-file LSP check (`base_layer`, `content`, optional `toolchain`, `file`, `timeout_s`) |
+| `POST /v1/ephemeral/goal` | Stateless single-file tactic goal (`base_layer`, `content`, `line`, optional `col`, `toolchain`, `file`, `timeout_s`) |
+| `POST /v1/work/close` | Close and delete workspace by body `{workspace_id}` |
+| `POST /v1/workspaces/{id}/sync` | Full or delta manifest handshake (`toolchain`, `base_layer`, `manifest` or `base_manifest_sha256`+`delta_manifest`+`deleted_files`, optional `blobs`, `keep_dirs`, `allow_metadata_overlay`, `cancel_active_builds`) |
+| `POST /v1/workspaces/{id}/analyze` | Cycle-safe transitive local/upstream `.olean` readiness & `interface_warnings` scan |
+| `POST /v1/workspaces/{id}/axioms` | Policy-free isolated kernel axiom inspection (`module`, `declarations`, optional `timeout_s`) |
+| `POST /v1/workspaces/{id}/promote-layer` | Promote a warm workspace's `.lake/build` + `.lake/config` into an immutable `UntrustedDerivedLayer` (`201`; optional `name`, `export: true`) |
+| `POST /v1/workspaces/{id}/materialize` | Explicitly fetch/build missing upstream package `.olean`s via trusted base-layer staging |
+| `POST /v1/workspaces/{id}/check` | Incremental LSP diagnostics on workspace `files` |
+| `POST /v1/workspaces/{id}/goal` | Tactic goal at 1-indexed `(file, line, col)` or line-only `(file, line)` (`goals_before` / `goals_after`) |
+| `POST /v1/workspaces/{id}/builds` | Enqueue async isolated build (`202 Accepted` → `build_id`; supports `targets`, `argv`, `old`, `supersede`, `timeout_s`, `invalidate_dependents_of`) |
 | `DELETE /v1/workspaces/{id}` | Close LSP and remove `/scr` workspace |
-| `POST /v1/admin/drain` | Stop accepting new mutations/builds (`503 backend_draining`), finish in-flight |
+| `GET /v1/builds/{build_id}[?offset=N&max_bytes=M]` | Poll build status, exit code, reason, and incremental log tail |
+| `DELETE /v1/builds/{build_id}` | Cancel queued or running build (`os.killpg(..., SIGKILL)`) |
+| `POST /v1/admin/drain` | Enter draining mode (`503 backend_draining` for new mutations), finish in-flight work |
 | `POST /v1/admin/shutdown` | Graceful server shutdown |
 
-Errors return `{ok: false, error: {code, retryable, message, details}}`, cleanly separating retryable infrastructure states (`workspace_not_found`, `backend_draining`, `server_overloaded`, `worker_crashed`, `memory_limit_exceeded`, `timeout`) from terminal errors (`invalid_path`, `metadata_change_requires_layer_rebuild`, `unknown_layer`). Lean compilation errors remain normal `200 OK` responses (`ok: false`, `diagnostics: [...]` or `exit_code != 0`).
+Errors return `{ok: false, error: {code, blame, retryable, message, details}}`. Lean compiler errors remain normal `200 OK` responses (`ok: false`, `diagnostics: [...]` or `exit_code != 0`).
 
 ---
 
-## 7. Slurm Lifecycle & `.ready.json` Hygiene
+## 7. Slurm Lifecycle, Courtesy Defaults & Operational Notes
 
-The `compile-server` Slurm template (`lean-klone job render compile-server`) enforces:
+The `compile-server` Slurm template (`lean-klone job render compile-server`) enforces Klone courtesy and crash-hygiene defaults:
 
-1. **No `--requeue`:** Prevents the same `job_id` from restarting on a new node while a stale `<job_id>.ready.json` still points to the old host.
-2. **Immediate stale-file purge:** `rm -f -- "$READY_FILE"` runs at the very top of the script before `sif_setup`.
-3. **Klone limits raised safely:** Raises `ulimit -s` (stack) and `ulimit -Sn` (open files) up to hard limits (`AGENTS.md` Tip #5) so large `module` files do not overflow `FileWorker` stacks.
-4. **Zero-secret `.ready.json` (`0600`):** Contains only `schema`, `job_id`, `host`, `socket_path`, `started_utc`, `walltime_s`, `cpus`, `mem_gb`, `toolchains`, and `layers`—**no bearer tokens or credentials**.
-5. **Keep trace recording on node-local `/scr`:** When enabling request tracing (`TRACE_JSONL` / `TRACE_BLOB_DIR`, i.e., `--trace-jsonl` / `--trace-blob-dir`), point both paths at node-local `/scr` (e.g., `/scr/$USER/lean-klone/traces/${JOB_ID}/`) rather than GPFS (`/gscratch`) to avoid GPFS metadata/fsync stalls on every HTTP request and blob write; copy the finished trace out to `/gscratch` on job exit if needed.
-6. **Connecting from a workstation:**
+1. **Graceful preemption/walltime warning:** Always emits `#SBATCH --signal=B:TERM@60` and traps `TERM`/`INT` to forward `SIGTERM` cleanly to `server run` (which uses a signal-safe `os.pipe()` watcher).
+2. **Conditional `--requeue`:** Emits `#SBATCH --requeue` **only** when `--ckpt` is paired with `--pointer-file`; without a pointer file, `--requeue` is omitted so a stale `<job_id>.ready.json` never points at an old host.
+3. **Restart-safe `JOB_ID` & stale `.ready.json` purge:** Sets `JOB_ID="${SLURM_JOB_ID:-local}${SLURM_RESTART_COUNT:+-r$SLURM_RESTART_COUNT}"` and runs `rm -f -- "$READY_FILE"` at startup before `sif_setup`.
+4. **Klone courtesy & resource defaults in rendered script:**
+   - Raises `ulimit -s unlimited` (or `65536`) and `ulimit -n 65536`.
+   - Passes `--walltime-s` parsed directly from the Slurm profile `time`.
+   - Defaults `--max-lsp-sessions` to `6` (`>=96 GB`), `4` (`>=48 GB`), or `2` (`<48 GB`), `--build-slots 1`, `--max-open-files 12`, `--max-lsp-session-mem-pct 20` (server CLI default is `35`), `--min-scratch-free-gb 1`, `--min-ensure-scratch-free-gb 25`, `--max-ensure-mem-pct 75`, and `--idle-timeout 3600` (or `0` when `--pointer-file` is set).
+   - Supports optional environment overrides: `EXTRA_LAYERS` (`layer:tc` space-separated), `AUTO_MATERIALIZE_IMPORTS` (default `1`), `LAKE_CONFIG`, `TRACE_JSONL`, `TRACE_BLOB_DIR`, `METRICS_JSONL`, `POINTER_FILE`, `TOOLCHAIN_PACKS_DIR`.
+5. **Keep traces and metrics on node-local `/scr`:** Point `TRACE_JSONL`, `TRACE_BLOB_DIR`, and `METRICS_JSONL` at `/scr/$USER/lean-klone/...` rather than `/gscratch` to avoid GPFS metadata stalls; copy artifacts out on job exit if needed.
+6. **Direct SSH-forwarded workstation connection (without proxy):**
    ```bash
-   # Forward the compute node's 0700 Unix socket to a local port over your interactive SSH session:
    ssh -N -J klone -L 127.0.0.1:8740:/scr/$USER/lean-klone/server/<job_id>/api.sock <compute-node>
-
-   # Use lean-klone client directly against the forwarded port (or --socket on-node):
-   lean-klone client check --url http://127.0.0.1:8740 --workspace klee-minty \
-       --project ./uw-commons --toolchain v4.36.0 --layer uw-commons-v4360 \
-       UWCommons/KleeMinty/DeformedCube.lean
+   export LEAN_KLONE_URL=http://127.0.0.1:8740
+   lean-klone work check UWCommons/KleeMinty/DeformedCube.lean
    ```
 
 ---
 
-## 8. Future Phase 2: Optional Make-Before-Break Resize / Rollover
+## 8. Preemption-Resilient Rollover Proxy (`lean-klone server proxy`)
 
-Once Phase 1 is validated live on Klone, a caller-side rollover helper can provide zero-downtime resizing between Slurm profiles (`small` ↔ `medium` ↔ `large`) or walltime rotation **without** data loss by using **manifest-version fencing**:
+`RolloverProxyServer` (`proxy.py`) provides a stable local endpoint across Slurm `--ckpt` requeues or profile resizes:
 
-1. Submit replacement `Job B` while `Job A` continues serving 100% of traffic.
-2. Wait for `Job B`'s `.ready.json` and `/v1/health == ready`.
-3. Prewarm active workspaces on `B` using their latest manifest (manifest-addressed sync handles missing blobs cleanly).
-4. **Fenced cutover:** Pause new mutations briefly (or drain `A`), verify `manifest_sha256` on `B` matches `A`'s final manifest (re-syncing any delta written during prewarm!), then atomically flip traffic to `B` and gracefully shut down `A`.
-
-*(Note: Unattended rollover requires running the controller on a host with non-interactive Slurm access; interactive workstations can trigger `resize` on demand over an active Duo-authenticated SSH ControlMaster.)*
+1. Render and submit a checkpointable compile server with a shared pointer file:
+   ```bash
+   lean-klone job render compile-server --config examples/uw-commons.toml \
+       --profile build --toolchain v4.36.0 --base-layer uw-commons-v4360 \
+       --ckpt --pointer-file /gscratch/amath/$USER/lean-klone-projects/uw-commons/active-server.json \
+       --out compile-server.job
+   sbatch compile-server.job
+   ```
+2. Run the local rollover proxy (prefer `--listen-socket`; loopback TCP `--listen-port` is refused on shared Klone login nodes unless `--allow-login-tcp` is explicitly passed):
+   ```bash
+   lean-klone server proxy \
+       --pointer-file /gscratch/amath/$USER/lean-klone-projects/uw-commons/active-server.json \
+       --listen-socket /tmp/lk-klone.sock \
+       --ssh-target klone \
+       --poll-interval 1.0
+   ```
+3. **Fenced cutover & client convergence:**
+   - Each server boot stamps a unique `instance_id` into the atomic `0600` pointer file and updates `state` to `"draining"` / `"stopped"` on exit only if `(job_id, socket_path, instance_id)` still match (so an exiting server never clobbers a newer server's pointer).
+   - While no backend is `"ready"`, the proxy responds immediately with retryable `503 backend_rollover` JSON.
+   - `WorkClient` retries rollover/transport failures with jittered backoff (up to 300 s) and transparently re-syncs on `404 workspace_not_found` or re-submits on `404 build_not_found`.
 
 ---
 
-## 10. Ergonomic Agent CLI (`lean-klone work`)
+## 9. CLI Reference (`lean-klone server` & `lean-klone work`)
 
-For interactive agents and local developer loops, `lean-klone work` wraps `CompileServerClient` with automatic discovery, auto-sync, retry/re-sync resilience, and compact Lean-style output:
+### Server commands (`lean-klone server ...`)
+
+- `lean-klone server run` — key flags:
+  - Required: `--work-root`, `--socket`, `--toolchain TAG=PATH` (repeatable), plus `--layer NAME:TC=PATH` and/or `--lazy-layer NAME:TC=ARCHIVE`
+  - Isolation & discovery: `--inbox`, `--isolated`, `--ready-file`, `--pointer-file`, `--job-id`, `--walltime-s`, `--mem-gb`
+  - CPU & concurrency: `--lsp-cpus`, `--build-slots`, `--build-cpus-per-slot`, `--max-lsp-sessions`, `--lsp-threads-per-session`, `--max-concurrent-checks`, `--ephemeral-slots-per-layer`, `--max-open-files`, `--max-queued-builds`, `--max-pending-checks-per-workspace`
+  - LSP & ephemeral guards: `--lsp-idle-ttl`, `--file-idle-ttl`, `--lsp-max-memory-mb`, `--lsp-max-heartbeats`, `--lsp-dependency-build-mode {always,once,never}`, `--ephemeral-cache-size`
+  - Memory, scratch & GC: `--memory-soft-limit-pct`, `--max-lsp-session-mem-pct`, `--min-scratch-free-gb`, `--idle-timeout`, `--workspace-ttl`, `--max-lazy-layers`, `--max-promoted-layers`, `--promoted-layers-export-dir`, `--sweep-dead-servers`, `--blob-ttl`, `--max-blob-store-gb`
+  - Provisioning & telemetry: `--auto-materialize-imports`, `--materialize-timeout`, `--lake-config-file`, `--toolchain-packs-dir`, `--max-ensure-mem-pct`, `--min-ensure-scratch-free-gb`, `--trace-jsonl`, `--trace-blob-dir`, `--metrics-jsonl`, `--metrics-interval`
+- `lean-klone server advise [--project PATH] [--toolchain TAG] [--account amath] [--min-scratch-gb 25] [--max-mem-pct 75] [--json]`
+- `lean-klone server proxy --pointer-file PATH (--listen-socket PATH | --listen-port PORT) [--listen-host 127.0.0.1] [--allow-login-tcp] [--ssh-target TARGET] [--poll-interval 1.0]`
+- `lean-klone server drain` / `lean-klone server shutdown`
+
+### Agent & developer commands (`lean-klone work ...`)
+
+All `work` commands accept `--socket` / `--url` (or `LEAN_KLONE_SOCKET` / `LEAN_KLONE_URL`); workspace commands also accept `--project`, `--workspace`, `--toolchain`, `--layer`, `--exclude`, and `--json`:
 
 ```bash
-export LEAN_KLONE_SOCKET=/tmp/lk-klone.sock   # or LEAN_KLONE_URL=http://127.0.0.1:8740
-# Optional overrides (auto-detected from CWD + server /v1/layers by default):
-# export LEAN_KLONE_LAYER=uw-commons-v4360
-# export LEAN_KLONE_WORKSPACE=my-branch
-
+lean-klone work health
+lean-klone work layers
+lean-klone work workspaces
 lean-klone work status
-lean-klone work check UWCommons/KleeMinty/Vertices.lean
-lean-klone work goal  UWCommons/KleeMinty/Vertices.lean 515:3
-lean-klone work build UWCommons/KleeMinty/Vertices.lean   # accepts .lean path or Lake module
-lean-klone work analyze UWCommons/KleeMinty/Vertices.lean # transitive .olean readiness scan
-lean-klone work promote-layer --name uwc-warm             # promote warm workspace to live layer
-lean-klone work clean
-lean-klone server advise --project .                      # check server headroom + Klone partitions before scaling out
+lean-klone work sync [--cancel-active-builds]
+lean-klone work analyze [files...] [--no-sync]
+lean-klone work check [files...] [--no-sync] [--timeout 120]
+lean-klone work check --base-layer LAYER (--stdin | FILE) [--file-name Scratch.lean] [--json]
+lean-klone work goal  FILE LINE[:COL] [--no-sync] [--timeout 30]
+lean-klone work goal  --base-layer LAYER --stdin LINE[:COL] [--file-name Scratch.lean] [--json]
+lean-klone work build [targets...] [--invalidate-dependents-of FILE ...] [--no-sync] [--no-old] [--no-supersede] [--timeout S] [--no-wait] [--poll-interval 0.3]
+lean-klone work axioms MODULE_OR_FILE DECL [DECL...] [--timeout 60] [--sync] [--json]
+lean-klone work materialize [modules...] [--timeout 600]
+lean-klone work promote-layer [--name NAME] [--export]
+lean-klone work export-layer LAYER_NAME [--toolchain TAG] [--export-dir PATH] [--timeout 600]
+lean-klone work delete-layer LAYER_NAME [--toolchain TAG]
+lean-klone work ensure-env --toolchain TAG [--manifest lake-manifest.json] [--package NAME@URL@REV ...] [--name NAME] [--force] [--no-mathlib-cache] [--timeout 1800]
+lean-klone work close   # or `lean-klone work clean`
 ```
-
-- Auto-detects the enclosing Lean 4 project root (`lean-toolchain` + `lakefile`/`lake-manifest.json`), parses the toolchain tag, derives a deterministic per-worktree workspace ID, and resolves the matching registered base layer from `/v1/layers`.
-- Automatically syncs dirty files before `check` / `goal` / `build`, retries transient `409`/`503` responses, and transparently re-syncs on `404 workspace_not_found` (e.g. after TTL expiry or server restart).
-- Emits concise `file:line:col: severity: message` diagnostics by default, or structured JSON with `--json`.
