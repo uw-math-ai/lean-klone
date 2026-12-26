@@ -1003,6 +1003,7 @@ class CompileServerEngine:
         self._metrics.emit_if_due(now, self.health)
         self._prune_blob_store_if_needed(now_mono=now, force=force_blob_prune)
         self._layer_manager.evict_promoted_layers_if_needed()
+        self._materializer.gc_stage_dirs(self._layer_manager.active_layer_keys())
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()

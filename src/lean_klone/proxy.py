@@ -536,7 +536,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
 class _ThreadingUnixProxyServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, socket_path: Path, proxy: RolloverProxyServer) -> None:
         self.proxy = proxy
@@ -550,7 +550,7 @@ class _ThreadingUnixProxyServer(socketserver.ThreadingMixIn, socketserver.UnixSt
 class _ThreadingTcpProxyServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, host: str, port: int, proxy: RolloverProxyServer) -> None:
         self.proxy = proxy

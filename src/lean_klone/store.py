@@ -19,7 +19,7 @@ import signal
 import subprocess
 import threading
 import tomllib
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence
 import uuid
 
 from .blobs import (
@@ -38,9 +38,11 @@ from .packs import (
 )
 from .runtime import Runner
 from .scratch import _reflink_copy
-from .validation import ValidationError, validate_identifier, validate_version_tag
+from .validation import ValidationError, validate_identifier, validate_positive_int, validate_version_tag
 
 ArtifactMode = Literal["full", "public_only"]
+
+MAX_MATERIALIZE_LOG_BYTES = 16 * 1024 * 1024
 
 PROTECTED_METADATA_FILES = frozenset(
     {
@@ -612,6 +614,23 @@ def run_trusted_command(
             raise
 
 
+def _rotate_materialize_log(log_path: Path, max_bytes: int) -> bool:
+    """Atomically rotate `log_path` to `<name>.1` once its size reaches `max_bytes`."""
+    if max_bytes <= 0:
+        return False
+    try:
+        size = log_path.stat().st_size
+    except OSError:
+        return False
+    if size < max_bytes:
+        return False
+    rotated = log_path.with_name(f"{log_path.name}.1")
+    with contextlib.suppress(OSError):
+        log_path.replace(rotated)
+        return True
+    return False
+
+
 class _WorkspaceLike(Protocol):
     """Minimal structural protocol so `store.py` stays decoupled from `custodian.py`."""
 
@@ -639,16 +658,23 @@ class UpstreamMaterializer:
         default_lake_config_file: Path | None,
         toolchain_resolver: Callable[[str], Path],
         layer_resolver: Callable[[tuple[str, str]], LayerSpec | None],
+        max_log_bytes: int = MAX_MATERIALIZE_LOG_BYTES,
     ) -> None:
+        validate_positive_int(max_log_bytes, "max_log_bytes")
         self._stage_root = work_root / "upstream-stage"
         self._stage_root.mkdir(parents=True, exist_ok=True)
         self._inbox = inbox
         self._default_lake_config_file = default_lake_config_file
         self._toolchain_resolver = toolchain_resolver
         self._layer_resolver = layer_resolver
+        self._max_log_bytes = max_log_bytes
+        self._log_lock = threading.Lock()
         self._guard = threading.Lock()
         self._layer_locks: dict[tuple[str, str], threading.Lock] = {}
         self._stage_dirs: dict[tuple[str, str], Path] = {}
+
+    def _stage_dir_path(self, toolchain: str, layer_name: str) -> Path:
+        return self._stage_root / f"{layer_name}-{toolchain}"
 
     def resolve_trusted_layer(self, layer: LayerSpec) -> TrustedBaseLayer | None:
         """Follow `parent_layer` pointers to the nearest `TrustedBaseLayer`."""
@@ -666,6 +692,42 @@ class UpstreamMaterializer:
             cur = self._layer_resolver(cur.parent_layer)
         return None
 
+    def _ensure_stage_dir_locked(self, layer: TrustedBaseLayer) -> Path:
+        key = (layer.toolchain, layer.name)
+        with self._guard:
+            stage_dir = self._stage_dirs.get(key)
+        if stage_dir is not None and stage_dir.is_dir():
+            return stage_dir
+        dst = self._stage_dir_path(layer.toolchain, layer.name)
+        if dst.exists() or dst.is_symlink():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(dst)
+        dst.mkdir(parents=True, exist_ok=True)
+        allowed_meta = (
+            ("lean-toolchain", "lakefile.toml", "lake-manifest.json")
+            if layer.allow_metadata_overlay
+            else tuple(sorted(PROTECTED_METADATA_FILES))
+        )
+        for meta_name in allowed_meta:
+            src_meta = layer.path / meta_name
+            if src_meta.is_file():
+                shutil.copy2(src_meta, dst / meta_name)
+        src_pkgs = layer.path / ".lake" / "packages"
+        dst_lake = dst / ".lake"
+        dst_lake.mkdir(exist_ok=True)
+        if src_pkgs.is_dir():
+            copied_across_fs = populate_stage_packages_dir(src_pkgs, dst_lake / "packages")
+            refresh_packages_git_index(
+                dst_lake / "packages",
+                detach_hardlinks=not copied_across_fs,
+                skip_if_trustctime_false=not copied_across_fs,
+            )
+        with self._guard:
+            self._stage_dirs[key] = dst
+        return dst
+
     def _get_lock_and_stage(self, layer: TrustedBaseLayer) -> tuple[threading.Lock, Path]:
         if not isinstance(layer, TrustedBaseLayer):
             raise ApiError(
@@ -680,36 +742,97 @@ class UpstreamMaterializer:
         if stage_dir is not None and stage_dir.is_dir():
             return lock, stage_dir
         with lock:
+            return lock, self._ensure_stage_dir_locked(layer)
+
+    def evict_stage_dir(self, toolchain: str, layer_name: str, *, only_if_idle: bool = True) -> bool:
+        """Remove the materializer stage directory for `(toolchain, layer_name)`.
+
+        When `only_if_idle=True`, uses non-blocking lock acquisition so an actively running
+        materialization never has its stage directory deleted underneath a live `lake` subprocess.
+        """
+        key = (toolchain, layer_name)
+        default_dir = self._stage_dir_path(toolchain, layer_name)
+        with self._guard:
+            lock = self._layer_locks.get(key)
+            tracked = self._stage_dirs.get(key)
+            if lock is None and tracked is None and not default_dir.exists() and not default_dir.is_symlink():
+                return False
+            if lock is None:
+                lock = self._layer_locks.setdefault(key, threading.Lock())
+        if only_if_idle:
+            if not lock.acquire(blocking=False):
+                return False
+        else:
+            lock.acquire()
+        try:
             with self._guard:
-                stage_dir = self._stage_dirs.get(key)
-            if stage_dir is not None and stage_dir.is_dir():
-                return lock, stage_dir
-            dst = self._stage_root / f"{layer.name}-{layer.toolchain}"
-            if dst.exists():
-                shutil.rmtree(dst)
-            dst.mkdir(parents=True, exist_ok=True)
-            allowed_meta = (
-                ("lean-toolchain", "lakefile.toml", "lake-manifest.json")
-                if layer.allow_metadata_overlay
-                else tuple(sorted(PROTECTED_METADATA_FILES))
-            )
-            for meta_name in allowed_meta:
-                src_meta = layer.path / meta_name
-                if src_meta.is_file():
-                    shutil.copy2(src_meta, dst / meta_name)
-            src_pkgs = layer.path / ".lake" / "packages"
-            dst_lake = dst / ".lake"
-            dst_lake.mkdir(exist_ok=True)
-            if src_pkgs.is_dir():
-                copied_across_fs = populate_stage_packages_dir(src_pkgs, dst_lake / "packages")
-                refresh_packages_git_index(
-                    dst_lake / "packages",
-                    detach_hardlinks=not copied_across_fs,
-                    skip_if_trustctime_false=not copied_across_fs,
-                )
+                tracked_dir = self._stage_dirs.pop(key, None)
+            stage_dir = tracked_dir if tracked_dir is not None else default_dir
+            existed = tracked_dir is not None or stage_dir.exists() or stage_dir.is_symlink()
+            if stage_dir.is_symlink() or stage_dir.is_file():
+                stage_dir.unlink(missing_ok=True)
+            elif stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            return existed
+        finally:
+            lock.release()
+
+    def gc_stage_dirs(self, active_keys: Iterable[tuple[str, str]]) -> list[Path]:
+        """Sweep idle tracked stage dirs and orphaned subdirectories not in `active_keys`.
+
+        Never removes non-directory files (such as `materialize.log` / `materialize.log.1`)
+        and never removes a stage directory whose materializer lock is currently held.
+        """
+        active = {(tc, name) for tc, name in active_keys}
+        active_dir_names = {self._stage_dir_path(tc, name).name for tc, name in active}
+        removed: list[Path] = []
+        removed_paths: set[Path] = set()
+
+        with self._guard:
+            tracked_items = list(self._stage_dirs.items())
+        for key, stage_dir in sorted(tracked_items, key=lambda kv: str(kv[1])):
+            if key in active:
+                continue
+            if self.evict_stage_dir(key[0], key[1], only_if_idle=True):
+                removed.append(stage_dir)
+                removed_paths.add(stage_dir)
+
+        if not self._stage_root.is_dir():
+            return removed
+        try:
+            entries = sorted(self._stage_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return removed
+
+        for entry in entries:
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            if entry.name in active_dir_names or entry in removed_paths:
+                continue
             with self._guard:
-                self._stage_dirs[key] = dst
-            return lock, dst
+                tracked_paths = set(self._stage_dirs.values())
+                matching_keys = [
+                    k for k in self._layer_locks if self._stage_dir_path(k[0], k[1]).name == entry.name
+                ]
+            if entry in tracked_paths:
+                continue
+            if matching_keys:
+                evicted_any = False
+                for mk in matching_keys:
+                    if mk in active:
+                        evicted_any = False
+                        break
+                    if self.evict_stage_dir(mk[0], mk[1], only_if_idle=True):
+                        evicted_any = True
+                if evicted_any and not entry.exists():
+                    removed.append(entry)
+                    removed_paths.add(entry)
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+            if not entry.exists():
+                removed.append(entry)
+                removed_paths.add(entry)
+        return removed
 
     def ensure_modules(
         self,
@@ -746,6 +869,8 @@ class UpstreamMaterializer:
             lexical_lake_cfg = self._default_lake_config_file
 
         with lock:
+            if not stage_dir.is_dir():
+                stage_dir = self._ensure_stage_dir_locked(trusted_layer)
             still_missing_ws = find_missing_upstream_imports(workspace_path, lean_home, missing_in_ws)
             if still_missing_ws:
                 missing_in_stage = [m for m in still_missing_ws if not olean_exists_in_tree(stage_dir, lean_home, m)]
@@ -792,6 +917,8 @@ class UpstreamMaterializer:
             )
 
         def _run_trusted(argv: Sequence[str]) -> int:
+            with self._log_lock:
+                _rotate_materialize_log(log_path, self._max_log_bytes)
             return run_trusted_command(
                 stage_dir,
                 log_path,
