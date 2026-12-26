@@ -180,11 +180,18 @@ class LayerManager:
                     f"layer {spec.name!r} requires unregistered toolchain {spec.toolchain!r}"
                 )
             key = (spec.toolchain, spec.name)
+            prev = self._layers.get(key)
             self._layers[key] = spec
             if isinstance(spec, UntrustedDerivedLayer):
                 self._promoted_last_used.setdefault(key, time.monotonic())
+        if prev is not None and prev.path != spec.path:
+            self._engine._materializer.evict_stage_dir(key[0], key[1], only_if_idle=True)
         self._engine.invalidate_ephemeral_cache_for_layer(key)
         return spec
+
+    def active_layer_keys(self) -> list[tuple[str, str]]:
+        with self._engine._guard:
+            return list(self._layers.keys())
 
     def get_layer_optional(self, key: tuple[str, str]) -> LayerSpec | None:
         with self._engine._guard:
@@ -282,6 +289,7 @@ class LayerManager:
                                 shutil.rmtree(shared_parent, ignore_errors=True)
                         else:
                             shutil.rmtree(shared_parent, ignore_errors=True)
+                    self._engine._materializer.evict_stage_dir(victim[0], victim[1], only_if_idle=True)
                     self._engine.invalidate_ephemeral_cache_for_layer(victim)
                     evicted.append(victim)
                 else:
@@ -659,6 +667,7 @@ class LayerManager:
                 )
             self._reclaim_detached_workspaces(reap_recs, reason="layer_evicted")
             self._cleanup_promoted_layer_files(spec, own_shared_parent, shared_lock)
+            self._engine._materializer.evict_stage_dir(victim[0], victim[1], only_if_idle=True)
             self._engine.invalidate_ephemeral_cache_for_layer(victim)
             evicted.append(victim)
         if evicted:
@@ -703,6 +712,7 @@ class LayerManager:
 
         self._reclaim_detached_workspaces(reap_recs, reason="layer_deleted")
         self._cleanup_promoted_layer_files(popped, own_shared_parent, shared_lock)
+        self._engine._materializer.evict_stage_dir(key[0], key[1], only_if_idle=True)
         self._engine.invalidate_ephemeral_cache_for_layer(key)
         self._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": popped.name, "toolchain": popped.toolchain}

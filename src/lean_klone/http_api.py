@@ -134,7 +134,7 @@ class _RequestContext:
 class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, socket_path: Path, engine: CompileServerEngine) -> None:
         self.engine = engine
