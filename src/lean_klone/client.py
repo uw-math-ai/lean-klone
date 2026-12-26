@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from .validation import ValidationError
 
@@ -343,6 +343,13 @@ class CompileServerClient:
     def layers(self) -> list[dict[str, Any]]:
         return list(self._request("GET", "/v1/layers").get("layers", []))
 
+    def delete_layer(self, name: str, *, toolchain: str | None = None) -> dict[str, Any]:
+        """Delete an unreferenced promoted/derived layer on the server."""
+        path = f"/v1/layers/{quote(name, safe='')}"
+        if toolchain is not None:
+            path = f"{path}?{urlencode({'toolchain': toolchain})}"
+        return self._request("DELETE", path)
+
     def list_workspaces(self) -> list[dict[str, Any]]:
         return list(self._request("GET", "/v1/workspaces").get("workspaces", []))
 
@@ -571,22 +578,23 @@ class CompileServerClient:
         base_layer: str,
         content: str,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         toolchain: str | None = None,
         file_name: str = "Scratch.lean",
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
     ) -> dict[str, Any]:
-        """Statelessly query tactic goals at 1-indexed `(line, col)` against a warm base layer."""
+        """Statelessly query tactic goals at 1-indexed `(line, col)` or line-only against a warm base layer."""
         payload: dict[str, Any] = {
             "base_layer": base_layer,
             "content": content,
             "line": line,
-            "col": col,
             "file": file_name,
             "timeout_s": timeout_s,
         }
+        if col is not None:
+            payload["col"] = col
         if toolchain is not None:
             payload["toolchain"] = toolchain
         if busy_wait_s is not None:
@@ -606,6 +614,29 @@ class CompileServerClient:
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
         return self._request("POST", f"/v1/workspaces/{workspace_id}/analyze", payload)
+
+    def axioms(
+        self,
+        workspace_id: str,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "module": module,
+            "declarations": list(declarations),
+            "timeout_s": timeout_s,
+        }
+        if busy_wait_s is not None:
+            payload["busy_wait_s"] = busy_wait_s
+        return self._request(
+            "POST",
+            f"/v1/workspaces/{workspace_id}/axioms",
+            payload,
+            timeout=timeout_s + 30.0,
+        )
 
     def ensure_environment(
         self,
@@ -714,12 +745,14 @@ class CompileServerClient:
         workspace_id: str,
         file_path: str,
         line: int,
-        col: int,
+        col: int | None = None,
         *,
         timeout_s: float = 30.0,
         busy_wait_s: float | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"file": file_path, "line": line, "col": col, "timeout_s": timeout_s}
+        payload: dict[str, Any] = {"file": file_path, "line": line, "timeout_s": timeout_s}
+        if col is not None:
+            payload["col"] = col
         if busy_wait_s is not None:
             payload["busy_wait_s"] = busy_wait_s
         return self._request(
@@ -738,12 +771,15 @@ class CompileServerClient:
         old: bool = True,
         timeout_s: float | None = None,
         supersede: bool = False,
+        invalidate_dependents_of: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"targets": list(targets), "old": old, "supersede": supersede}
         if argv is not None:
             payload["argv"] = list(argv)
         if timeout_s is not None:
             payload["timeout_s"] = timeout_s
+        if invalidate_dependents_of is not None:
+            payload["invalidate_dependents_of"] = list(invalidate_dependents_of)
         return self._request("POST", f"/v1/workspaces/{workspace_id}/builds", payload)
 
     def get_build(self, build_id: str, *, offset: int = 0, max_bytes: int = 65536) -> dict[str, Any]:
@@ -804,6 +840,7 @@ from .work_client import (  # noqa: E402, F401
     derive_workspace_id,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_build_target,
     resolve_connection_args,

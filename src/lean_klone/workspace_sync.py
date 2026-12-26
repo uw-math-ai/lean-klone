@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 from .custodian import (
+    _MODULE_LIB_SUFFIXES,
     SyncResult,
     WorkspaceAnalysis,
     WorkspaceCustodian,
@@ -74,6 +75,14 @@ class WorkspaceSyncService:
                 retryable=True,
                 details={"workspace_id": workspace_id},
             )
+        if workspace_id in self._engine._creating_workspaces:
+            raise ApiError(
+                409,
+                "workspace_busy",
+                f"workspace {workspace_id!r} is currently being created; retry shortly",
+                retryable=True,
+                details={"workspace_id": workspace_id},
+            )
         existing = self._engine._workspaces.get(workspace_id)
         if existing is not None and existing.layer != layer:
             raise ApiError(
@@ -90,19 +99,20 @@ class WorkspaceSyncService:
         except ValidationError as exc:
             raise ApiError(400, "invalid_workspace_id", str(exc)) from exc
         with self._engine._layer_manager.pinned_layer(toolchain, base_layer) as layer:
-            with self._engine._guard:
+            with self._engine._ws_create_cond:
+                while workspace_id in self._engine._creating_workspaces:
+                    self._engine._ws_create_cond.wait()
                 existing = self.lookup_existing_workspace_locked(workspace_id, layer)
                 if existing is not None:
                     return existing
+                self._engine._creating_workspaces.add(workspace_id)
 
-            shared_pkgs = self._engine._layer_manager.ensure_shared_packages(layer)
-            self._engine._require_scratch_headroom()
-            with self._engine._guard:
-                existing = self.lookup_existing_workspace_locked(workspace_id, layer)
-                if existing is not None:
-                    return existing
+            ws_dir = self._engine.workspaces_dir / workspace_id
+            created = False
+            try:
+                shared_pkgs = self._engine._layer_manager.ensure_shared_packages(layer)
+                self._engine._require_scratch_headroom()
 
-                ws_dir = self._engine.workspaces_dir / workspace_id
                 if ws_dir.exists():
                     shutil.rmtree(ws_dir)
                 empty_proj = self._engine.work_root / f".empty-init-{uuid.uuid4().hex[:8]}"
@@ -135,8 +145,18 @@ class WorkspaceSyncService:
                     path=ws_dir,
                     base_metadata_hashes=base_meta,
                 )
-                self._engine._workspaces[workspace_id] = rec
+                with self._engine._ws_create_cond:
+                    self._engine._workspaces[workspace_id] = rec
+                    created = True
                 return rec
+            except BaseException:
+                if not created and ws_dir.exists():
+                    shutil.rmtree(ws_dir, ignore_errors=True)
+                raise
+            finally:
+                with self._engine._ws_create_cond:
+                    self._engine._creating_workspaces.discard(workspace_id)
+                    self._engine._ws_create_cond.notify_all()
 
     def require_workspace(self, workspace_id: str, *, allow_dirty: bool = False) -> WorkspaceCustodian:
         with self._engine._guard:
@@ -145,6 +165,14 @@ class WorkspaceSyncService:
                     409,
                     "workspace_busy",
                     f"workspace {workspace_id!r} is currently being deleted; retry shortly",
+                    retryable=True,
+                    details={"workspace_id": workspace_id},
+                )
+            if workspace_id in self._engine._creating_workspaces:
+                raise ApiError(
+                    409,
+                    "workspace_busy",
+                    f"workspace {workspace_id!r} is currently being created; retry shortly",
                     retryable=True,
                     details={"workspace_id": workspace_id},
                 )
@@ -432,34 +460,80 @@ class WorkspaceSyncService:
                     metadata_changed = True
 
             desired = set(normalized_manifest.keys())
-            delete_candidates = normalized_deleted if is_delta else sorted(list(cur_files.keys()))
-            for rel in delete_candidates:
-                if rel in PROTECTED_METADATA_FILES or rel in desired or rel not in cur_files:
-                    continue
-                target = rec.path / rel
-                assert_within_workspace(rec.path, target)
-                target.unlink(missing_ok=True)
-                del cur_files[rel]
-                deleted_paths.append(rel)
-                purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
-                watched_changes.append((rel, WATCHED_FILE_DELETED))
+            if is_delta:
+                for rel in normalized_deleted:
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    was_tracked = rel in cur_files
+                    existed_on_disk = target.is_file() or target.is_symlink()
+                    if existed_on_disk:
+                        target.unlink(missing_ok=True)
+                    if was_tracked:
+                        del cur_files[rel]
+                    purged = purge_module_artifacts(rec.path, rel)
+                    if was_tracked or existed_on_disk or purged:
+                        deleted_paths.append(rel)
+                        purged_artifacts.extend(purged)
+                        watched_changes.append((rel, WATCHED_FILE_DELETED))
+            else:
+                for rel in sorted(list(cur_files.keys())):
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    target.unlink(missing_ok=True)
+                    del cur_files[rel]
+                    deleted_paths.append(rel)
+                    purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
+                    watched_changes.append((rel, WATCHED_FILE_DELETED))
 
-            # When recovering from a dirty/interrupted prior sync, also remove any untracked
-            # workspace files left behind on disk outside `.lake`/`.git`/protected metadata.
-            if was_dirty and not is_delta:
+                # Remove any untracked workspace files on disk outside `.git`/`.lake`/protected
+                # metadata (including base-layer files omitted from a full manifest or dirty leftovers)
+                # and purge their module artifacts.
                 for dirpath, dirnames, filenames in os.walk(rec.path):
                     cur_dir = Path(dirpath)
                     if cur_dir == rec.path:
-                        dirnames[:] = [dn for dn in dirnames if dn not in (".git", ".lake")]
-                    for fname in filenames:
+                        dirnames[:] = [dn for dn in sorted(dirnames) if dn not in (".git", ".lake")]
+                    else:
+                        dirnames[:] = sorted(dirnames)
+                    for fname in sorted(filenames):
                         fpath = cur_dir / fname
                         rel_disk = fpath.relative_to(rec.path).as_posix()
                         if rel_disk in desired or rel_disk in PROTECTED_METADATA_FILES:
                             continue
+                        assert_within_workspace(rec.path, fpath)
                         fpath.unlink(missing_ok=True)
                         deleted_paths.append(rel_disk)
                         purged_artifacts.extend(purge_module_artifacts(rec.path, rel_disk))
                         watched_changes.append((rel_disk, WATCHED_FILE_DELETED))
+
+                # Also purge ghost root-package `.olean`/`.ilean` artifacts inherited from the base
+                # layer whose corresponding `.lean` module is absent from the full manifest.
+                lib_base = rec.path / ".lake" / "build" / "lib" / "lean"
+                if lib_base.is_dir():
+                    ws_roots = project_source_roots(rec.path)
+                    desired_modules = {
+                        mod
+                        for rel in desired
+                        if rel.endswith(".lean")
+                        and (mod := lean_file_to_module(rec.path, rel, source_roots=ws_roots)) is not None
+                    }
+                    ghost_stems: set[str] = set()
+                    sorted_suffixes = sorted(_MODULE_LIB_SUFFIXES, key=len, reverse=True)
+                    for dirpath, _, filenames in os.walk(lib_base):
+                        cur_dir = Path(dirpath)
+                        for fname in filenames:
+                            rel_art = (cur_dir / fname).relative_to(lib_base).as_posix()
+                            for suf in sorted_suffixes:
+                                if rel_art.endswith(suf):
+                                    stem = rel_art[: -len(suf)]
+                                    if stem and stem.replace("/", ".") not in desired_modules:
+                                        ghost_stems.add(stem)
+                                    break
+                    for stem in sorted(ghost_stems):
+                        purged_artifacts.extend(purge_module_artifacts(rec.path, f"{stem}.lean"))
 
             for d in normalized_keep_dirs:
                 dir_path = rec.path / d
@@ -564,6 +638,13 @@ class WorkspaceSyncService:
         with rec.fs_lock, self._engine._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
             skip_meta = IMMUTABLE_METADATA_FILES if effective_overlay else PROTECTED_METADATA_FILES
             with rec.meta_lock:
+                if rec.reclaimed:
+                    raise ApiError(
+                        404,
+                        "workspace_not_found",
+                        f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                        retryable=True,
+                    )
                 cur_files = dict(rec.files)
                 was_dirty = rec.dirty
 
@@ -600,66 +681,79 @@ class WorkspaceSyncService:
             matched_on_disk: list[tuple[str, str]] = []
 
             scan_items = sorted(normalized_delta.items()) if is_delta else sorted(normalized_manifest.items())
-            for rel, sha in scan_items:
-                if rel in skip_meta:
-                    continue
-                target = rec.path / rel
-                if not was_dirty and cur_files.get(rel) == sha and target.is_file():
-                    continue
-                if target.is_file() and not target.is_symlink() and sha256_file(target) == sha:
-                    matched_on_disk.append((rel, sha))
-                    continue
-                base_candidate = rec.layer.path / rel
-                if base_candidate.is_file() and not base_candidate.is_symlink() and sha256_file(base_candidate) == sha:
-                    to_copy_from_base.append((rel, sha))
-                    continue
-                if sha in decoded_blobs or self._engine._blob_store.has_blob(sha):
-                    to_write.append((rel, sha))
-                elif sha not in need_blobs_set:
-                    need_blobs_set.add(sha)
-                    need_blobs.append(sha)
+            candidate_blob_shas: set[str] = {
+                sha for rel, sha in scan_items if rel not in skip_meta and sha not in decoded_blobs
+            }
+            if effective_overlay:
+                for meta_name in ("lakefile.toml", "lake-manifest.json"):
+                    meta_sha = normalized_manifest.get(meta_name)
+                    if meta_sha and meta_sha not in decoded_blobs:
+                        candidate_blob_shas.add(meta_sha)
 
-            if need_blobs:
-                with rec.meta_lock:
-                    if not is_delta and not was_dirty:
-                        for rel, sha in matched_on_disk:
-                            cur_files[rel] = sha
-                        rec.files = cur_files
-                    digest = manifest_digest(rec.files)
-                return SyncResult(
-                    workspace_id=workspace_id,
-                    applied=False,
-                    need_blobs=tuple(need_blobs),
-                    written=(),
-                    deleted=(),
-                    purged_artifacts=(),
-                    manifest_sha256=digest,
-                    delta_applied=False,
+            with self._engine._blob_store.pin_blobs(candidate_blob_shas):
+                for rel, sha in scan_items:
+                    if rel in skip_meta:
+                        continue
+                    target = rec.path / rel
+                    if not was_dirty and cur_files.get(rel) == sha and target.is_file():
+                        continue
+                    if target.is_file() and not target.is_symlink() and sha256_file(target) == sha:
+                        matched_on_disk.append((rel, sha))
+                        continue
+                    base_candidate = rec.layer.path / rel
+                    if base_candidate.is_file() and not base_candidate.is_symlink() and sha256_file(base_candidate) == sha:
+                        to_copy_from_base.append((rel, sha))
+                        continue
+                    if sha in decoded_blobs:
+                        to_write.append((rel, sha))
+                    elif self._engine._blob_store.has_blob(sha):
+                        self._engine._blob_store.touch_blob(sha)
+                        to_write.append((rel, sha))
+                    elif sha not in need_blobs_set:
+                        need_blobs_set.add(sha)
+                        need_blobs.append(sha)
+
+                if need_blobs:
+                    with rec.meta_lock:
+                        if not is_delta and not was_dirty:
+                            for rel, sha in matched_on_disk:
+                                cur_files[rel] = sha
+                            rec.files = cur_files
+                        digest = manifest_digest(rec.files)
+                    return SyncResult(
+                        workspace_id=workspace_id,
+                        applied=False,
+                        need_blobs=tuple(need_blobs),
+                        written=(),
+                        deleted=(),
+                        purged_artifacts=(),
+                        manifest_sha256=digest,
+                        delta_applied=False,
+                    )
+
+                overlay_meta_touched = (not is_delta) or bool(
+                    (set(normalized_delta) | set(normalized_deleted)) & OVERLAY_ALLOWED_METADATA_FILES
                 )
+                if effective_overlay and overlay_meta_touched:
+                    self._validate_overlay_metadata_and_closure(rec, normalized_manifest, decoded_blobs)
 
-            overlay_meta_touched = (not is_delta) or bool(
-                (set(normalized_delta) | set(normalized_deleted)) & OVERLAY_ALLOWED_METADATA_FILES
-            )
-            if effective_overlay and overlay_meta_touched:
-                self._validate_overlay_metadata_and_closure(rec, normalized_manifest, decoded_blobs)
-
-            written_paths, deleted_paths, purged_artifacts, watched_changes, metadata_changed = (
-                self._apply_workspace_mutations(
-                    rec,
-                    cur_files=cur_files,
-                    matched_on_disk=matched_on_disk,
-                    to_copy_from_base=to_copy_from_base,
-                    to_write=to_write,
-                    decoded_blobs=decoded_blobs,
-                    normalized_manifest=normalized_manifest,
-                    normalized_deleted=normalized_deleted,
-                    normalized_keep_dirs=normalized_keep_dirs,
-                    is_delta=is_delta,
-                    was_dirty=was_dirty,
-                    effective_overlay=effective_overlay,
-                    overlay_meta_touched=overlay_meta_touched,
+                written_paths, deleted_paths, purged_artifacts, watched_changes, metadata_changed = (
+                    self._apply_workspace_mutations(
+                        rec,
+                        cur_files=cur_files,
+                        matched_on_disk=matched_on_disk,
+                        to_copy_from_base=to_copy_from_base,
+                        to_write=to_write,
+                        decoded_blobs=decoded_blobs,
+                        normalized_manifest=normalized_manifest,
+                        normalized_deleted=normalized_deleted,
+                        normalized_keep_dirs=normalized_keep_dirs,
+                        is_delta=is_delta,
+                        was_dirty=was_dirty,
+                        effective_overlay=effective_overlay,
+                        overlay_meta_touched=overlay_meta_touched,
+                    )
                 )
-            )
 
             with rec.meta_lock:
                 rec.files = cur_files
@@ -716,6 +810,22 @@ class WorkspaceSyncService:
         eff_wait = self._engine.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
 
         with rec.fs_lock, self._engine._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            with rec.meta_lock:
+                if rec.reclaimed:
+                    raise ApiError(
+                        404,
+                        "workspace_not_found",
+                        f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                        retryable=True,
+                    )
+                if rec.dirty:
+                    raise ApiError(
+                        409,
+                        "workspace_dirty",
+                        f"workspace {workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                        retryable=True,
+                        details={"workspace_id": workspace_id},
+                    )
             if modules is not None:
                 requested = []
                 for m in modules:
@@ -794,6 +904,22 @@ class WorkspaceSyncService:
         t0 = time.monotonic()
 
         with rec.fs_lock, self._engine._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            with rec.meta_lock:
+                if rec.reclaimed:
+                    raise ApiError(
+                        404,
+                        "workspace_not_found",
+                        f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                        retryable=True,
+                    )
+                if rec.dirty:
+                    raise ApiError(
+                        409,
+                        "workspace_dirty",
+                        f"workspace {workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                        retryable=True,
+                        details={"workspace_id": workspace_id},
+                    )
             if files:
                 target_files = [validate_workspace_relpath(f) for f in files]
                 for rel in target_files:

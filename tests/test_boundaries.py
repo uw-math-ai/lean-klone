@@ -48,8 +48,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             "import sys, lean_klone, lean_klone.cli, lean_klone.cli_work, lean_klone.lsp, "
             "lean_klone.packs, lean_klone.scratch, lean_klone.slurm, "
             "lean_klone.runtime, lean_klone.hashing, lean_klone.config, "
-            "lean_klone.store, lean_klone.custodian, lean_klone.server, "
+            "lean_klone.store, lean_klone.custodian, lean_klone.metrics, lean_klone.server, "
             "lean_klone.layer_manager, lean_klone.workspace_sync, lean_klone.ephemeral, "
+            "lean_klone.soundness, "
             "lean_klone.client, lean_klone.work_client, lean_klone.http_api, lean_klone.proxy\n"
             "print('BOUNDARY_OK')\n"
         )

@@ -179,6 +179,52 @@ class Runner:
             env=env,
         )
 
+    def capture(
+        self,
+        project: Path | str,
+        *argv: str | Path,
+        stdin_bytes: bytes | None = None,
+        timeout: int | float | None = None,
+        isolated: bool = False,
+        rw_lake: bool = False,
+        ro: Sequence[Path | str] = (),
+        readonly_packages: bool = False,
+        extra_env: Mapping[str, str] | None = None,
+        unset_env: Sequence[str] = (),
+        cpus: Sequence[int] | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Run an inbox command with optional stdin and capture `(returncode, stdout, stderr)`."""
+        proj = Path(project)
+        env = self._build_env(
+            project=proj,
+            isolated=isolated,
+            rw_lake=rw_lake,
+            ro=ro,
+            readonly_packages=readonly_packages,
+            extra_env=extra_env,
+            unset_env=unset_env,
+        )
+        flags = ["--isolated"] if isolated else []
+        cmd = _with_affinity([self.inbox, *flags, proj, *argv], self.taskset_bin, cpus=cpus)
+        eff_timeout = self.default_timeout if timeout is None else timeout
+
+        with subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin_bytes is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(input=stdin_bytes, timeout=eff_timeout)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            return int(proc.returncode), stdout, stderr
+
     def output(
         self,
         project: Path | str,
@@ -248,7 +294,7 @@ class Runner:
             raise RuntimeError(f"{argv[0]} exited with status {code}")
 
 
-def _descendant_pids(root_pid: int) -> list[int]:
+def _descendant_pids(root_pid: int, *, proc_root: Path = Path("/proc")) -> list[int]:
     """Walk `/proc/<pid>/task/*/children` to collect `root_pid` and all live descendants."""
     seen: set[int] = set()
     stack = [root_pid]
@@ -257,7 +303,7 @@ def _descendant_pids(root_pid: int) -> list[int]:
         if pid in seen or pid <= 0:
             continue
         seen.add(pid)
-        task_dir = Path(f"/proc/{pid}/task")
+        task_dir = proc_root / str(pid) / "task"
         try:
             entries = list(task_dir.iterdir())
         except OSError:
@@ -303,6 +349,36 @@ def _read_pid_pss_bytes(pid: int) -> int:
 def read_process_tree_pss_bytes(root_pid: int) -> int:
     """Sum `Pss` across `root_pid` and its descendants (avoids double-counting shared `.olean` mmaps)."""
     return sum(_read_pid_pss_bytes(pid) for pid in _descendant_pids(root_pid))
+
+
+def _read_pid_vma_count(pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Count virtual memory areas (lines in `/proc/<pid>/maps`) for one process, or return None."""
+    maps_path = proc_root / str(pid) / "maps"
+    try:
+        with maps_path.open("rb") as fh:
+            count = 0
+            trailing = False
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                count += chunk.count(b"\n")
+                trailing = not chunk.endswith(b"\n")
+            return count + (1 if trailing else 0)
+    except OSError:
+        return None
+
+
+def read_process_tree_max_vmas(root_pid: int, *, proc_root: Path = Path("/proc")) -> int | None:
+    """Return peak VMA count (`/proc/<pid>/maps` lines) across `root_pid` and its descendants."""
+    if root_pid <= 0:
+        return None
+    peak: int | None = None
+    for pid in _descendant_pids(root_pid, proc_root=proc_root):
+        count = _read_pid_vma_count(pid, proc_root=proc_root)
+        if count is not None and (peak is None or count > peak):
+            peak = count
+    return peak
 
 
 def _read_cgroup_stat_field(stat_path: Path, *keys: str) -> int:

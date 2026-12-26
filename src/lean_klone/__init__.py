@@ -13,6 +13,7 @@ from .client import (
     derive_workspace_id,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_build_target,
     resolve_connection_args,
@@ -44,6 +45,7 @@ from .lsp import (
     LspCancelledError,
     LspCheckResult,
     LspDiagnostic,
+    LspProtocolError,
     summarize_check_results,
 )
 from .packs import (
@@ -94,11 +96,13 @@ from .runtime import (
     Runner,
     read_cgroup_memory_bytes,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
 )
-from .scratch import atomic_publish_file, replace_file
+from .scratch import atomic_publish_file, replace_file, sweep_dead_server_dirs
 from .server import CompileServerEngine, ServerConfig
 from .slurm import CapacityAdvice, advise_cluster_capacity
+from .soundness import compute_reverse_import_closure, parse_axioms_output, render_axioms_driver
 from .store import (
     ApiError,
     ArtifactMode,
@@ -154,6 +158,7 @@ __all__ = [
     "LspCancelledError",
     "LspCheckResult",
     "LspDiagnostic",
+    "LspProtocolError",
     "MaterializeMode",
     "NodeLocalTree",
     "PackNormalizeResult",
@@ -192,6 +197,7 @@ __all__ = [
     "classify_error_blame",
     "classify_worker_failure",
     "compose_layered_workspace",
+    "compute_reverse_import_closure",
     "content_sha",
     "copy_tree_skipping_symlinks",
     "detect_layer_artifact_mode",
@@ -210,16 +216,20 @@ __all__ = [
     "normalize_pack_archive",
     "normalize_pack_tree",
     "parse_lake_manifest",
+    "parse_axioms_output",
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
+    "read_process_tree_max_vmas",
     "read_process_tree_pss_bytes",
     "read_promoted_layer_receipt",
+    "render_axioms_driver",
     "replace_file",
     "require_compute_node",
     "scan_promoted_layer_exports",
     "scan_workspace_manifest",
     "summarize_check_results",
+    "sweep_dead_server_dirs",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",
