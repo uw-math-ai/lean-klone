@@ -38,6 +38,33 @@ class EphemeralRunner:
             for ck in stale_keys:
                 self._cache.pop(ck, None)
 
+    @staticmethod
+    def ephemeral_ws_id(toolchain: str, layer_name: str, slot: int) -> str:
+        tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", toolchain)
+        return f"ephemeral-{layer_name}-{tc_slug}-{slot}"
+
+    @staticmethod
+    def parse_ephemeral_slot(ws_id: str, layer_key: tuple[str, str]) -> int | None:
+        if not ws_id.startswith("ephemeral-"):
+            return None
+        tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer_key[0])
+        prefix = f"ephemeral-{layer_key[1]}-{tc_slug}-"
+        if not ws_id.startswith(prefix):
+            return None
+        suffix = ws_id[len(prefix) :]
+        if not suffix.isdigit():
+            return None
+        return int(suffix)
+
+    def busy_slots_snapshot(self) -> dict[tuple[str, str], set[int]]:
+        with self._ephemeral_cond:
+            return {k: set(slots) for k, slots in self._ephemeral_busy_slots.items() if slots}
+
+    def clear_idle_slot_bucket(self, key: tuple[str, str]) -> None:
+        with self._ephemeral_cond:
+            if not self._ephemeral_busy_slots.get(key):
+                self._ephemeral_busy_slots.pop(key, None)
+
     def _resolve_layer_for_ephemeral(self, base_layer: str, toolchain: str | None = None) -> LayerSpec:
         return self._engine._layer_manager.resolve_layer_by_name(base_layer, toolchain)
 
@@ -156,8 +183,7 @@ class EphemeralRunner:
                     )
                 self._ephemeral_cond.wait(timeout=min(remaining, 0.25))
         try:
-            tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer.toolchain)
-            ws_id = f"ephemeral-{layer.name}-{tc_slug}-{slot}"
+            ws_id = self.ephemeral_ws_id(layer.toolchain, layer.name, slot)
             rec = self._engine._get_or_create_workspace(ws_id, layer.toolchain, layer.name)
             self._seed_ephemeral_layer_sources(rec, layer)
             yield rec

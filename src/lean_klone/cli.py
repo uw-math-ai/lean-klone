@@ -321,6 +321,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         sweep_dead_servers=args.sweep_dead_servers,
         blob_ttl_s=args.blob_ttl,
         max_blob_store_bytes=int(args.max_blob_store_gb * (1024**3)),
+        max_promoted_layers=args.max_promoted_layers,
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -488,6 +489,7 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--sweep-dead-servers", action="store_true", help="At startup, remove dead sibling server dirs whose .server.lock is unheld and older than 60s.")
     p_srun.add_argument("--blob-ttl", type=float, default=0.0, help="Prune cached sync blobs older than this many seconds (0 disables).")
     p_srun.add_argument("--max-blob-store-gb", type=float, default=0.0, help="Cap on-disk sync blob store size in GiB, pruning oldest blobs first (0 disables).")
+    p_srun.add_argument("--max-promoted-layers", type=int, help="Optional LRU cap on retained promoted layers on scratch (default: unlimited).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")

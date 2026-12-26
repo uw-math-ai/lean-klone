@@ -179,6 +179,52 @@ class Runner:
             env=env,
         )
 
+    def capture(
+        self,
+        project: Path | str,
+        *argv: str | Path,
+        stdin_bytes: bytes | None = None,
+        timeout: int | float | None = None,
+        isolated: bool = False,
+        rw_lake: bool = False,
+        ro: Sequence[Path | str] = (),
+        readonly_packages: bool = False,
+        extra_env: Mapping[str, str] | None = None,
+        unset_env: Sequence[str] = (),
+        cpus: Sequence[int] | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        """Run an inbox command with optional stdin and capture `(returncode, stdout, stderr)`."""
+        proj = Path(project)
+        env = self._build_env(
+            project=proj,
+            isolated=isolated,
+            rw_lake=rw_lake,
+            ro=ro,
+            readonly_packages=readonly_packages,
+            extra_env=extra_env,
+            unset_env=unset_env,
+        )
+        flags = ["--isolated"] if isolated else []
+        cmd = _with_affinity([self.inbox, *flags, proj, *argv], self.taskset_bin, cpus=cpus)
+        eff_timeout = self.default_timeout if timeout is None else timeout
+
+        with subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin_bytes is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(input=stdin_bytes, timeout=eff_timeout)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                raise
+            return int(proc.returncode), stdout, stderr
+
     def output(
         self,
         project: Path | str,

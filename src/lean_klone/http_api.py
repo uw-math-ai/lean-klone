@@ -349,6 +349,20 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
         ctx.trace_meta = {"layer": (promoted.get("layer") or {}).get("name")}
         return 201, promoted
 
+    def _handle_workspace_axioms(
+        self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
+    ) -> tuple[int, Mapping[str, Any]]:
+        _require_fields(body, "module", "declarations")
+        res_ax = ctx.engine.inspect_axioms(
+            ws_id,
+            str(body["module"]),
+            body["declarations"],
+            timeout_s=float(body.get("timeout_s", 60.0)),
+            busy_wait_s=body.get("busy_wait_s"),
+        )
+        ctx.trace_meta = {"module": res_ax["module"], "declaration_count": len(res_ax["declarations"])}
+        return 200, res_ax
+
     def _handle_workspace_materialize(
         self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
     ) -> tuple[int, Mapping[str, Any]]:
@@ -398,9 +412,11 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> tuple[int, Mapping[str, Any]]:
         old = bool(body.get("old", True))
         supersede = bool(body.get("supersede", False))
+        inv_of = body.get("invalidate_dependents_of")
         info = ctx.engine.submit_build(
             ws_id, targets=body.get("targets") or (), argv=body.get("argv"),
             old=old, timeout_s=body.get("timeout_s"), supersede=supersede,
+            invalidate_dependents_of=inv_of,
         )
         ctx.trace_meta = {
             "build_id": info.build_id,
@@ -409,6 +425,8 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             "old": old,
             "supersede": supersede,
         }
+        if inv_of is not None:
+            ctx.trace_meta["invalidate_dependents_of"] = list(inv_of)
         return 202, info.to_dict()
 
     def _handle_build_request(
@@ -440,6 +458,7 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     _WORKSPACE_POST_ROUTES: Mapping[str, Callable[..., tuple[int, Mapping[str, Any]]]] = {
         "sync": _handle_workspace_sync,
         "analyze": _handle_workspace_analyze,
+        "axioms": _handle_workspace_axioms,
         "promote-layer": _handle_workspace_promote_layer,
         "materialize": _handle_workspace_materialize,
         "check": _handle_workspace_check,
@@ -484,6 +503,12 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = static_handler(self, ctx)
             elif method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "workspaces"] and parts[3] in self._WORKSPACE_POST_ROUTES:
                 status, payload = self._WORKSPACE_POST_ROUTES[parts[3]](self, ctx, parts[2], self._read_json_body())
+            elif method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "layers"]:
+                tc_vals = ctx.qs.get("toolchain")
+                tc_arg = tc_vals[0] if tc_vals and tc_vals[0] else None
+                res_del_layer = engine.delete_layer(parts[2], toolchain=tc_arg)
+                ctx.trace_meta = {"layer": parts[2], "toolchain": res_del_layer.get("toolchain")}
+                status, payload = 200, res_del_layer
             elif method == "DELETE" and len(parts) == 3 and parts[:2] == ["v1", "workspaces"]:
                 status, payload = 200, engine.delete_workspace(parts[2])
             elif len(parts) == 3 and parts[:2] == ["v1", "builds"]:
@@ -625,6 +650,7 @@ class CompileHttpServer:
         limits_reader: Callable[[], HostResourceLimits] | None = None,
         session_pss_reader: Callable[[str, LeanLspSession], int] | None = None,
         env_builder: Callable[[Path, str, Sequence[Mapping[str, str]], Path, bool], None] | None = None,
+        axioms_runner: Callable[[Path, str, Path, float, tuple[int, ...]], tuple[int, str, str]] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
@@ -639,6 +665,7 @@ class CompileHttpServer:
             limits_reader=limits_reader,
             session_pss_reader=session_pss_reader,
             env_builder=env_builder,
+            axioms_runner=axioms_runner,
             on_drain=self._on_engine_drain,
             on_shutdown=self._on_engine_shutdown,
         )

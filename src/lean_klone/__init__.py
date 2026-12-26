@@ -95,6 +95,7 @@ from .runtime import (
 from .scratch import atomic_publish_file, replace_file, sweep_dead_server_dirs
 from .server import CompileServerEngine, ServerConfig
 from .slurm import CapacityAdvice, advise_cluster_capacity
+from .soundness import compute_reverse_import_closure, parse_axioms_output, render_axioms_driver
 from .store import (
     ApiError,
     ArtifactMode,
@@ -187,6 +188,7 @@ __all__ = [
     "classify_error_blame",
     "classify_worker_failure",
     "compose_layered_workspace",
+    "compute_reverse_import_closure",
     "content_sha",
     "detect_layer_artifact_mode",
     "extract_archive_portable",
@@ -202,11 +204,13 @@ __all__ = [
     "normalize_pack_archive",
     "normalize_pack_tree",
     "parse_lake_manifest",
+    "parse_axioms_output",
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
     "read_process_tree_max_vmas",
     "read_process_tree_pss_bytes",
+    "render_axioms_driver",
     "replace_file",
     "require_compute_node",
     "scan_workspace_manifest",

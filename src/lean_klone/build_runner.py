@@ -21,9 +21,11 @@ from .custodian import (
     WorkspaceCustodian,
     _BuildRecord,
     classify_worker_failure,
+    validate_workspace_relpath,
 )
 from .lsp import WATCHED_FILE_CHANGED
 from .runtime import Runner
+from .soundness import purge_reverse_import_closure_locked
 from .store import ApiError, utc_now
 from .validation import ValidationError, validate_build_target
 
@@ -78,6 +80,7 @@ class BuildRunner:
         old: bool = True,
         timeout_s: float | None = None,
         supersede: bool = False,
+        invalidate_dependents_of: Sequence[str] | None = None,
     ) -> BuildJobInfo:
         """Enqueue an asynchronous isolated build in the fair per-workspace scheduler."""
         eng = self._engine
@@ -89,6 +92,12 @@ class BuildRunner:
         eff_timeout = eng.config.default_build_timeout_s if timeout_s is None else float(timeout_s)
         if eff_timeout <= 0:
             raise ApiError(400, "invalid_request", "timeout_s must be positive")
+
+        inv_files: list[str] = []
+        if invalidate_dependents_of is not None:
+            if isinstance(invalidate_dependents_of, (str, bytes)) or not isinstance(invalidate_dependents_of, Sequence):
+                raise ApiError(400, "invalid_request", "invalidate_dependents_of must be a list of workspace-relative paths")
+            inv_files = [validate_workspace_relpath(f) for f in invalidate_dependents_of]
 
         if argv is not None:
             cmd = tuple(str(a) for a in argv)
@@ -108,6 +117,26 @@ class BuildRunner:
 
         if supersede:
             self.cancel_workspace_builds(workspace_id, reason="superseded")
+
+        if inv_files:
+            with rec.fs_lock, eng._scheduler.acquire_non_build_access(
+                workspace_id, wait_s=eng.config.default_busy_wait_s
+            ):
+                closure, _ = purge_reverse_import_closure_locked(rec, inv_files, lsp_pool=eng._lsp_pool)
+            if argv is None and closure["affected_modules"]:
+                merged: list[str] = list(norm_targets)
+                seen_targets = set(merged)
+                for mod in closure["affected_modules"]:
+                    try:
+                        val_mod = validate_build_target(mod)
+                    except ValidationError as exc:
+                        raise ApiError(400, "invalid_request", str(exc)) from exc
+                    if val_mod not in seen_targets:
+                        seen_targets.add(val_mod)
+                        merged.append(val_mod)
+                norm_targets = tuple(merged)
+                base_cmd = ["lake", "--old", "build", "--no-ansi"] if old else ["lake", "build", "--no-ansi"]
+                cmd = tuple([*base_cmd, *norm_targets])
 
         build_id = f"b-{uuid.uuid4().hex[:12]}"
         log_path = eng.builds_dir / f"{build_id}.log"

@@ -432,6 +432,27 @@ class WorkClient:
             allow_resync=True,
         )
 
+    def axioms(
+        self,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        auto_sync: bool = False,
+    ) -> dict[str, Any]:
+        norm_mod = resolve_build_target(self.context.project_dir, module)
+        if auto_sync:
+            self.sync()
+        return self._call_with_retry(
+            lambda: self.client.axioms(
+                self.context.workspace_id,
+                norm_mod,
+                declarations,
+                timeout_s=timeout_s,
+            ),
+            allow_resync=False,
+        )
+
     def promote_layer(self, *, name: str | None = None) -> dict[str, Any]:
         return self._call_with_retry(
             lambda: self.client.promote_layer(self.context.workspace_id, name=name),
@@ -544,8 +565,14 @@ class WorkClient:
         poll_interval_s: float = 0.3,
         on_log: Callable[[str], None] | None = None,
         auto_sync: bool = True,
+        invalidate_dependents_of: Sequence[str | Path] | None = None,
     ) -> dict[str, Any]:
         norm_targets = [resolve_build_target(self.context.project_dir, t) for t in targets]
+        norm_inv = (
+            [resolve_project_file(self.context.project_dir, f) for f in invalidate_dependents_of]
+            if invalidate_dependents_of is not None
+            else None
+        )
 
         def _submit() -> dict[str, Any]:
             return self._call_with_retry(
@@ -555,6 +582,7 @@ class WorkClient:
                     old=old,
                     timeout_s=timeout_s,
                     supersede=supersede,
+                    invalidate_dependents_of=norm_inv,
                 ),
                 allow_resync=True,
             )
