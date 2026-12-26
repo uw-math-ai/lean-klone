@@ -730,6 +730,22 @@ class LayerManager:
         t0 = time.monotonic()
 
         with rec.fs_lock, self._engine._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            with rec.meta_lock:
+                if rec.reclaimed:
+                    raise ApiError(
+                        404,
+                        "workspace_not_found",
+                        f"workspace {workspace_id!r} does not exist on this server; sync it first",
+                        retryable=True,
+                    )
+                if rec.dirty:
+                    raise ApiError(
+                        409,
+                        "workspace_dirty",
+                        f"workspace {workspace_id!r} suffered an interrupted sync; run a full sync to repair it",
+                        retryable=True,
+                        details={"workspace_id": workspace_id},
+                    )
             manifest_sha = rec.current_manifest_digest()
             layer_name = name.strip() if name else f"promoted-{workspace_id[:28]}-{manifest_sha[:8]}"
             try:

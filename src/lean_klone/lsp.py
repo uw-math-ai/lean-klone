@@ -29,6 +29,7 @@ _DEPENDENCY_BUILD_MODES = frozenset({"always", "once", "never"})
 WATCHED_FILE_CREATED = 1
 WATCHED_FILE_CHANGED = 2
 WATCHED_FILE_DELETED = 3
+MAX_LSP_STDERR_BYTES = 4 * 1024 * 1024
 
 
 class LspCancelledError(Exception):
@@ -304,6 +305,7 @@ class LeanLspSession:
         self._diagnostics: dict[str, tuple[LspDiagnostic, ...]] = {}
         self._setup_failed_uris: set[str] = set()
         self._fatal_progress_uris: set[str] = set()
+        self._needs_recycle = False
         self._protocol_broken = False
         self._closed = False
         try:
@@ -320,8 +322,25 @@ class LeanLspSession:
     def open_files(self) -> tuple[str, ...]:
         return tuple(self._rel_from_uri(uri) for uri in self._versions.keys())
 
+    @property
+    def needs_recycle(self) -> bool:
+        """True if the session exited or failed to cleanly close an aborted document."""
+        return self._needs_recycle or self._protocol_broken or not self.is_alive()
+
     def is_alive(self) -> bool:
         return not self._closed and self._proc.poll() is None
+
+    def force_kill(self) -> None:
+        """Immediately SIGKILL the LSP process group without closing Python stream handles.
+
+        Safe to call from a watchdog thread while another thread is blocked on stdout:
+        killing the process group delivers EOF to the reader, which then calls `close()`.
+        """
+        if self._closed:
+            return
+        self._needs_recycle = True
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(self._proc.pid, signal.SIGKILL)
 
     def memory_pss_bytes(self) -> int:
         if not self.is_alive():
@@ -404,6 +423,17 @@ class LeanLspSession:
                 detail = f": {tail}" if tail else ""
                 raise RuntimeError(f"Lean LSP server exited unexpectedly (rc={rc}){detail}")
             self._buf.extend(chunk)
+            self._cap_stderr_file()
+
+    def _cap_stderr_file(self) -> None:
+        """Reset `_stderr_file` once it grows past `MAX_LSP_STDERR_BYTES` to bound scratch usage."""
+        try:
+            size = os.fstat(self._stderr_file.fileno()).st_size
+            if size > MAX_LSP_STDERR_BYTES:
+                self._stderr_file.seek(0)
+                self._stderr_file.truncate(0)
+        except Exception:
+            pass
 
     def _stderr_tail(self, limit: int = 1024) -> str:
         try:
@@ -438,8 +468,10 @@ class LeanLspSession:
                     return msg.get("result")
                 self._handle_notification(msg)
         except (TimeoutError, LspCancelledError):
-            with contextlib.suppress(Exception):
+            try:
                 self._send({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": req_id}})
+            except Exception:
+                self._needs_recycle = True
             raise
 
     def _handle_notification(self, msg: Mapping[str, Any]) -> None:
@@ -566,6 +598,20 @@ class LeanLspSession:
             self._setup_failed_uris.discard(uri)
             self._fatal_progress_uris.discard(uri)
 
+    def _close_uri_on_abort(self, uri: str) -> None:
+        """Send `textDocument/didClose` so Lean's watchdog terminates any runaway FileWorker."""
+        try:
+            self._close_uri(uri)
+        except Exception:
+            self._needs_recycle = True
+            self._versions.pop(uri, None)
+            self._uri_last_used.pop(uri, None)
+            self._texts.pop(uri, None)
+            self._from_disk.pop(uri, None)
+            self._diagnostics.pop(uri, None)
+            self._setup_failed_uris.discard(uri)
+            self._fatal_progress_uris.discard(uri)
+
     def close_idle_files(self, max_idle_s: float, *, now: float | None = None) -> list[str]:
         """Close open documents idle for at least `max_idle_s` seconds while keeping `lake serve` warm."""
         if max_idle_s <= 0:
@@ -619,12 +665,17 @@ class LeanLspSession:
     ) -> LspCheckResult:
         """Send open/change for `file_path` and wait for Lean's `textDocument/waitForDiagnostics`.
 
-        When `retry_on_crash=True` and a single file worker crashes or wedges while the parent
-        `lake serve` watchdog stays alive, automatically closes and reopens that URI once.
+        When `retry_on_crash=True` and a single file worker crashes while the parent
+        `lake serve` watchdog stays alive, automatically closes and reopens that URI once
+        within the remaining deadline (never retrying on `TimeoutError`). On cancellation
+        or timeout, sends `textDocument/didClose` so Lean's watchdog terminates the
+        underlying FileWorker process rather than leaving elaboration running at 100% CPU.
         Also reopens a URI whose previous check failed `lake setup-file`/import resolution,
         since `didChange` alone does not re-run `lake setup-file` in Lean 4's LSP watchdog.
         """
         t0 = time.monotonic()
+        deadline = t0 + timeout
+        self._cap_stderr_file()
         _, _, pre_uri = self._resolve_file(file_path)
         if pre_uri in self._setup_failed_uris:
             self._close_uri(pre_uri)
@@ -635,24 +686,39 @@ class LeanLspSession:
             self._request(
                 "textDocument/waitForDiagnostics",
                 {"uri": uri, "version": self._versions[uri]},
-                timeout=timeout,
+                timeout=max(0.0, deadline - time.monotonic()),
                 cancel_check=cancel_check,
             )
         except LspProtocolError:
             raise
-        except (TimeoutError, RuntimeError):
+        except (LspCancelledError, TimeoutError):
+            self._close_uri_on_abort(uri)
+            raise
+        except RuntimeError:
             if self._protocol_broken or not retry_on_crash or self._proc.poll() is not None:
                 raise
-            # Single recovery attempt: close and reopen only the affected file worker.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._close_uri_on_abort(uri)
+                raise TimeoutError("timed out waiting for Lean LSP response")
+            # Single recovery attempt: close and reopen only the affected file worker,
+            # keeping the original deadline rather than doubling the timeout.
             self._close_uri(uri)
             rel, uri = self._sync_file(file_path, content)
-            self._request(
-                "textDocument/waitForDiagnostics",
-                {"uri": uri, "version": self._versions[uri]},
-                timeout=timeout,
-                cancel_check=cancel_check,
-            )
+            try:
+                self._request(
+                    "textDocument/waitForDiagnostics",
+                    {"uri": uri, "version": self._versions[uri]},
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    cancel_check=cancel_check,
+                )
+            except LspProtocolError:
+                raise
+            except (LspCancelledError, TimeoutError):
+                self._close_uri_on_abort(uri)
+                raise
             recovered = True
+        self._cap_stderr_file()
         diags = self._diagnostics.get(uri, ())
         if uri in self._fatal_progress_uris or self._has_setup_file_error(diags):
             self._setup_failed_uris.add(uri)
@@ -710,19 +776,24 @@ class LeanLspSession:
         """Query Lean's `$/lean/plainGoal` at 1-indexed `(line, col)`."""
         if isinstance(line, bool) or isinstance(col, bool) or line < 1 or col < 1:
             raise ValidationError(f"line and col must be >= 1, got ({line}, {col})")
-        deadline = time.monotonic() + max(0.1, timeout)
+        deadline = time.monotonic() + timeout
+        self._cap_stderr_file()
         _, _, uri = self._ensure_open(
             file_path,
             content=content,
-            timeout=max(0.1, deadline - time.monotonic()),
+            timeout=max(0.0, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("timed out waiting for Lean LSP response")
         res = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": col - 1}},
-            timeout=max(0.1, deadline - time.monotonic()),
+            timeout=rem,
             cancel_check=cancel_check,
         )
+        self._cap_stderr_file()
         self._uri_last_used[uri] = time.monotonic()
         return _parse_plain_goal_result(res)
 
@@ -738,28 +809,36 @@ class LeanLspSession:
         """Query `$/lean/plainGoal` at the start and UTF-16 end of 1-indexed `line`."""
         if isinstance(line, bool) or line < 1:
             raise ValidationError(f"line must be >= 1, got {line}")
-        deadline = time.monotonic() + max(0.1, timeout)
+        deadline = time.monotonic() + timeout
+        self._cap_stderr_file()
         _, _, uri = self._ensure_open(
             file_path,
             content=content,
-            timeout=max(0.1, deadline - time.monotonic()),
+            timeout=max(0.0, deadline - time.monotonic()),
             cancel_check=cancel_check,
         )
         lines = self._texts.get(uri, "").splitlines()
         line_text = lines[line - 1] if 1 <= line <= len(lines) else ""
         end_char = len(line_text.encode("utf-16-le")) // 2
+        rem_before = deadline - time.monotonic()
+        if rem_before <= 0:
+            raise TimeoutError("timed out waiting for Lean LSP response")
         res_before = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": 0}},
-            timeout=max(0.1, deadline - time.monotonic()),
+            timeout=rem_before,
             cancel_check=cancel_check,
         )
+        rem_after = deadline - time.monotonic()
+        if rem_after <= 0:
+            raise TimeoutError("timed out waiting for Lean LSP response")
         res_after = self._request(
             "$/lean/plainGoal",
             {"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": end_char}},
-            timeout=max(0.1, deadline - time.monotonic()),
+            timeout=rem_after,
             cancel_check=cancel_check,
         )
+        self._cap_stderr_file()
         self._uri_last_used[uri] = time.monotonic()
         return {
             "before": _parse_plain_goal_result(res_before),

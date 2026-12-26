@@ -6,13 +6,10 @@ See `ARCHITECTURE.md` §2, §3, and `Note [Typed Trust Boundary]`, `Note [Lexica
 
 from __future__ import annotations
 
-import base64
 import concurrent.futures
 import contextlib
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -21,11 +18,19 @@ import shutil
 import signal
 import subprocess
 import threading
-import time
 import tomllib
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
 import uuid
 
+from .blobs import (
+    ApiError,
+    BlobStore,
+    TraceRecorder,
+    classify_error_blame,
+    sha256_bytes,
+    sha256_file,
+    utc_now,
+)
 from .packs import (
     module_to_local_lean_path,
     project_source_roots,
@@ -49,67 +54,6 @@ IMMUTABLE_METADATA_FILES = frozenset({"lean-toolchain"})
 OVERLAY_ALLOWED_METADATA_FILES = frozenset({"lakefile.toml", "lakefile.lean", "lake-manifest.json"})
 
 _LEAN_MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*$")
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def classify_error_blame(status: int, code: str) -> str:
-    """Assign Racket-style boundary blame for structured API errors."""
-    if code == "capacity_advisory":
-        return "capacity_advisory"
-    if code in ("unknown_layer", "unknown_toolchain", "untrusted_layer_for_materialize", "non_hermetic_path_dependency"):
-        return "layer_contract"
-    if status in (400, 403, 409) and code not in ("workspace_busy",):
-        return "client_contract"
-    return "host_fault"
-
-
-class ApiError(Exception):
-    """Structured HTTP API error with explicit retryability and boundary blame."""
-
-    def __init__(
-        self,
-        status: int,
-        code: str,
-        message: str,
-        *,
-        retryable: bool = False,
-        details: Mapping[str, Any] | None = None,
-        blame: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
-        self.retryable = retryable
-        self.details = dict(details or {})
-        self.blame = blame or classify_error_blame(status, code)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": False,
-            "error": {
-                "code": self.code,
-                "blame": self.blame,
-                "retryable": self.retryable,
-                "message": self.message,
-                "details": self.details,
-            },
-        }
 
 
 def detect_layer_artifact_mode(layer_path: Path, *, max_sample: int = 200) -> ArtifactMode:
@@ -378,111 +322,6 @@ class LazyLayerSpec:
             "lazy": True,
             "archive_path": str(self.archive_path),
         }
-
-
-class BlobStore:
-    """Content-addressed on-disk blob store for bounded chunked syncs (`POST /v1/blobs`)."""
-
-    def __init__(self, root_dir: Path) -> None:
-        self.root_dir = root_dir
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-
-    def path_for(self, sha256_hex: str) -> Path:
-        return self.root_dir / sha256_hex[:2] / sha256_hex
-
-    def has_blob(self, sha256_hex: str) -> bool:
-        return self.path_for(sha256_hex).is_file()
-
-    def read_blob(self, sha256_hex: str) -> bytes | None:
-        p = self.path_for(sha256_hex)
-        if not p.is_file():
-            return None
-        try:
-            return p.read_bytes()
-        except OSError:
-            return None
-
-    def store_base64_blobs(
-        self,
-        blobs: Mapping[str, str],
-        *,
-        on_blob: Callable[[str, bytes], None] | None = None,
-    ) -> tuple[int, int]:
-        """Validate digests and atomically stage base64 blobs; returns `(stored_count, total_bytes)`."""
-        if not isinstance(blobs, Mapping):
-            raise ApiError(400, "invalid_request", "blobs must be a JSON object mapping sha256 -> base64")
-        stored = 0
-        total_bytes = 0
-        for sha, b64_payload in blobs.items():
-            key = str(sha).lower()
-            if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
-                raise ApiError(400, "invalid_request", f"invalid blob sha256: {sha!r}")
-            try:
-                raw = base64.b64decode(str(b64_payload).encode("ascii"), validate=True)
-            except Exception as exc:
-                raise ApiError(400, "invalid_request", f"invalid base64 blob for {sha!r}") from exc
-            if sha256_bytes(raw) != key:
-                raise ApiError(400, "invalid_request", f"blob content digest mismatch for {sha!r}")
-            dst = self.path_for(key)
-            if not dst.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.parent / f".tmp-{uuid.uuid4().hex[:8]}"
-                try:
-                    tmp.write_bytes(raw)
-                    os.replace(tmp, dst)
-                finally:
-                    tmp.unlink(missing_ok=True)
-            if on_blob is not None:
-                on_blob(key, raw)
-            stored += 1
-            total_bytes += len(raw)
-        return stored, total_bytes
-
-
-class TraceRecorder:
-    """Thread-safe JSONL request/build trace and content-addressed blob recorder."""
-
-    def __init__(self, trace_jsonl: Path | None, blob_dir: Path | None, started_mono: float) -> None:
-        self._trace_path = trace_jsonl
-        self._blob_dir = blob_dir
-        self._started_mono = started_mono
-        self._lock = threading.Lock()
-        if self._trace_path is not None:
-            self._trace_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._blob_dir is not None:
-            self._blob_dir.mkdir(parents=True, exist_ok=True)
-
-    @property
-    def enabled(self) -> bool:
-        return self._trace_path is not None
-
-    def save_blob(self, sha256_hex: str, raw: bytes) -> None:
-        if self._blob_dir is None:
-            return
-        bucket = self._blob_dir / sha256_hex[:2]
-        dst = bucket / sha256_hex
-        if dst.is_file():
-            return
-        bucket.mkdir(parents=True, exist_ok=True)
-        tmp = bucket / f".tmp-{uuid.uuid4().hex[:8]}"
-        try:
-            tmp.write_bytes(raw)
-            tmp.replace(dst)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-    def record(self, event: Mapping[str, Any]) -> None:
-        if self._trace_path is None:
-            return
-        row = {
-            "t_s": round(time.monotonic() - self._started_mono, 4),
-            "ts_utc": utc_now(),
-            **event,
-        }
-        line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-        with self._lock:
-            with self._trace_path.open("a", encoding="utf-8") as stream:
-                stream.write(line)
 
 
 def module_olean_relpath(module_name: str) -> Path:

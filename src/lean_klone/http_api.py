@@ -544,13 +544,26 @@ def write_ready_metadata(config: ServerConfig, engine: CompileServerEngine) -> P
         tmp.unlink(missing_ok=True)
 
 
-def _pointer_matches_owner(pointer_file: Path, *, job_id: str, socket_path: str) -> bool:
-    """Return True if `pointer_file` currently points to `(job_id, socket_path)`."""
+def _pointer_matches_owner(
+    pointer_file: Path,
+    *,
+    job_id: str,
+    socket_path: str,
+    instance_id: str | None = None,
+) -> bool:
+    """Return True if `pointer_file` currently points to this server instance."""
     try:
         data = json.loads(pointer_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return isinstance(data, dict) and data.get("job_id") == job_id and data.get("socket_path") == socket_path
+    if not isinstance(data, dict):
+        return False
+    if data.get("job_id") != job_id or data.get("socket_path") != socket_path:
+        return False
+    file_instance_id = data.get("instance_id")
+    if instance_id is not None and file_instance_id is not None:
+        return file_instance_id == instance_id
+    return True
 
 
 def write_pointer_metadata(
@@ -563,18 +576,25 @@ def write_pointer_metadata(
     """Atomically write a zero-secret `0600` active-server pointer file.
 
     When `only_if_owner=True` (used on drain/shutdown), the file is updated only if its
-    current `job_id` and `socket_path` match this server so an exiting server never
-    clobbers a newer replacement server's pointer.
+    current `(job_id, socket_path, instance_id)` match this server so an exiting server
+    (including a requeued Slurm job sharing `SLURM_JOB_ID`) never clobbers a newer
+    replacement server's pointer.
     """
     if config.pointer_file is None:
         return None
     sock_str = str(config.socket_path)
-    if only_if_owner and not _pointer_matches_owner(config.pointer_file, job_id=config.job_id, socket_path=sock_str):
+    if only_if_owner and not _pointer_matches_owner(
+        config.pointer_file,
+        job_id=config.job_id,
+        socket_path=sock_str,
+        instance_id=engine.instance_id,
+    ):
         return None
     payload = {
         "schema": 1,
         "state": state,
         "job_id": config.job_id,
+        "instance_id": engine.instance_id,
         "host": engine.health().host,
         "socket_path": sock_str,
         "started_utc": engine.started_utc,
@@ -582,13 +602,14 @@ def write_pointer_metadata(
         "layers": engine.layers(),
         "toolchains": engine.registered_toolchains(),
     }
-    tmp = config.work_root / f".pointer-{uuid.uuid4().hex[:8]}.json"
+    config.pointer_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = config.pointer_file.parent / f".pointer-{uuid.uuid4().hex[:8]}.json"
     try:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
-        published = atomic_publish_file(tmp, config.pointer_file)
-        os.chmod(published, 0o600)
-        return published
+        os.replace(tmp, config.pointer_file)
+        os.chmod(config.pointer_file, 0o600)
+        return config.pointer_file
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -608,6 +629,7 @@ class CompileHttpServer:
     ) -> None:
         self.config = config
         self._httpd: _ThreadingUnixHTTPServer | None = None
+        self._serving = False
         self._user_on_shutdown = on_shutdown
         self._pointer_lock = threading.Lock()
         self._pointer_stopped = False
@@ -648,34 +670,78 @@ class CompileHttpServer:
 
     def _request_http_shutdown(self) -> None:
         httpd = self._httpd
-        if httpd is not None:
+        if httpd is not None and self._serving:
             threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     def serve_forever(self) -> None:
         assert self._httpd is not None
         prev_term = None
         prev_int = None
+        wake_r: int | None = None
+        wake_w: int | None = None
+        stop_sig_watcher: threading.Event | None = None
+        sig_thread: threading.Thread | None = None
         if threading.current_thread() is threading.main_thread():
-            prev_term = signal.signal(signal.SIGTERM, lambda *_: self.engine.shutdown())
-            prev_int = signal.signal(signal.SIGINT, lambda *_: self.engine.shutdown())
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_w, False)
+            stop_sig_watcher = threading.Event()
+
+            def _signal_watcher() -> None:
+                assert wake_r is not None and stop_sig_watcher is not None
+                try:
+                    while not stop_sig_watcher.is_set():
+                        ready, _, _ = select.select([wake_r], [], [], 0.2)
+                        if ready:
+                            with contextlib.suppress(OSError):
+                                os.read(wake_r, 64)
+                            if not stop_sig_watcher.is_set():
+                                self._request_http_shutdown()
+                            return
+                except OSError:
+                    return
+
+            sig_thread = threading.Thread(target=_signal_watcher, name="lk-signal-shutdown", daemon=True)
+            sig_thread.start()
+
+            def _on_signal(_signum: int, _frame: Any) -> None:
+                if wake_w is not None:
+                    with contextlib.suppress(OSError):
+                        os.write(wake_w, b"\x01")
+
+            prev_term = signal.signal(signal.SIGTERM, _on_signal)
+            prev_int = signal.signal(signal.SIGINT, _on_signal)
+        self._serving = True
         try:
             self._httpd.serve_forever(poll_interval=0.2)
         finally:
+            self._serving = False
             if prev_term is not None:
                 signal.signal(signal.SIGTERM, prev_term)
             if prev_int is not None:
                 signal.signal(signal.SIGINT, prev_int)
+            if stop_sig_watcher is not None and wake_r is not None and wake_w is not None:
+                stop_sig_watcher.set()
+                with contextlib.suppress(OSError):
+                    os.write(wake_w, b"\x01")
+                if sig_thread is not None:
+                    sig_thread.join(timeout=2.0)
+                with contextlib.suppress(OSError):
+                    os.close(wake_r)
+                with contextlib.suppress(OSError):
+                    os.close(wake_w)
             self.close()
 
     def close(self) -> None:
         self._mark_pointer_stopped()
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            if self._serving:
+                with contextlib.suppress(Exception):
+                    httpd.shutdown()
+            with contextlib.suppress(Exception):
+                httpd.server_close()
         self.engine.shutdown()
-        if self._httpd is not None:
-            with contextlib.suppress(Exception):
-                self._httpd.shutdown()
-            with contextlib.suppress(Exception):
-                self._httpd.server_close()
-            self._httpd = None
         self.config.socket_path.unlink(missing_ok=True)
         if self.config.ready_file is not None:
             self.config.ready_file.unlink(missing_ok=True)
