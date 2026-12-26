@@ -57,6 +57,15 @@ def _require_fields(body: Mapping[str, Any], *keys: str) -> None:
             raise ApiError(400, "invalid_request", f"missing required field {req_key!r}")
 
 
+def _parse_int_arg(value: Any, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ApiError(400, "invalid_request", f"{field_name} must be an integer, got boolean")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(400, "invalid_request", f"invalid integer for {field_name}: {value!r}") from exc
+
+
 def _attach_trace_mapping(
     engine: CompileServerEngine,
     meta: dict[str, Any],
@@ -74,22 +83,41 @@ def _attach_trace_mapping(
 
 
 def _goal_payload(
-    file_name: str, line: int, col: int, goals: list[str], started_mono: float, *, layer: LayerSpec | None = None
+    file_name: str,
+    line: int,
+    col: int | None,
+    goals: list[str] | Mapping[str, list[str]],
+    started_mono: float,
+    *,
+    layer: LayerSpec | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"ok": True}
     if layer is not None:
         payload["base_layer"] = layer.name
         payload["toolchain"] = layer.toolchain
-    payload.update(
-        {
-            "file": file_name,
-            "line": line,
-            "col": col,
-            "goals": goals,
-            "goal_count": len(goals),
-            "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
-        }
-    )
+    if col is None:
+        assert isinstance(goals, Mapping)
+        payload.update(
+            {
+                "file": file_name,
+                "line": line,
+                "goals_before": goals["before"],
+                "goals_after": goals["after"],
+                "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            }
+        )
+    else:
+        assert isinstance(goals, list)
+        payload.update(
+            {
+                "file": file_name,
+                "line": line,
+                "col": col,
+                "goals": goals,
+                "goal_count": len(goals),
+                "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 2),
+            }
+        )
     return payload
 
 
@@ -203,19 +231,23 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
             timeout_s=float(body.get("timeout_s", 120.0)), busy_wait_s=body.get("busy_wait_s"),
             cancel_check=ctx.cancel_check,
         )
-        ctx.trace_meta.update({"toolchain": layer.toolchain, "recovered": res.recovered})
+        ctx.trace_meta.update({"toolchain": layer.toolchain, "recovered": res.recovered, "cache_hit": res.cache_hit})
         payload = summarize_check_results([res], elapsed_s=time.monotonic() - t_check)
-        payload.update({"base_layer": layer.name, "toolchain": layer.toolchain, "file": res.file})
+        payload.update({"base_layer": layer.name, "toolchain": layer.toolchain, "file": res.file, "cache_hit": res.cache_hit})
         return 200, payload
 
     def _handle_ephemeral_goal(self, ctx: _RequestContext) -> tuple[int, Mapping[str, Any]]:
         body = self._read_json_body()
-        _require_fields(body, "base_layer", "content", "line", "col")
+        _require_fields(body, "base_layer", "content", "line")
         req_layer = str(body["base_layer"])
         req_tc = str(body["toolchain"]) if body.get("toolchain") is not None else None
         req_file = str(body.get("file") or "Scratch.lean")
-        req_line, req_col = int(body["line"]), int(body["col"])
-        ctx.trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line, "col": req_col}
+        req_line = _parse_int_arg(body["line"], "line")
+        raw_col = body.get("col")
+        req_col = _parse_int_arg(raw_col, "col") if raw_col is not None else None
+        ctx.trace_meta = {"base_layer": req_layer, "file": req_file, "line": req_line}
+        if req_col is not None:
+            ctx.trace_meta["col"] = req_col
         t_goal = time.monotonic()
         layer, goals = ctx.engine.query_goal_ephemeral(
             req_layer, str(body["content"]), req_line, req_col, toolchain=req_tc, file_name=req_file,
@@ -345,9 +377,14 @@ class _CompileRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_workspace_goal(
         self, ctx: _RequestContext, ws_id: str, body: dict[str, Any]
     ) -> tuple[int, Mapping[str, Any]]:
-        _require_fields(body, "file", "line", "col")
-        req_file, req_line, req_col = str(body["file"]), int(body["line"]), int(body["col"])
-        ctx.trace_meta = {"file": req_file, "line": req_line, "col": req_col}
+        _require_fields(body, "file", "line")
+        req_file = str(body["file"])
+        req_line = _parse_int_arg(body["line"], "line")
+        raw_col = body.get("col")
+        req_col = _parse_int_arg(raw_col, "col") if raw_col is not None else None
+        ctx.trace_meta = {"file": req_file, "line": req_line}
+        if req_col is not None:
+            ctx.trace_meta["col"] = req_col
         t_goal = time.monotonic()
         goals = ctx.engine.query_goal(
             ws_id, req_file, req_line, req_col,

@@ -149,6 +149,7 @@ class LayerManager:
                     f"layer {spec.name!r} requires unregistered toolchain {spec.toolchain!r}"
                 )
             self._layers[(spec.toolchain, spec.name)] = spec
+        self._engine.invalidate_ephemeral_cache_for_layer((spec.toolchain, spec.name))
         return spec
 
     def get_layer_optional(self, key: tuple[str, str]) -> LayerSpec | None:
@@ -247,6 +248,7 @@ class LayerManager:
                                 shutil.rmtree(shared_parent, ignore_errors=True)
                         else:
                             shutil.rmtree(shared_parent, ignore_errors=True)
+                    self._engine.invalidate_ephemeral_cache_for_layer(victim)
                     evicted.append(victim)
                 else:
                     skipped.add(victim)

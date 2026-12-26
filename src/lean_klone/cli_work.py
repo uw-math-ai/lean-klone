@@ -11,7 +11,7 @@ from typing import Any
 
 from .client import ClientApiError, CompileServerClient
 from .validation import ValidationError
-from .work_client import WorkClient, parse_line_col, resolve_connection_args
+from .work_client import WorkClient, parse_line_col, parse_line_or_line_col, resolve_connection_args
 
 
 def _print_json(data: Any) -> None:
@@ -138,15 +138,15 @@ def _cmd_work_goal(args: argparse.Namespace) -> int:
             raise ValidationError("--stdin requires --base-layer (or --layer)")
         if args.stdin:
             if args.pos is None:
-                line, col = parse_line_col(args.file, args.col)
+                line, opt_col = parse_line_or_line_col(args.file, args.col)
             else:
-                line, col = parse_line_col(args.file, int(args.pos))
+                line, opt_col = parse_line_col(args.file, int(args.pos))
             content = sys.stdin.read()
             file_name = args.file_name
         else:
             if args.pos is None:
-                raise ValidationError("work goal requires FILE LINE:COL (or --stdin LINE:COL)")
-            line, col = parse_line_col(args.pos, args.col)
+                raise ValidationError("work goal requires FILE LINE[:COL] (or --stdin LINE[:COL])")
+            line, opt_col = parse_line_or_line_col(args.pos, args.col)
             src_path = Path(args.file)
             if not src_path.is_file():
                 raise ValidationError(f"file does not exist: {src_path}")
@@ -156,19 +156,27 @@ def _cmd_work_goal(args: argparse.Namespace) -> int:
             ephemeral_layer,
             content,
             line,
-            col,
+            opt_col,
             toolchain=args.toolchain,
             file_name=file_name,
             timeout_s=args.timeout,
         )
     else:
         if args.pos is None:
-            raise ValidationError("work goal requires FILE LINE:COL (or FILE LINE COL)")
+            raise ValidationError("work goal requires FILE LINE[:COL] (or FILE LINE COL)")
         wc = _make_work_client(args)
-        line, col = parse_line_col(args.pos, args.col)
-        res = wc.goal(args.file, line, col, timeout_s=args.timeout, auto_sync=not args.no_sync)
+        line, opt_col = parse_line_or_line_col(args.pos, args.col)
+        res = wc.goal(args.file, line, opt_col, timeout_s=args.timeout, auto_sync=not args.no_sync)
     if args.json:
         _print_json(res)
+        return 0
+    if "goals_before" in res or "goals_after" in res:
+        before = res.get("goals_before") or ()
+        after = res.get("goals_after") or ()
+        print("-- before --")
+        print("\n\n".join(str(g) for g in before) if before else "no goals")
+        print("-- after --")
+        print("\n\n".join(str(g) for g in after) if after else "no goals")
         return 0
     goals = res.get("goals") or ()
     if not goals:
@@ -364,10 +372,10 @@ def register_work_subcommands(sub: Any) -> None:
     p_wchk.add_argument("--timeout", type=float, default=120.0)
     p_wchk.set_defaults(func=_cmd_work_check)
 
-    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE:COL (or --base-layer --stdin LINE:COL).")
+    p_wgoal = work_sub.add_parser("goal", help="Auto-sync and query tactic goal at 1-indexed FILE LINE[:COL] (or --base-layer --stdin LINE[:COL]).")
     _add_work_args(p_wgoal)
-    p_wgoal.add_argument("file", help="Target `.lean` file (or LINE:COL / LINE when --stdin is set).")
-    p_wgoal.add_argument("pos", nargs="?", help="1-indexed LINE:COL or LINE (or COL when --stdin LINE COL is used).")
+    p_wgoal.add_argument("file", help="Target `.lean` file (or LINE[:COL] when --stdin is set).")
+    p_wgoal.add_argument("pos", nargs="?", help="1-indexed LINE:COL or LINE (omitting :COL returns goals before and after the line).")
     p_wgoal.add_argument("col", nargs="?", type=int, help="Optional 1-indexed column when POS is LINE.")
     p_wgoal.add_argument("--base-layer", help="Stateless single-file goal query against a warm registered base layer (no workspace sync).")
     p_wgoal.add_argument("--stdin", action="store_true", help="Read Lean file content from stdin (requires --base-layer).")

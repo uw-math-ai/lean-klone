@@ -13,6 +13,7 @@ from .client import (
     derive_workspace_id,
     find_project_root,
     parse_line_col,
+    parse_line_or_line_col,
     read_toolchain_tag,
     resolve_build_target,
     resolve_connection_args,
@@ -44,6 +45,7 @@ from .lsp import (
     LspCancelledError,
     LspCheckResult,
     LspDiagnostic,
+    LspProtocolError,
     summarize_check_results,
 )
 from .packs import (
@@ -148,6 +150,7 @@ __all__ = [
     "LspCancelledError",
     "LspCheckResult",
     "LspDiagnostic",
+    "LspProtocolError",
     "MaterializeMode",
     "NodeLocalTree",
     "PackNormalizeResult",
