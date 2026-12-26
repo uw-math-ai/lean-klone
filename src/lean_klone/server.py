@@ -143,10 +143,11 @@ class ServerConfig:
     min_ensure_scratch_free_bytes: int = 0
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
-    max_promoted_layers: int | None = None
     sweep_dead_servers: bool = False
     blob_ttl_s: float = 0.0
     max_blob_store_bytes: int = 0
+    max_promoted_layers: int | None = None
+    promoted_layers_export_dir: Path | None = None
 
     def __post_init__(self) -> None:
         validate_layer_config(self.layers, self.lazy_layers, self.toolchains)
@@ -162,6 +163,10 @@ class ServerConfig:
             val = getattr(self, opt_name)
             if val is not None:
                 validate_positive_int(val, opt_name)
+        if self.blob_ttl_s < 0:
+            raise ValidationError("blob_ttl_s must be non-negative")
+        if self.max_blob_store_bytes < 0:
+            raise ValidationError("max_blob_store_bytes must be non-negative")
         if self.lsp_dependency_build_mode is not None and (
             not isinstance(self.lsp_dependency_build_mode, str)
             or self.lsp_dependency_build_mode not in ("always", "once", "never")
@@ -170,10 +175,6 @@ class ServerConfig:
                 f"lsp_dependency_build_mode must be one of ['always', 'never', 'once'], got {self.lsp_dependency_build_mode!r}"
             )
         validate_non_negative_int(self.ephemeral_cache_size, "ephemeral_cache_size")
-        if self.blob_ttl_s < 0:
-            raise ValidationError("blob_ttl_s must be non-negative")
-        if self.max_blob_store_bytes < 0:
-            raise ValidationError("max_blob_store_bytes must be non-negative")
         if not (1 <= self.memory_soft_limit_pct <= 99):
             raise ValidationError("memory_soft_limit_pct must be between 1 and 99")
         if not (1 <= self.max_lsp_session_mem_pct <= 99):
@@ -271,9 +272,9 @@ class CompileServerEngine:
             self._worker_oom_kills_total = 0
 
             self._guard = threading.RLock()
+            self._ws_create_cond = threading.Condition(self._guard)
             self._ws_pending_lock = threading.Lock()
             self._ws_pending_checks: dict[str, int] = {}
-            self._ws_create_cond = threading.Condition(self._guard)
             self._workspaces: dict[str, WorkspaceCustodian] = {}
             self._creating_workspaces: set[str] = set()
             self._deleting_workspaces: set[str] = set()
@@ -409,9 +410,25 @@ class CompileServerEngine:
         )
 
     def promote_workspace_layer(
-        self, workspace_id: str, *, name: str | None = None, busy_wait_s: float | None = None
+        self,
+        workspace_id: str,
+        *,
+        name: str | None = None,
+        busy_wait_s: float | None = None,
+        export: bool = False,
     ) -> dict[str, Any]:
-        return self._layer_manager.promote_workspace_layer(workspace_id, name=name, busy_wait_s=busy_wait_s)
+        return self._layer_manager.promote_workspace_layer(
+            workspace_id, name=name, busy_wait_s=busy_wait_s, export=export
+        )
+
+    def export_promoted_layer(
+        self,
+        layer_name: str,
+        *,
+        toolchain: str | None = None,
+        export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        return self._layer_manager.export_promoted_layer(layer_name, toolchain=toolchain, export_dir=export_dir)
 
     def delete_layer(self, name: str, *, toolchain: str | None = None) -> dict[str, Any]:
         return self._layer_manager.delete_layer(name, toolchain=toolchain)
@@ -767,7 +784,7 @@ class CompileServerEngine:
                 rec, "goal", rel, lambda: sess.goal(rel, line, col, timeout=rem_call, cancel_check=cancel_check)
             )
 
-    # -- Build queue, cancellation, and worker loop (delegated to BuildRunner) --
+    # -- Build queue, cancellation, and worker loop --
 
     def _cancel_workspace_builds(self, workspace_id: str, *, reason: str) -> list[str]:
         return self._build_runner.cancel_workspace_builds(workspace_id, reason=reason)
@@ -983,9 +1000,9 @@ class CompileServerEngine:
                     with contextlib.suppress(ApiError):
                         self.delete_workspace(ws_id)
 
-        self._layer_manager.evict_promoted_layers_if_needed()
         self._metrics.emit_if_due(now, self.health)
         self._prune_blob_store_if_needed(now_mono=now, force=force_blob_prune)
+        self._layer_manager.evict_promoted_layers_if_needed()
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()

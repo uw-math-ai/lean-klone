@@ -453,9 +453,9 @@ class WorkClient:
             allow_resync=False,
         )
 
-    def promote_layer(self, *, name: str | None = None) -> dict[str, Any]:
+    def promote_layer(self, *, name: str | None = None, export: bool = False) -> dict[str, Any]:
         return self._call_with_retry(
-            lambda: self.client.promote_layer(self.context.workspace_id, name=name),
+            lambda: self.client.promote_layer(self.context.workspace_id, name=name, export=export),
             allow_resync=False,
         )
 

@@ -269,7 +269,7 @@ class UntrustedDerivedLayer(LayerSpec):
 
 @dataclass(frozen=True)
 class LazyLayerSpec:
-    """Registered lazy base layer backed by an archive that unpacks onto scratch on first demand."""
+    """Registered lazy layer backed by an archive that unpacks onto scratch on first demand."""
 
     name: str
     toolchain: str
@@ -279,10 +279,18 @@ class LazyLayerSpec:
     packages: Mapping[str, str] = field(default_factory=dict)
     allow_metadata_overlay: bool = False
     lake_config_file: Path | None = None
+    layer_kind: Literal["trusted_base", "untrusted_derived"] = "trusted_base"
+    parent_layer: tuple[str, str] | None = None
+    source_workspace: str | None = None
+    artifact_mode: ArtifactMode | None = None
 
     def __post_init__(self) -> None:
         validate_identifier(self.name, "layer.name")
         validate_version_tag(self.toolchain)
+        if self.layer_kind not in ("trusted_base", "untrusted_derived"):
+            raise ValidationError(f"invalid lazy layer_kind: {self.layer_kind!r}")
+        if self.layer_kind == "untrusted_derived" and self.lake_config_file is not None:
+            raise ValidationError("untrusted_derived lazy layer cannot carry lake_config_file")
         archive = Path(self.archive_path)
         if not archive.is_file():
             raise ValidationError(f"lazy layer archive does not exist: {archive}")
@@ -290,6 +298,12 @@ class LazyLayerSpec:
         if self.unpack_dir is not None:
             object.__setattr__(self, "unpack_dir", Path(self.unpack_dir))
         object.__setattr__(self, "packages", dict(self.packages))
+        if self.parent_layer is not None:
+            if len(self.parent_layer) != 2:
+                raise ValidationError(f"parent_layer must be (toolchain, name), got {self.parent_layer!r}")
+            parent_tc = validate_version_tag(self.parent_layer[0])
+            parent_name = validate_identifier(self.parent_layer[1], "parent_layer.name")
+            object.__setattr__(self, "parent_layer", (parent_tc, parent_name))
 
     def to_dict(
         self,
@@ -305,19 +319,20 @@ class LazyLayerSpec:
             out["archive_path"] = str(self.archive_path)
             return out
         eff_dir = unpack_dir if unpack_dir is not None else self.unpack_dir
+        is_trusted = self.layer_kind == "trusted_base"
         return {
             "name": self.name,
             "toolchain": self.toolchain,
             "path": str(eff_dir) if eff_dir is not None else None,
             "sha256": self.sha256,
             "packages": dict(self.packages),
-            "allow_metadata_overlay": self.allow_metadata_overlay,
-            "trusted_for_materialize": True,
-            "layer_kind": "trusted_base",
-            "artifact_mode": None,
-            "lake_config_file": str(self.lake_config_file) if self.lake_config_file is not None else None,
-            "parent_layer": None,
-            "source_workspace": None,
+            "allow_metadata_overlay": True if not is_trusted else self.allow_metadata_overlay,
+            "trusted_for_materialize": is_trusted,
+            "layer_kind": self.layer_kind,
+            "artifact_mode": self.artifact_mode,
+            "lake_config_file": str(self.lake_config_file) if (is_trusted and self.lake_config_file is not None) else None,
+            "parent_layer": list(self.parent_layer) if self.parent_layer is not None else None,
+            "source_workspace": self.source_workspace,
             "mounted": mounted,
             "lazy": True,
             "archive_path": str(self.archive_path),

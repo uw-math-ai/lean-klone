@@ -4217,5 +4217,289 @@ while True:
                 t.join(timeout=5.0)
 
 
+    def test_promoted_layer_export_sanitizes_and_reloads_lazily_on_fresh_server(self) -> None:
+        import shutil
+        from lean_klone.hashing import file_sha256
+        from lean_klone.packs.verify import _scan_tar
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tc_dir, base_dir = _make_fake_layer(root, name="uwc-base", toolchain="v4.36.0")
+            fake_inbox = _make_fake_inbox(root)
+            fake_lsp = root / "fake_lsp.py"
+            fake_lsp.write_text(FAKE_SERVER_LSP, encoding="utf-8")
+            export_dir = root / "gpfs-promoted-exports"
+
+            # Verify CLI parser accepts --promoted-layers-export-dir, work promote-layer --export,
+            # and work export-layer.
+            parser = build_parser()
+            srun_args = parser.parse_args(
+                [
+                    "server",
+                    "run",
+                    "--work-root",
+                    str(root / "srv1"),
+                    "--socket",
+                    str(root / "srv1" / "api.sock"),
+                    "--toolchain",
+                    f"v4.36.0={tc_dir}",
+                    "--layer",
+                    f"uwc-base:v4.36.0={base_dir}",
+                    "--promoted-layers-export-dir",
+                    str(export_dir),
+                ]
+            )
+            self.assertEqual(srun_args.promoted_layers_export_dir, export_dir)
+            prom_args = parser.parse_args(
+                ["work", "promote-layer", "--socket", str(root / "s.sock"), "--workspace", "ws1", "--name", "warm-v2", "--export"]
+            )
+            self.assertTrue(prom_args.export)
+            exp_args = parser.parse_args(
+                ["work", "export-layer", "--socket", str(root / "s.sock"), "warm-v2", "--toolchain", "v4.36.0"]
+            )
+            self.assertEqual(exp_args.layer_name, "warm-v2")
+
+            # Prepare a thin project checkout compatible with uwc-base.
+            co = root / "project"
+            (co / "UWCommons").mkdir(parents=True)
+            for meta in ("lean-toolchain", "lakefile.toml", "lake-manifest.json"):
+                (co / meta).write_text((base_dir / meta).read_text(encoding="utf-8"), encoding="utf-8")
+            (co / "UWCommons" / "Promoted.lean").write_text("module\ntheorem p : True := trivial\n", encoding="utf-8")
+
+            # 1. Server WITHOUT promoted_layers_export_dir refuses export with 400 invalid_request.
+            work_no_exp = root / "srv-no-export"
+            sock_no_exp = work_no_exp / "api.sock"
+            srv_no_exp = CompileHttpServer(
+                ServerConfig(
+                    work_root=work_no_exp,
+                    socket_path=sock_no_exp,
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=base_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    isolated=True,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp-noexp.jsonl")),
+                    cpus=(0, 1),
+                )
+            )
+            t_no_exp = threading.Thread(target=srv_no_exp.serve_forever, daemon=True)
+            t_no_exp.start()
+            try:
+                cli0 = CompileServerClient(socket_path=sock_no_exp)
+                self.assertTrue(cli0.sync("ws0", co, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+                with self.assertRaises(ClientApiError) as no_exp_prom:
+                    cli0.promote_layer("ws0", name="p0", export=True)
+                self.assertEqual(no_exp_prom.exception.status, 400)
+                self.assertEqual(no_exp_prom.exception.code, "invalid_request")
+
+                cli0.promote_layer("ws0", name="p0")
+                with self.assertRaises(ClientApiError) as no_exp_err:
+                    cli0.export_layer("p0")
+                self.assertEqual(no_exp_err.exception.status, 400)
+                self.assertEqual(no_exp_err.exception.code, "invalid_request")
+            finally:
+                srv_no_exp.close()
+                t_no_exp.join(timeout=5.0)
+
+            # 2. Server 1 with promoted_layers_export_dir promotes & exports poisoned layer.
+            work1 = root / "srv1"
+            sock1 = work1 / "api.sock"
+            srv1 = CompileHttpServer(
+                ServerConfig(
+                    work_root=work1,
+                    socket_path=sock1,
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=base_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    isolated=True,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp1.jsonl")),
+                    promoted_layers_export_dir=export_dir,
+                    cpus=(0, 1),
+                )
+            )
+            t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+            t1.start()
+            try:
+                cli1 = CompileServerClient(socket_path=sock1)
+
+                # Exporting a non-promoted base layer is rejected with 400 invalid_request.
+                with self.assertRaises(ClientApiError) as base_exp_err:
+                    cli1.export_layer("uwc-base")
+                self.assertEqual(base_exp_err.exception.status, 400)
+                self.assertEqual(base_exp_err.exception.code, "invalid_request")
+
+                self.assertTrue(cli1.sync("ws1", co, toolchain="v4.36.0", base_layer="uwc-base")["applied"])
+
+                # Populate workspace .lake/build with a real artifact, poisoned traces, setup.json,
+                # and untrusted symlinks (simulating INBOX_RW_LAKE=1 untrusted agent writes).
+                ws1_build = work1 / "workspaces" / "ws1" / ".lake" / "build"
+                ws1_lib = ws1_build / "lib" / "lean" / "UWCommons"
+                ws1_ir = ws1_build / "ir" / "UWCommons"
+                ws1_lib.mkdir(parents=True, exist_ok=True)
+                ws1_ir.mkdir(parents=True, exist_ok=True)
+                (ws1_lib / "Promoted.olean").write_bytes(b"PROMOTED-OLEAN-V2")
+                (ws1_lib / "Promoted.olean.trace").write_text(
+                    json.dumps(
+                        {
+                            "depHash": "1234",
+                            "outputs": [f"{work1 / 'workspaces' / 'ws1'}/.lake/build/lib/lean/UWCommons/Promoted.olean"],
+                            "log": [{"message": "/scr/node01/scratch/build/UWCommons/Promoted.lean:1:0: note"}],
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                (ws1_lib / "Unrelocatable.trace").write_text(
+                    "raw non-json trace with /tmp/ephemeral-build/secret.lean\n",
+                    encoding="utf-8",
+                )
+                (ws1_ir / "Promoted.setup.json").write_text(
+                    json.dumps({"olean": "/scr/node01/ws1/Promoted.olean"}) + "\n",
+                    encoding="utf-8",
+                )
+                secret_file = root / "host-secret.txt"
+                secret_file.write_text("TOP_SECRET\n", encoding="utf-8")
+                secret_dir = root / "host-secret-dir"
+                secret_dir.mkdir()
+                (secret_dir / "leak.txt").write_text("LEAK\n", encoding="utf-8")
+                os.symlink(secret_file, ws1_build / "evil-ws-link")
+                os.symlink(secret_dir, ws1_build / "evil-ws-dir")
+
+                prom_res = cli1.promote_layer("ws1", name="warm-v2")
+                self.assertTrue(prom_res["ok"])
+                promoted_dir = work1 / "promoted-layers" / "warm-v2"
+                # promote_workspace_layer must never copy symlinks from $ws/.lake/build onto the host.
+                self.assertFalse((promoted_dir / ".lake" / "build" / "evil-ws-link").exists())
+                self.assertFalse((promoted_dir / ".lake" / "build" / "evil-ws-link").is_symlink())
+                self.assertFalse((promoted_dir / ".lake" / "build" / "evil-ws-dir").exists())
+                self.assertFalse((promoted_dir / ".lake" / "build" / "evil-ws-dir").is_symlink())
+                self.assertTrue((promoted_dir / ".lake" / "packages").is_symlink())
+                self.assertEqual(
+                    (promoted_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Promoted.olean").read_bytes(),
+                    b"PROMOTED-OLEAN-V2",
+                )
+
+                # Also plant an untrusted symlink directly in promoted layer's .lake/build
+                # to verify export_promoted_layer strips symlinks on its own too.
+                os.symlink(secret_file, promoted_dir / ".lake" / "build" / "evil-export-link")
+
+                exp_res = cli1.export_layer("warm-v2")
+                self.assertTrue(exp_res["ok"])
+                self.assertEqual(exp_res["layer"], "warm-v2")
+                self.assertEqual(exp_res["toolchain"], "v4.36.0")
+                self.assertIn(".lake/build/evil-export-link", exp_res["stripped_symlinks"])
+                self.assertIn(".lake/build/ir/UWCommons/Promoted.setup.json", exp_res["removed_setup_json"])
+                self.assertIn(".lake/build/lib/lean/UWCommons/Unrelocatable.trace", exp_res["removed_traces"])
+
+                tar_path = export_dir / "warm-v2--v4_36_0.tar"
+                ok_path = export_dir / "warm-v2--v4_36_0.tar.ok"
+                self.assertEqual(Path(exp_res["archive_path"]), tar_path.resolve())
+                self.assertEqual(Path(exp_res["receipt_path"]), ok_path.resolve())
+                self.assertTrue(tar_path.is_file())
+                self.assertTrue(ok_path.is_file())
+
+                receipt = json.loads(ok_path.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["schema"], 1)
+                self.assertEqual(receipt["kind"], "promoted-layer")
+                self.assertEqual(receipt["name"], "warm-v2")
+                self.assertEqual(receipt["toolchain"], "v4.36.0")
+                self.assertEqual(receipt["parent_layer"], {"name": "uwc-base", "toolchain": "v4.36.0"})
+                self.assertEqual(receipt["sha256"], file_sha256(tar_path))
+                self.assertEqual(receipt["bytes"], tar_path.stat().st_size)
+                self.assertGreater(receipt["entry_count"], 0)
+                self.assertIsInstance(receipt["packages"], dict)
+
+                # Inspect tar members directly: deterministic ownership, zero symlinks,
+                # no .lake/packages, no .setup.json, promoted .olean preserved, zero host traces.
+                with tarfile.open(tar_path, "r") as tf:
+                    members = tf.getmembers()
+                    self.assertEqual(len(members), receipt["entry_count"])
+                    names = [m.name for m in members]
+                    self.assertEqual([m.name for m in members if m.issym()], [])
+                    self.assertTrue(all(m.uid == 0 and m.gid == 0 and m.uname == "" and m.gname == "" for m in members))
+                    self.assertFalse(any(".lake/packages" in n for n in names))
+                    self.assertFalse(any(n.endswith(".setup.json") for n in names))
+                    self.assertFalse(any("evil-" in n for n in names))
+                    self.assertIn("warm-v2/.lake/build/lib/lean/UWCommons/Promoted.olean", names)
+
+                scan = _scan_tar(tar_path, "warm-v2")
+                self.assertEqual(scan.non_relocatable_traces, [])
+
+                # One-shot promote_layer(export=True) also exports cleanly.
+                prom3 = cli1.promote_layer("ws1", name="warm-v3", export=True)
+                self.assertTrue(prom3["ok"])
+                self.assertTrue(prom3["export"]["ok"])
+                self.assertTrue((export_dir / "warm-v3--v4_36_0.tar").is_file())
+                self.assertTrue((export_dir / "warm-v3--v4_36_0.tar.ok").is_file())
+            finally:
+                srv1.close()
+                t1.join(timeout=5.0)
+
+            # Destroy Server 1's entire scratch work_root (simulating Slurm rollover to a fresh node).
+            shutil.rmtree(work1)
+
+            # 3. Boot a fresh second CompileHttpServer pointing at the same promoted_layers_export_dir.
+            work2 = root / "srv2-fresh-node"
+            sock2 = work2 / "api.sock"
+            srv2 = CompileHttpServer(
+                ServerConfig(
+                    work_root=work2,
+                    socket_path=sock2,
+                    layers=(TrustedBaseLayer(name="uwc-base", toolchain="v4.36.0", path=base_dir),),
+                    toolchains={"v4.36.0": tc_dir},
+                    inbox=fake_inbox,
+                    isolated=True,
+                    lsp_server_argv=(sys.executable, str(fake_lsp), str(root / "lsp2.jsonl")),
+                    promoted_layers_export_dir=export_dir,
+                    cpus=(0, 1),
+                    max_lsp_sessions=2,
+                )
+            )
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            try:
+                cli2 = CompileServerClient(socket_path=sock2)
+                # Zero upfront unpacking on startup.
+                self.assertEqual(list((work2 / "lazy-layers").iterdir()), [])
+                inv = {row["name"]: row for row in cli2.layers()}
+                self.assertIn("warm-v2", inv)
+                self.assertIn("warm-v3", inv)
+                self.assertTrue(inv["warm-v2"]["lazy"])
+                self.assertFalse(inv["warm-v2"]["mounted"])
+                self.assertEqual(inv["warm-v2"]["layer_kind"], "untrusted_derived")
+                self.assertFalse(inv["warm-v2"]["trusted_for_materialize"])
+                self.assertEqual(inv["warm-v2"]["parent_layer"], ["v4.36.0", "uwc-base"])
+
+                # Ephemeral check materializes warm-v2 on demand and re-attaches .lake/packages from uwc-base.
+                eph = cli2.ephemeral_check("warm-v2", "theorem ok : True := trivial\n")
+                self.assertTrue(eph["ok"])
+                unpack_v2 = work2 / "lazy-layers" / "warm-v2-v4_36_0"
+                self.assertTrue((unpack_v2 / ".lk-layer.ok").is_file())
+                self.assertTrue((unpack_v2 / ".lake" / "packages").is_symlink())
+                self.assertTrue((unpack_v2 / ".lake" / "packages" / "dep" / "Dep.lean").is_file())
+                self.assertEqual(
+                    (unpack_v2 / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Promoted.olean").read_bytes(),
+                    b"PROMOTED-OLEAN-V2",
+                )
+                inv_after = {row["name"]: row for row in cli2.layers()}
+                self.assertTrue(inv_after["warm-v2"]["mounted"])
+                self.assertEqual(inv_after["warm-v2"]["layer_kind"], "untrusted_derived")
+                self.assertFalse(inv_after["warm-v2"]["trusted_for_materialize"])
+                self.assertFalse(inv_after["warm-v3"]["mounted"])
+
+                # Workspace sync + check against reloaded warm-v2 works cleanly with parent packages attached.
+                self.assertTrue(cli2.sync("ws2", co, toolchain="v4.36.0", base_layer="warm-v2")["applied"])
+                chk = cli2.check("ws2", ["UWCommons/Promoted.lean"])
+                self.assertTrue(chk["ok"])
+                ws2_dir = work2 / "workspaces" / "ws2"
+                self.assertTrue((ws2_dir / ".lake" / "packages" / "dep" / "Dep.lean").is_file())
+                self.assertEqual(
+                    (ws2_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Promoted.olean").read_bytes(),
+                    b"PROMOTED-OLEAN-V2",
+                )
+            finally:
+                srv2.close()
+                t2.join(timeout=5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,12 +24,15 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlparse
 import uuid
 
+from .env_provisioner import EnvironmentProvisioner, _GIT_REV_RE
 from .packs import (
+    copy_tree_skipping_symlinks,
+    discover_exported_promoted_layers,
+    export_promoted_layer_archive,
     extract_archive_portable,
     manifest_pins_are_subset,
     read_manifest_package_pins,
 )
-from .scratch import _reflink_copy
 from .store import (
     ApiError,
     LayerSpec,
@@ -42,7 +45,6 @@ from .store import (
 )
 from .validation import ValidationError, validate_identifier, validate_version_tag
 
-_GIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _LAZY_LAYER_OK_SENTINEL = ".lk-layer.ok"
 
 
@@ -107,6 +109,27 @@ class LayerManager:
         self._lazy_layers: dict[tuple[str, str], LazyLayerSpec] = {
             (l.toolchain, l.name): l for l in cfg.lazy_layers
         }
+        if cfg.promoted_layers_export_dir is not None:
+            export_dir = Path(cfg.promoted_layers_export_dir).resolve()
+            if export_dir.is_dir():
+                for tar_path, receipt in discover_exported_promoted_layers(export_dir):
+                    if receipt.toolchain not in self._toolchains:
+                        continue
+                    key = (receipt.toolchain, receipt.name)
+                    if key in self._layers or key in self._lazy_layers:
+                        continue
+                    self._lazy_layers[key] = LazyLayerSpec(
+                        name=receipt.name,
+                        toolchain=receipt.toolchain,
+                        archive_path=tar_path,
+                        sha256=receipt.sha256,
+                        packages=receipt.packages,
+                        allow_metadata_overlay=True,
+                        layer_kind="untrusted_derived",
+                        parent_layer=receipt.parent_layer,
+                        source_workspace=receipt.source_workspace,
+                        artifact_mode=receipt.artifact_mode,  # type: ignore[arg-type]
+                    )
         self._lazy_unpack_dirs: dict[tuple[str, str], Path] = {}
         for key, lazy_spec in self._lazy_layers.items():
             if lazy_spec.unpack_dir is not None:
@@ -128,6 +151,7 @@ class LayerManager:
         self._ensure_lock = threading.Lock()
         self._shared_packages: dict[tuple[str, str], Path] = {}
         self._shared_packages_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._env_provisioner = EnvironmentProvisioner(self)
 
     def registered_toolchains(self) -> list[str]:
         with self._engine._guard:
@@ -291,81 +315,133 @@ class LayerManager:
             unpack_dir = self._lazy_unpack_dirs[key]
 
         did_materialize = False
-        with layer_lock:
-            with self._engine._guard:
-                existing = self._layers.get(key)
-                if existing is not None:
-                    self._lazy_last_used[key] = time.monotonic()
-                    if pin:
-                        self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
-                    return existing
-
-            unpack_dir.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
-            sentinel = unpack_dir / _LAZY_LAYER_OK_SENTINEL
-            with lock_path.open("a+") as lock_fh:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-                try:
-                    if not sentinel.is_file():
-                        self._engine._require_scratch_headroom()
-                        tmp_dir = Path(
-                            tempfile.mkdtemp(prefix=f".{unpack_dir.name}.unpack-", dir=unpack_dir.parent)
-                        )
-                        try:
-                            try:
-                                self._extract_archive_fn(lazy_spec.archive_path, tmp_dir)
-                            except ValidationError as exc:
-                                raise ApiError(400, "invalid_layer_archive", str(exc)) from exc
-                            except OSError as exc:
-                                if exc.errno == errno.ENOSPC:
-                                    raise ApiError(
-                                        507,
-                                        "scratch_full",
-                                        f"no space left on device while unpacking lazy layer {lazy_spec.name!r}: {exc}",
-                                        retryable=True,
-                                    ) from exc
-                                raise ApiError(
-                                    500,
-                                    "lazy_layer_unpack_failed",
-                                    f"failed to unpack lazy layer {lazy_spec.name!r}: {exc}",
-                                    retryable=True,
-                                ) from exc
-
-                            entries = list(tmp_dir.iterdir())
-                            if (
-                                not (tmp_dir / "lean-toolchain").is_file()
-                                and len(entries) == 1
-                                and entries[0].is_dir()
-                                and not entries[0].is_symlink()
-                            ):
-                                extracted_root = entries[0]
-                            else:
-                                extracted_root = tmp_dir
-                            (extracted_root / _LAZY_LAYER_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
-                            if unpack_dir.exists():
-                                shutil.rmtree(unpack_dir)
-                            extracted_root.rename(unpack_dir)
-                        finally:
-                            if tmp_dir.exists():
-                                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-                    materialized = TrustedBaseLayer(
-                        name=lazy_spec.name,
-                        toolchain=lazy_spec.toolchain,
-                        path=unpack_dir,
-                        sha256=lazy_spec.sha256,
-                        packages=lazy_spec.packages,
-                        allow_metadata_overlay=lazy_spec.allow_metadata_overlay,
-                        lake_config_file=lazy_spec.lake_config_file,
+        with contextlib.ExitStack() as stack:
+            parent_shared_pkgs: Path | None = None
+            if lazy_spec.parent_layer is not None:
+                if lazy_spec.parent_layer == key:
+                    raise ApiError(
+                        400,
+                        "invalid_layer_archive",
+                        f"lazy layer {lazy_spec.name!r} references itself as parent_layer",
                     )
-                    with self._engine._guard:
-                        self._layers[key] = materialized
-                        self._lazy_last_used[key] = time.monotonic()
+                parent_tc, parent_name = lazy_spec.parent_layer
+                parent_spec = stack.enter_context(self.pinned_layer(parent_tc, parent_name))
+                parent_shared_pkgs = self.ensure_shared_packages(parent_spec)
+
+            with layer_lock:
+                with self._engine._guard:
+                    existing = self._layers.get(key)
+                    if existing is not None:
+                        now_mono = time.monotonic()
+                        self._lazy_last_used[key] = now_mono
                         if pin:
                             self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
-                    did_materialize = True
-                finally:
-                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                        if isinstance(existing, UntrustedDerivedLayer):
+                            self._promoted_last_used[key] = now_mono
+                            if pin:
+                                self._promoted_pins[key] = self._promoted_pins.get(key, 0) + 1
+                        return existing
+
+                unpack_dir.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = unpack_dir.parent / f"{unpack_dir.name}.lock"
+                sentinel = unpack_dir / _LAZY_LAYER_OK_SENTINEL
+                with lock_path.open("a+") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        if not sentinel.is_file():
+                            self._engine._require_scratch_headroom()
+                            tmp_dir = Path(
+                                tempfile.mkdtemp(prefix=f".{unpack_dir.name}.unpack-", dir=unpack_dir.parent)
+                            )
+                            try:
+                                try:
+                                    self._extract_archive_fn(lazy_spec.archive_path, tmp_dir)
+                                except ValidationError as exc:
+                                    raise ApiError(400, "invalid_layer_archive", str(exc)) from exc
+                                except OSError as exc:
+                                    if exc.errno == errno.ENOSPC:
+                                        raise ApiError(
+                                            507,
+                                            "scratch_full",
+                                            f"no space left on device while unpacking lazy layer {lazy_spec.name!r}: {exc}",
+                                            retryable=True,
+                                        ) from exc
+                                    raise ApiError(
+                                        500,
+                                        "lazy_layer_unpack_failed",
+                                        f"failed to unpack lazy layer {lazy_spec.name!r}: {exc}",
+                                        retryable=True,
+                                    ) from exc
+
+                                entries = list(tmp_dir.iterdir())
+                                if (
+                                    not (tmp_dir / "lean-toolchain").is_file()
+                                    and len(entries) == 1
+                                    and entries[0].is_dir()
+                                    and not entries[0].is_symlink()
+                                ):
+                                    extracted_root = entries[0]
+                                else:
+                                    extracted_root = tmp_dir
+                                (extracted_root / _LAZY_LAYER_OK_SENTINEL).write_text("ok\n", encoding="utf-8")
+                                if unpack_dir.exists():
+                                    shutil.rmtree(unpack_dir)
+                                extracted_root.rename(unpack_dir)
+                            finally:
+                                if tmp_dir.exists():
+                                    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                        if parent_shared_pkgs is not None:
+                            (unpack_dir / ".lake").mkdir(exist_ok=True)
+                            pkgs_link = unpack_dir / ".lake" / "packages"
+                            if pkgs_link.is_symlink():
+                                try:
+                                    same_target = (
+                                        pkgs_link.exists() and pkgs_link.resolve() == parent_shared_pkgs.resolve()
+                                    )
+                                except OSError:
+                                    same_target = False
+                                if not same_target:
+                                    pkgs_link.unlink(missing_ok=True)
+                                    os.symlink(parent_shared_pkgs, pkgs_link)
+                            elif not pkgs_link.exists():
+                                os.symlink(parent_shared_pkgs, pkgs_link)
+
+                        if lazy_spec.layer_kind == "untrusted_derived":
+                            materialized: LayerSpec = UntrustedDerivedLayer(
+                                name=lazy_spec.name,
+                                toolchain=lazy_spec.toolchain,
+                                path=unpack_dir,
+                                sha256=lazy_spec.sha256,
+                                packages=lazy_spec.packages,
+                                allow_metadata_overlay=True,
+                                parent_layer=lazy_spec.parent_layer,
+                                source_workspace=lazy_spec.source_workspace,
+                                artifact_mode=lazy_spec.artifact_mode,
+                            )
+                        else:
+                            materialized = TrustedBaseLayer(
+                                name=lazy_spec.name,
+                                toolchain=lazy_spec.toolchain,
+                                path=unpack_dir,
+                                sha256=lazy_spec.sha256,
+                                packages=lazy_spec.packages,
+                                allow_metadata_overlay=lazy_spec.allow_metadata_overlay,
+                                lake_config_file=lazy_spec.lake_config_file,
+                            )
+                        with self._engine._guard:
+                            self._layers[key] = materialized
+                            now_mono = time.monotonic()
+                            self._lazy_last_used[key] = now_mono
+                            if pin:
+                                self._lazy_pins[key] = self._lazy_pins.get(key, 0) + 1
+                            if isinstance(materialized, UntrustedDerivedLayer):
+                                self._promoted_last_used[key] = now_mono
+                                if pin:
+                                    self._promoted_pins[key] = self._promoted_pins.get(key, 0) + 1
+                        did_materialize = True
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
         if did_materialize:
             self._evict_lazy_layers_if_needed(exclude_key=key)
@@ -561,7 +637,11 @@ class LayerManager:
         evicted: list[tuple[str, str]] = []
         while True:
             with self._engine._guard:
-                promoted_keys = [k for k, lyr in self._layers.items() if isinstance(lyr, UntrustedDerivedLayer)]
+                promoted_keys = [
+                    k
+                    for k, lyr in self._layers.items()
+                    if isinstance(lyr, UntrustedDerivedLayer) and k not in self._lazy_layers
+                ]
                 if len(promoted_keys) <= cap:
                     break
                 in_use = self._promoted_layer_in_use_keys_locked()
@@ -686,83 +766,10 @@ class LayerManager:
             return target
 
     def _validate_ensure_packages(self, packages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-        if not isinstance(packages, Sequence) or isinstance(packages, (str, bytes)):
-            raise ApiError(400, "invalid_request", "packages must be a list of {name, url, rev} objects")
-        allowed_hosts = {h.lower() for h in self._engine.config.allowed_upstream_hosts}
-        cleaned: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for entry in packages:
-            if not isinstance(entry, Mapping):
-                raise ApiError(400, "invalid_request", "each package entry must be a JSON object")
-            raw_name = str(entry.get("name", "")).strip()
-            raw_url = str(entry.get("url", "")).strip()
-            raw_rev = str(entry.get("rev", "")).strip()
-            try:
-                validate_identifier(raw_name, "package.name")
-            except ValidationError as exc:
-                raise ApiError(400, "invalid_request", str(exc)) from exc
-            if raw_name in seen:
-                raise ApiError(400, "invalid_request", f"duplicate package name: {raw_name!r}")
-            seen.add(raw_name)
-            if not _GIT_REV_RE.fullmatch(raw_rev):
-                raise ApiError(400, "invalid_request", f"invalid git rev for {raw_name!r}: {raw_rev!r}")
-            parsed = urlparse(raw_url)
-            host = (parsed.hostname or "").lower()
-            if parsed.scheme != "https" or not host or host not in allowed_hosts:
-                raise ApiError(
-                    400,
-                    "untrusted_upstream_url",
-                    f"package {raw_name!r} URL {raw_url!r} must use https:// on allowlisted host {sorted(allowed_hosts)}",
-                    details={"package": raw_name, "url": raw_url, "allowed_hosts": sorted(allowed_hosts)},
-                )
-            if any(ch in raw_url for ch in ('"', "'", "\n", "\r", "\x00", " ")):
-                raise ApiError(400, "invalid_request", f"illegal character in package URL: {raw_url!r}")
-            cleaned.append({"name": raw_name, "url": raw_url, "rev": raw_rev})
-        return cleaned
+        return self._env_provisioner.validate_ensure_packages(packages)
 
     def _ensure_toolchain_loaded(self, toolchain: str) -> Path:
-        with self._engine._guard:
-            existing = self._toolchains.get(toolchain)
-        if existing is not None and existing.is_dir():
-            return existing
-        packs_dir = self._engine.config.toolchain_packs_dir
-        if packs_dir is None or not packs_dir.is_dir():
-            raise ApiError(
-                404,
-                "toolchain_not_available",
-                f"toolchain {toolchain!r} is not loaded and no toolchain_packs_dir is configured",
-                details={"toolchain": toolchain},
-            )
-        archive = packs_dir / f"toolchain-{toolchain}.tar"
-        if not archive.is_file():
-            raise ApiError(
-                404,
-                "toolchain_not_available",
-                f"toolchain pack {archive.name!r} not found in {packs_dir}; run pack-toolchain {toolchain}",
-                details={"toolchain": toolchain, "expected_pack": str(archive)},
-            )
-        dst = self._engine.dynamic_toolchains_dir / toolchain
-        if not dst.is_dir():
-            stage = self._engine.dynamic_toolchains_dir / f".stage-{toolchain}-{uuid.uuid4().hex[:8]}"
-            stage.mkdir(parents=True, exist_ok=True)
-            try:
-                try:
-                    self._extract_archive_fn(archive, stage)
-                except ValidationError as exc:
-                    raise ApiError(400, "invalid_toolchain_pack", str(exc)) from exc
-                if (stage / "bin" / "lean").is_file():
-                    extracted_root = stage
-                else:
-                    subdirs = [p for p in stage.iterdir() if p.is_dir()]
-                    if len(subdirs) == 1 and (subdirs[0] / "bin" / "lean").is_file():
-                        extracted_root = subdirs[0]
-                    else:
-                        raise ApiError(500, "invalid_toolchain_pack", f"unpacked {archive.name} missing bin/lean")
-                os.replace(extracted_root, dst) if extracted_root == stage else shutil.move(str(extracted_root), str(dst))
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage, ignore_errors=True)
-        return self.register_toolchain(toolchain, dst)
+        return self._env_provisioner.ensure_toolchain_loaded(toolchain)
 
     def default_build_synthetic_env(
         self,
@@ -772,71 +779,9 @@ class LayerManager:
         lean_home: Path,
         fetch_mathlib_cache: bool,
     ) -> None:
-        (env_dir / "lean-toolchain").write_text(f"leanprover/lean4:{toolchain}\n", encoding="utf-8")
-        toml_lines = ['name = "lk_env"', 'version = "0.1.0"', ""]
-        for pkg in packages:
-            toml_lines.extend(
-                ["[[require]]", f'name = "{pkg["name"]}"', f'git = "{pkg["url"]}"', f'rev = "{pkg["rev"]}"', ""]
-            )
-        (env_dir / "lakefile.toml").write_text("\n".join(toml_lines), encoding="utf-8")
-
-        log_path = env_dir / ".ensure.log"
-        cpu_slice = self._engine.build_cpu_slices[0] if self._engine.build_cpu_slices else self._engine.lsp_cpu_slice
-        # Lexical hygiene (Note [Lexical Layer Hygiene]): explicitly scrub any ambient
-        # LAKE_CONFIG or LAKE_ARTIFACT_CACHE so unrelated layer configs never leak in.
-        extra_env: dict[str, str] = {
-            "LEAN_HOME": str(lean_home),
-            "LEAN_NUM_THREADS": str(max(1, len(cpu_slice))),
-            "MATHLIB_NO_CACHE_ON_UPDATE": "1",
-            "TZ": "UTC",
-        }
-        unset_env = (
-            "LAKE_CONFIG",
-            "LAKE_ARTIFACT_CACHE",
-            "APPTAINERENV_LAKE_CONFIG",
-            "APPTAINERENV_LAKE_ARTIFACT_CACHE",
-            "SINGULARITYENV_LAKE_CONFIG",
-            "SINGULARITYENV_LAKE_ARTIFACT_CACHE",
+        self._env_provisioner.default_build_synthetic_env(
+            env_dir, toolchain, packages, lean_home, fetch_mathlib_cache
         )
-
-        def _run_trusted(argv: Sequence[str]) -> int:
-            return self._run_trusted_fn(
-                env_dir,
-                log_path,
-                argv,
-                inbox=self._engine.config.inbox,
-                timeout_s=self._engine.config.ensure_timeout_s,
-                extra_env=extra_env,
-                unset_env=unset_env,
-                cpu_slice=cpu_slice,
-            )
-
-        rc = _run_trusted(["lake", "update"])
-        if rc != 0:
-            raise ApiError(
-                502,
-                "environment_ensure_failed",
-                f"lake update failed while provisioning synthetic environment (exit {rc})",
-                retryable=True,
-                details={"exit_code": rc, "log_path": str(log_path)},
-            )
-        if fetch_mathlib_cache and any(p["name"] == "mathlib" for p in packages):
-            rc_cache = _run_trusted(["lake", "exe", "mathlib/cache", "get"])
-            if rc_cache != 0:
-                raise ApiError(
-                    502,
-                    "environment_ensure_failed",
-                    f"lake exe mathlib/cache get failed (exit {rc_cache})",
-                    retryable=True,
-                    details={"exit_code": rc_cache, "log_path": str(log_path)},
-                )
-        if (env_dir / ".lake" / "packages" / "proofwidgets").is_dir():
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                rc_pw = _run_trusted(["lake", "--old", "build", "proofwidgets/widgetPackageLock"])
-                if rc_pw != 0:
-                    with log_path.open("a", encoding="utf-8") as lf:
-                        lf.write(f"warning: proofwidgets/widgetPackageLock pre-close exited {rc_pw}\n")
-        refresh_packages_git_index(env_dir / ".lake" / "packages")
 
     def ensure_environment(
         self,
@@ -848,105 +793,13 @@ class LayerManager:
         fetch_mathlib_cache: bool = True,
     ) -> dict[str, Any]:
         """Ensure a dependency base layer exists for `(toolchain, packages)` with HPC headroom advisory."""
-        self._engine._require_not_draining()
-        self._engine._touch_activity()
-        try:
-            validate_version_tag(toolchain)
-        except ValidationError as exc:
-            raise ApiError(400, "invalid_request", str(exc)) from exc
-        cleaned_pkgs = self._validate_ensure_packages(packages)
-        req_pins = {p["name"]: p["rev"] for p in cleaned_pkgs}
-
-        with self._engine._guard:
-            existing_layers = list(self._layers.values())
-        for layer in existing_layers:
-            if layer.toolchain == toolchain and manifest_pins_are_subset(req_pins, layer.packages):
-                return {"ok": True, "reused": True, "layer": layer.to_dict(), "elapsed_s": 0.0}
-
-        cfg = self._engine.config
-        health = self._engine.health()
-        min_scratch = max(cfg.min_scratch_free_bytes, cfg.min_ensure_scratch_free_bytes)
-        advisory_reasons: list[str] = []
-        if min_scratch > 0 and health.scratch_free_bytes < min_scratch:
-            advisory_reasons.append(
-                f"scratch free {health.scratch_free_bytes / (1024**3):.1f} GiB < ensure floor {min_scratch / (1024**3):.1f} GiB"
-            )
-        if cfg.mem_gb is not None:
-            mem_pct = (health.memory_used_bytes / (cfg.mem_gb * (1024**3))) * 100.0
-            if mem_pct >= cfg.max_ensure_mem_pct:
-                advisory_reasons.append(
-                    f"node working-set memory {mem_pct:.1f}% >= ensure threshold {cfg.max_ensure_mem_pct}%"
-                )
-        if advisory_reasons and not force:
-            raise ApiError(
-                409,
-                "capacity_advisory",
-                "node headroom is tight for provisioning a new cold environment: " + "; ".join(advisory_reasons),
-                retryable=False,
-                details={
-                    "reasons": advisory_reasons,
-                    "scratch_free_bytes": health.scratch_free_bytes,
-                    "memory_used_bytes": health.memory_used_bytes,
-                    "mem_gb": cfg.mem_gb,
-                    "active_workspaces": health.workspaces,
-                    "warm_lsp_sessions": health.warm_lsp_sessions,
-                    "busy_lsp_sessions": health.busy_lsp_sessions,
-                    "active_builds": health.active_builds,
-                    "registered_layers": len(existing_layers),
-                    "options": [
-                        "Run `lean-klone server advise` to inspect live Klone partitions before booting a second node.",
-                        "Clean idle workspaces (`DELETE /v1/workspaces/<id>`) to reclaim RAM/scratch.",
-                        "Retry with `force: true` to provision on this node anyway.",
-                    ],
-                },
-            )
-
-        self._engine._require_scratch_headroom()
-        t0 = time.monotonic()
-        with self._ensure_lock:
-            with self._engine._guard:
-                for layer in self._layers.values():
-                    if layer.toolchain == toolchain and manifest_pins_are_subset(req_pins, layer.packages):
-                        return {"ok": True, "reused": True, "layer": layer.to_dict(), "elapsed_s": 0.0}
-
-            lean_home = self._ensure_toolchain_loaded(toolchain)
-            pin_digest = hashlib.sha256(
-                json.dumps(sorted(req_pins.items()), separators=(",", ":")).encode("utf-8")
-            ).hexdigest()[:10]
-            env_name = name.strip() if name else f"env-{toolchain}-{pin_digest}"
-            try:
-                validate_identifier(env_name, "name")
-            except ValidationError as exc:
-                raise ApiError(400, "invalid_request", str(exc)) from exc
-
-            env_dir = self._engine.envs_dir / env_name
-            if env_dir.exists():
-                shutil.rmtree(env_dir)
-            stage_dir = self._engine.envs_dir / f".stage-{env_name}-{uuid.uuid4().hex[:8]}"
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                if self._env_builder is not None:
-                    self._env_builder(stage_dir, toolchain, cleaned_pkgs, lean_home, fetch_mathlib_cache)
-                else:
-                    self._engine._default_build_synthetic_env(
-                        stage_dir, toolchain, cleaned_pkgs, lean_home, fetch_mathlib_cache
-                    )
-                os.replace(stage_dir, env_dir)
-            finally:
-                if stage_dir.exists():
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-
-            actual_pins = read_manifest_package_pins(env_dir) or req_pins
-            spec = TrustedBaseLayer(
-                name=env_name,
-                toolchain=toolchain,
-                path=env_dir,
-                packages=actual_pins,
-                allow_metadata_overlay=True,
-                lake_config_file=None,
-            )
-            self.register_layer(spec)
-            return {"ok": True, "reused": False, "layer": spec.to_dict(), "elapsed_s": round(time.monotonic() - t0, 3)}
+        return self._env_provisioner.ensure_environment(
+            toolchain=toolchain,
+            packages=packages,
+            name=name,
+            force=force,
+            fetch_mathlib_cache=fetch_mathlib_cache,
+        )
 
     def promote_workspace_layer(
         self,
@@ -954,11 +807,18 @@ class LayerManager:
         *,
         name: str | None = None,
         busy_wait_s: float | None = None,
+        export: bool = False,
     ) -> dict[str, Any]:
         """Promote a warm workspace's built `.lake/build` into a strictly immutable `UntrustedDerivedLayer`."""
         self._engine._require_not_draining()
         self._engine._require_scratch_headroom()
         self._engine._touch_activity()
+        if export and self._engine.config.promoted_layers_export_dir is None:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "cannot export promoted layer: no promoted_layers_export_dir is configured on this server",
+            )
         rec = self._engine._require_workspace(workspace_id)
         eff_wait = self._engine.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
         t0 = time.monotonic()
@@ -1012,18 +872,18 @@ class LayerManager:
                 stage.mkdir(parents=True, exist_ok=True)
                 try:
                     for entry in sorted(rec.path.iterdir()):
-                        if entry.name in (".git", ".lake"):
+                        if entry.name in (".git", ".lake") or entry.is_symlink():
                             continue
                         target = stage / entry.name
                         if entry.is_dir():
-                            _reflink_copy(entry, target)
+                            copy_tree_skipping_symlinks(entry, target)
                         elif entry.is_file():
-                            shutil.copy2(entry, target)
+                            shutil.copy2(entry, target, follow_symlinks=False)
                     dst_lake = stage / ".lake"
                     dst_lake.mkdir(exist_ok=True)
                     src_build = rec.path / ".lake" / "build"
-                    if src_build.is_dir():
-                        _reflink_copy(src_build, dst_lake / "build")
+                    if src_build.is_dir() and not src_build.is_symlink():
+                        copy_tree_skipping_symlinks(src_build, dst_lake / "build")
                     if shared_pkgs is not None:
                         os.symlink(shared_pkgs, dst_lake / "packages")
                     elif (rec.path / ".lake" / "packages").is_dir():
@@ -1065,4 +925,78 @@ class LayerManager:
 
         self._engine.invalidate_ephemeral_cache_for_layer(key)
         self.evict_promoted_layers_if_needed(exclude_key=key)
-        return {"ok": True, "layer": spec.to_dict(), "elapsed_s": round(time.monotonic() - t0, 3)}
+        result: dict[str, Any] = {
+            "ok": True,
+            "layer": spec.to_dict(),
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+        if export:
+            result["export"] = self.export_promoted_layer(spec.name, toolchain=spec.toolchain)
+        return result
+
+    def export_promoted_layer(
+        self,
+        layer_name: str,
+        *,
+        toolchain: str | None = None,
+        export_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Export a promoted layer as a sanitized, relocatable `.tar` + `.tar.ok` receipt."""
+        self._engine._require_not_draining()
+        self._engine._touch_activity()
+        target_dir = Path(export_dir) if export_dir is not None else self._engine.config.promoted_layers_export_dir
+        if target_dir is None:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "cannot export promoted layer: no export_dir provided and promoted_layers_export_dir is not configured",
+            )
+        layer = self.resolve_layer_by_name(layer_name, toolchain)
+        if not isinstance(layer, UntrustedDerivedLayer):
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"layer {layer_name!r} is not a promoted layer and cannot be exported via promoted-layer export",
+            )
+        self._engine._require_scratch_headroom()
+        t0 = time.monotonic()
+
+        rewrite_roots: list[Path] = [layer.path, self._engine.work_root]
+        if layer.source_workspace:
+            rewrite_roots.append(self._engine.workspaces_dir / layer.source_workspace)
+
+        try:
+            with self.pinned_layer(layer.toolchain, layer.name):
+                exported = export_promoted_layer_archive(
+                    layer.path,
+                    layer_name=layer.name,
+                    toolchain=layer.toolchain,
+                    export_dir=target_dir,
+                    parent_layer=layer.parent_layer,
+                    packages=layer.packages,
+                    artifact_mode=layer.artifact_mode,
+                    source_workspace=layer.source_workspace,
+                    rewrite_roots=rewrite_roots,
+                    stage_parent=self._engine.work_root,
+                )
+        except ValidationError as exc:
+            raise ApiError(400, "invalid_request", str(exc)) from exc
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise ApiError(
+                    507,
+                    "scratch_full",
+                    f"no space left on device while exporting promoted layer {layer.name!r}: {exc}",
+                    retryable=True,
+                ) from exc
+            raise ApiError(
+                500,
+                "promoted_layer_export_failed",
+                f"failed to export promoted layer {layer.name!r}: {exc}",
+                retryable=True,
+            ) from exc
+
+        exported["layer"] = layer.name
+        exported["toolchain"] = layer.toolchain
+        exported["elapsed_s"] = round(time.monotonic() - t0, 3)
+        return exported

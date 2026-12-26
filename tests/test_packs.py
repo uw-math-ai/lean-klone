@@ -917,6 +917,86 @@ class PackTests(unittest.TestCase):
                 rep_zst = verify_pack_tar(zst_out, pin=lg, require_receipt=True, check_sha256=True)
                 self.assertTrue(rep_zst.ok, rep_zst.errors)
 
+    def test_promoted_layer_export_helpers_and_discovery(self) -> None:
+        from lean_klone import (
+            PromotedLayerExportReceipt,
+            PromotedLayerReceipt,
+            copy_tree_skipping_symlinks,
+            discover_exported_promoted_layers,
+            export_promoted_layer_archive,
+            read_promoted_layer_receipt,
+            scan_promoted_layer_exports,
+        )
+
+        self.assertIs(PromotedLayerExportReceipt, PromotedLayerReceipt)
+        self.assertIs(discover_exported_promoted_layers, scan_promoted_layer_exports)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. copy_tree_skipping_symlinks skips symlinks while copying clean files and dirs.
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub" / "keep.txt").write_text("ok\n", encoding="utf-8")
+            secret = root / "secret.txt"
+            secret.write_text("nope\n", encoding="utf-8")
+            os.symlink(secret, src / "sub" / "bad-link")
+
+            dst = root / "dst"
+            skipped = copy_tree_skipping_symlinks(src, dst, rel_prefix="tree")
+            self.assertEqual(skipped, ("tree/sub/bad-link",))
+            self.assertEqual((dst / "sub" / "keep.txt").read_text(encoding="utf-8"), "ok\n")
+            self.assertFalse((dst / "sub" / "bad-link").exists())
+            self.assertFalse((dst / "sub" / "bad-link").is_symlink())
+
+            # Clean directory (no symlinks) uses fast path and returns empty tuple.
+            clean_dst = root / "clean-dst"
+            self.assertEqual(copy_tree_skipping_symlinks(dst, clean_dst), ())
+            self.assertEqual((clean_dst / "sub" / "keep.txt").read_text(encoding="utf-8"), "ok\n")
+
+            # 2. Export a promoted layer directory and verify receipt reading + discovery filters.
+            layer_dir = root / "promoted-src"
+            (layer_dir / ".lake" / "build" / "lib" / "lean").mkdir(parents=True)
+            (layer_dir / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            (layer_dir / "lake-manifest.json").write_text('{"version": "1.1.0", "packages": []}\n', encoding="utf-8")
+            (layer_dir / ".lake" / "build" / "lib" / "lean" / "Foo.olean").write_bytes(b"OLEAN")
+            os.symlink(root, layer_dir / ".lake" / "packages")
+
+            export_dir = root / "exports"
+            res = export_promoted_layer_archive(
+                layer_dir,
+                layer_name="warm-alpha",
+                toolchain="v4.36.0",
+                export_dir=export_dir,
+                parent_layer=("v4.36.0", "base-v436"),
+                packages={"dep": "abc1234"},
+                artifact_mode="full",
+                source_workspace="ws-alpha",
+            )
+            self.assertTrue(res["ok"])
+            tar_path = Path(res["archive_path"])
+            rcpt = read_promoted_layer_receipt(tar_path)
+            self.assertEqual(rcpt.name, "warm-alpha")
+            self.assertEqual(rcpt.toolchain, "v4.36.0")
+            self.assertEqual(rcpt.parent_layer, ("v4.36.0", "base-v436"))
+            self.assertEqual(rcpt.packages, {"dep": "abc1234"})
+            self.assertEqual(rcpt.artifact_mode, "full")
+            self.assertEqual(rcpt.source_workspace, "ws-alpha")
+
+            # Plant invalid/unverified/size-mismatched receipts; discovery must ignore them.
+            (export_dir / "bad-json.tar.ok").write_text("{not-json", encoding="utf-8")
+            (export_dir / "other-kind.tar.ok").write_text('{"kind": "base-layer"}\n', encoding="utf-8")
+            unverified = dict(rcpt.to_dict(), name="unverified-layer", verified=False)
+            (export_dir / "unverified-layer--v4_36_0.tar").write_bytes(b"x" * rcpt.bytes)
+            (export_dir / "unverified-layer--v4_36_0.tar.ok").write_text(json.dumps(unverified), encoding="utf-8")
+            mismatch = dict(rcpt.to_dict(), name="size-mismatch", bytes=rcpt.bytes + 10)
+            (export_dir / "size-mismatch--v4_36_0.tar").write_bytes(b"short")
+            (export_dir / "size-mismatch--v4_36_0.tar.ok").write_text(json.dumps(mismatch), encoding="utf-8")
+
+            discovered = discover_exported_promoted_layers(export_dir)
+            self.assertEqual(len(discovered), 1)
+            self.assertEqual(discovered[0][0], tar_path)
+            self.assertEqual(discovered[0][1].name, "warm-alpha")
+
 
 if __name__ == "__main__":
     unittest.main()
