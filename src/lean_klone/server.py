@@ -2375,6 +2375,33 @@ class CompileServerEngine:
             return self.config.max_lsp_sessions
         return min(self.config.max_lsp_sessions, configured)
 
+    def _seed_ephemeral_layer_sources(self, rec: WorkspaceCustodian, layer: LayerSpec) -> None:
+        """Seed immutable base-layer root source files into a freshly created ephemeral slot.
+
+        Lake `setup-file --no-build` requires root-package `.lean` sources alongside
+        `.lake/build/lib/lean/*.olean` to verify module traces (e.g. promoted layers or
+        root Mathlib layers).
+        """
+        if getattr(rec, "_ephemeral_sources_seeded", False):
+            return
+        lock = getattr(rec, "fs_lock", None) or contextlib.nullcontext()
+        with lock:
+            if getattr(rec, "_ephemeral_sources_seeded", False):
+                return
+            layer_root = layer.path
+            if layer_root.is_dir():
+                for entry in sorted(layer_root.iterdir(), key=lambda p: p.name):
+                    name = entry.name
+                    if name in (".lake", ".git", "Scratch.lean") or name.startswith(".lk-"):
+                        continue
+                    if entry.is_symlink():
+                        continue
+                    dst = rec.path / name
+                    if dst.exists() or dst.is_symlink():
+                        continue
+                    _reflink_copy(entry, dst)
+            setattr(rec, "_ephemeral_sources_seeded", True)
+
     @contextlib.contextmanager
     def _acquire_ephemeral_slot(self, layer: LayerSpec, *, timeout_s: float) -> Any:
         """Lease one exclusive ephemeral scratch workspace from the bounded per-layer pool.
@@ -2410,6 +2437,7 @@ class CompileServerEngine:
             tc_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", layer.toolchain)
             ws_id = f"ephemeral-{layer.name}-{tc_slug}-{slot}"
             rec = self._get_or_create_workspace(ws_id, layer.toolchain, layer.name)
+            self._seed_ephemeral_layer_sources(rec, layer)
             yield rec
         finally:
             with self._ephemeral_cond:
