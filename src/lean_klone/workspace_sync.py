@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 from .custodian import (
+    _MODULE_LIB_SUFFIXES,
     SyncResult,
     WorkspaceAnalysis,
     WorkspaceCustodian,
@@ -432,34 +433,80 @@ class WorkspaceSyncService:
                     metadata_changed = True
 
             desired = set(normalized_manifest.keys())
-            delete_candidates = normalized_deleted if is_delta else sorted(list(cur_files.keys()))
-            for rel in delete_candidates:
-                if rel in PROTECTED_METADATA_FILES or rel in desired or rel not in cur_files:
-                    continue
-                target = rec.path / rel
-                assert_within_workspace(rec.path, target)
-                target.unlink(missing_ok=True)
-                del cur_files[rel]
-                deleted_paths.append(rel)
-                purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
-                watched_changes.append((rel, WATCHED_FILE_DELETED))
+            if is_delta:
+                for rel in normalized_deleted:
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    was_tracked = rel in cur_files
+                    existed_on_disk = target.is_file() or target.is_symlink()
+                    if existed_on_disk:
+                        target.unlink(missing_ok=True)
+                    if was_tracked:
+                        del cur_files[rel]
+                    purged = purge_module_artifacts(rec.path, rel)
+                    if was_tracked or existed_on_disk or purged:
+                        deleted_paths.append(rel)
+                        purged_artifacts.extend(purged)
+                        watched_changes.append((rel, WATCHED_FILE_DELETED))
+            else:
+                for rel in sorted(list(cur_files.keys())):
+                    if rel in PROTECTED_METADATA_FILES or rel in desired:
+                        continue
+                    target = rec.path / rel
+                    assert_within_workspace(rec.path, target)
+                    target.unlink(missing_ok=True)
+                    del cur_files[rel]
+                    deleted_paths.append(rel)
+                    purged_artifacts.extend(purge_module_artifacts(rec.path, rel))
+                    watched_changes.append((rel, WATCHED_FILE_DELETED))
 
-            # When recovering from a dirty/interrupted prior sync, also remove any untracked
-            # workspace files left behind on disk outside `.lake`/`.git`/protected metadata.
-            if was_dirty and not is_delta:
+                # Remove any untracked workspace files on disk outside `.git`/`.lake`/protected
+                # metadata (including base-layer files omitted from a full manifest or dirty leftovers)
+                # and purge their module artifacts.
                 for dirpath, dirnames, filenames in os.walk(rec.path):
                     cur_dir = Path(dirpath)
                     if cur_dir == rec.path:
-                        dirnames[:] = [dn for dn in dirnames if dn not in (".git", ".lake")]
-                    for fname in filenames:
+                        dirnames[:] = [dn for dn in sorted(dirnames) if dn not in (".git", ".lake")]
+                    else:
+                        dirnames[:] = sorted(dirnames)
+                    for fname in sorted(filenames):
                         fpath = cur_dir / fname
                         rel_disk = fpath.relative_to(rec.path).as_posix()
                         if rel_disk in desired or rel_disk in PROTECTED_METADATA_FILES:
                             continue
+                        assert_within_workspace(rec.path, fpath)
                         fpath.unlink(missing_ok=True)
                         deleted_paths.append(rel_disk)
                         purged_artifacts.extend(purge_module_artifacts(rec.path, rel_disk))
                         watched_changes.append((rel_disk, WATCHED_FILE_DELETED))
+
+                # Also purge ghost root-package `.olean`/`.ilean` artifacts inherited from the base
+                # layer whose corresponding `.lean` module is absent from the full manifest.
+                lib_base = rec.path / ".lake" / "build" / "lib" / "lean"
+                if lib_base.is_dir():
+                    ws_roots = project_source_roots(rec.path)
+                    desired_modules = {
+                        mod
+                        for rel in desired
+                        if rel.endswith(".lean")
+                        and (mod := lean_file_to_module(rec.path, rel, source_roots=ws_roots)) is not None
+                    }
+                    ghost_stems: set[str] = set()
+                    sorted_suffixes = sorted(_MODULE_LIB_SUFFIXES, key=len, reverse=True)
+                    for dirpath, _, filenames in os.walk(lib_base):
+                        cur_dir = Path(dirpath)
+                        for fname in filenames:
+                            rel_art = (cur_dir / fname).relative_to(lib_base).as_posix()
+                            for suf in sorted_suffixes:
+                                if rel_art.endswith(suf):
+                                    stem = rel_art[: -len(suf)]
+                                    if stem and stem.replace("/", ".") not in desired_modules:
+                                        ghost_stems.add(stem)
+                                    break
+                    for stem in sorted(ghost_stems):
+                        purged_artifacts.extend(purge_module_artifacts(rec.path, f"{stem}.lean"))
 
             for d in normalized_keep_dirs:
                 dir_path = rec.path / d

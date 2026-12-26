@@ -307,6 +307,7 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
         lazy_layers=lazy_layers,
         max_lazy_layers=args.max_lazy_layers,
+        max_promoted_layers=args.max_promoted_layers,
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -465,6 +466,7 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
     p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
+    p_srun.add_argument("--max-promoted-layers", type=int, help="Optional LRU cap on retained promoted layers on scratch (default: unlimited).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")

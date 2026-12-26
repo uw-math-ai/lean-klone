@@ -50,6 +50,12 @@ from .runtime import (
     read_process_tree_pss_bytes,
 )
 from .scratch import replace_file
+from .soundness import (
+    execute_axioms_inspection,
+    parse_axioms_output,
+    purge_reverse_import_closure_locked,
+    render_axioms_driver,
+)
 from .store import (
     ApiError,
     BlobStore,
@@ -120,6 +126,7 @@ class ServerConfig:
     min_ensure_scratch_free_bytes: int = 0
     lazy_layers: tuple[LazyLayerSpec, ...] = ()
     max_lazy_layers: int | None = None
+    max_promoted_layers: int | None = None
 
     def __post_init__(self) -> None:
         validate_layer_config(self.layers, self.lazy_layers, self.toolchains)
@@ -129,7 +136,7 @@ class ServerConfig:
             validate_positive_int(getattr(self, field_name), field_name)
         for opt_name in (
             "lsp_threads_per_session", "max_concurrent_checks", "ephemeral_slots_per_layer",
-            "max_lazy_layers", "mem_gb", "walltime_s", "lsp_cpus", "build_cpus_per_slot",
+            "max_lazy_layers", "max_promoted_layers", "mem_gb", "walltime_s", "lsp_cpus", "build_cpus_per_slot",
         ):
             val = getattr(self, opt_name)
             if val is not None:
@@ -162,6 +169,7 @@ class CompileServerEngine:
         limits_reader: Callable[[], HostResourceLimits] | None = None,
         session_pss_reader: Callable[[str, LeanLspSession], int] | None = None,
         env_builder: Callable[[Path, str, Sequence[Mapping[str, str]], Path, bool], None] | None = None,
+        axioms_runner: Callable[[Path, str, Path, float, tuple[int, ...]], tuple[int, str, str]] | None = None,
         on_drain: Callable[[], None] | None = None,
         on_shutdown: Callable[[], None] | None = None,
     ) -> None:
@@ -200,6 +208,7 @@ class CompileServerEngine:
         self._stopped = False
         self._memory_reader = memory_reader
         self._limits_reader = limits_reader
+        self._axioms_runner = axioms_runner
         self._on_drain = on_drain
         self._on_shutdown = on_shutdown
         self._memory_soft_limit_bytes: int | None = (
@@ -328,6 +337,9 @@ class CompileServerEngine:
         self, workspace_id: str, *, name: str | None = None, busy_wait_s: float | None = None
     ) -> dict[str, Any]:
         return self._layer_manager.promote_workspace_layer(workspace_id, name=name, busy_wait_s=busy_wait_s)
+
+    def delete_layer(self, name: str, *, toolchain: str | None = None) -> dict[str, Any]:
+        return self._layer_manager.delete_layer(name, toolchain=toolchain)
 
     # -- Workspace sync & analysis facade (delegated to WorkspaceSyncService) --
 
@@ -627,6 +639,48 @@ class CompileServerEngine:
                 break
             self._builds.pop(victim_id).log_path.unlink(missing_ok=True)
 
+    def inspect_axioms(
+        self,
+        workspace_id: str,
+        module: str,
+        declarations: Sequence[str],
+        *,
+        timeout_s: float = 60.0,
+        busy_wait_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect raw kernel axioms for declarations in a prebuilt module without policy decisions."""
+        self._require_not_draining()
+        self._touch_activity()
+        if timeout_s <= 0:
+            raise ApiError(400, "invalid_request", "timeout_s must be positive")
+        driver_source = render_axioms_driver(module, declarations)
+        norm_decls = list(dict.fromkeys(declarations))
+        rec = self._require_workspace(workspace_id)
+        eff_wait = self.config.default_busy_wait_s if busy_wait_s is None else float(busy_wait_s)
+        t0 = time.monotonic()
+
+        def _inc_oom() -> None:
+            with self._guard:
+                self._worker_oom_kills_total += 1
+
+        with rec.fs_lock, self._scheduler.acquire_non_build_access(workspace_id, wait_s=eff_wait):
+            lean_home = self.get_toolchain_path(rec.layer.toolchain)
+            cpu_slice = self.lsp_cpu_slice[:1] if self.lsp_cpu_slice else (0,)
+            decl_results = execute_axioms_inspection(
+                rec.path, module, driver_source, norm_decls,
+                lean_home=lean_home, timeout_s=float(timeout_s), cpu_slice=cpu_slice,
+                inbox=self.config.inbox, isolated=self.config.isolated,
+                axioms_runner=self._axioms_runner, oom_reader=self._current_oom_kills, on_oom_kill=_inc_oom,
+            )
+            rec.touch()
+            return {
+                "ok": True,
+                "workspace_id": workspace_id,
+                "module": module,
+                "declarations": decl_results,
+                "elapsed_s": round(time.monotonic() - t0, 4),
+            }
+
     def submit_build(
         self,
         workspace_id: str,
@@ -636,6 +690,7 @@ class CompileServerEngine:
         old: bool = True,
         timeout_s: float | None = None,
         supersede: bool = False,
+        invalidate_dependents_of: Sequence[str] | None = None,
     ) -> BuildJobInfo:
         """Enqueue an asynchronous isolated build in the fair per-workspace scheduler."""
         self._require_not_draining()
@@ -646,6 +701,12 @@ class CompileServerEngine:
         eff_timeout = self.config.default_build_timeout_s if timeout_s is None else float(timeout_s)
         if eff_timeout <= 0:
             raise ApiError(400, "invalid_request", "timeout_s must be positive")
+
+        inv_files: list[str] = []
+        if invalidate_dependents_of is not None:
+            if isinstance(invalidate_dependents_of, (str, bytes)) or not isinstance(invalidate_dependents_of, Sequence):
+                raise ApiError(400, "invalid_request", "invalidate_dependents_of must be a list of workspace-relative paths")
+            inv_files = [validate_workspace_relpath(f) for f in invalidate_dependents_of]
 
         if argv is not None:
             cmd = tuple(str(a) for a in argv)
@@ -665,6 +726,26 @@ class CompileServerEngine:
 
         if supersede:
             self._cancel_workspace_builds(workspace_id, reason="superseded")
+
+        if inv_files:
+            with rec.fs_lock, self._scheduler.acquire_non_build_access(
+                workspace_id, wait_s=self.config.default_busy_wait_s
+            ):
+                closure, _ = purge_reverse_import_closure_locked(rec, inv_files, lsp_pool=self._lsp_pool)
+            if argv is None and closure["affected_modules"]:
+                merged: list[str] = list(norm_targets)
+                seen_targets = set(merged)
+                for mod in closure["affected_modules"]:
+                    try:
+                        val_mod = validate_build_target(mod)
+                    except ValidationError as exc:
+                        raise ApiError(400, "invalid_request", str(exc)) from exc
+                    if val_mod not in seen_targets:
+                        seen_targets.add(val_mod)
+                        merged.append(val_mod)
+                norm_targets = tuple(merged)
+                base_cmd = ["lake", "--old", "build", "--no-ansi"] if old else ["lake", "build", "--no-ansi"]
+                cmd = tuple([*base_cmd, *norm_targets])
 
         build_id = f"b-{uuid.uuid4().hex[:12]}"
         log_path = self.builds_dir / f"{build_id}.log"
@@ -846,6 +927,7 @@ class CompileServerEngine:
             if rec is None:
                 raise ApiError(404, "workspace_not_found", f"workspace {workspace_id!r} not found")
             self._deleting_workspaces.add(workspace_id)
+            promoted_pin_key = self._layer_manager.pin_promoted_for_delete_locked(rec)
         try:
             rec.reclaim(
                 cancel_builds=lambda ws, r: self._cancel_workspace_builds(ws, reason=r),
@@ -860,6 +942,9 @@ class CompileServerEngine:
         finally:
             with self._guard:
                 self._deleting_workspaces.discard(workspace_id)
+                if promoted_pin_key is not None:
+                    self._layer_manager.unpin_promoted_locked(promoted_pin_key)
+        self._layer_manager.evict_promoted_layers_if_needed()
         self._layer_manager._evict_lazy_layers_if_needed()
         return {"ok": True, "deleted": workspace_id}
 
@@ -933,6 +1018,8 @@ class CompileServerEngine:
                 if ws_id not in busy_ws and rec.idle_seconds(now_mono=now) >= self.config.workspace_ttl_s:
                     with contextlib.suppress(ApiError):
                         self.delete_workspace(ws_id)
+
+        self._layer_manager.evict_promoted_layers_if_needed()
 
         if self.config.idle_timeout_s > 0:
             active_builds, queued_builds, _ = self._scheduler.stats()

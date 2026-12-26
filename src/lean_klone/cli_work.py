@@ -50,6 +50,15 @@ def _cmd_work_layers(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_work_delete_layer(args: argparse.Namespace) -> int:
+    res = _make_client(args).delete_layer(args.name, toolchain=args.toolchain)
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"deleted layer {res.get('deleted')} ({res.get('toolchain')})")
+    return 0
+
+
 def _cmd_work_workspaces(args: argparse.Namespace) -> int:
     _print_json({"ok": True, "workspaces": _make_client(args).list_workspaces()})
     return 0
@@ -181,6 +190,7 @@ def _cmd_work_goal(args: argparse.Namespace) -> int:
 def _cmd_work_build(args: argparse.Namespace) -> int:
     wc = _make_work_client(args)
     on_log = None if (args.json or args.no_wait) else (lambda chunk: sys.stderr.write(chunk))
+    inv_of = args.invalidate_dependents_of or None
     res = wc.build(
         args.targets,
         old=not args.no_old,
@@ -190,6 +200,7 @@ def _cmd_work_build(args: argparse.Namespace) -> int:
         poll_interval_s=args.poll_interval,
         on_log=on_log,
         auto_sync=not args.no_sync,
+        invalidate_dependents_of=inv_of,
     )
     if args.json:
         _print_json(res)
@@ -224,6 +235,35 @@ def _cmd_work_analyze(args: argparse.Namespace) -> int:
     )
     if res.get("recommended_build_targets"):
         print(f"recommended targets: {' '.join(res['recommended_build_targets'])}")
+    return 0
+
+
+def _cmd_work_axioms(args: argparse.Namespace) -> int:
+    if args.workspace and args.project is None:
+        res = _make_client(args).axioms(
+            args.workspace,
+            args.module,
+            args.declarations,
+            timeout_s=args.timeout,
+        )
+    else:
+        wc = _make_work_client(args)
+        res = wc.axioms(
+            args.module,
+            args.declarations,
+            timeout_s=args.timeout,
+            auto_sync=args.sync,
+        )
+    if args.json:
+        _print_json(res)
+        return 0
+    decls = res.get("declarations") or {}
+    for name, info in decls.items():
+        if not info.get("found"):
+            print(f"{name}: not found")
+        else:
+            axioms = info.get("axioms") or ()
+            print(f"{name}: {', '.join(axioms) if axioms else '(none)'}")
     return 0
 
 
@@ -345,6 +385,13 @@ def register_work_subcommands(sub: Any) -> None:
         _add_conn_args(sp)
         sp.set_defaults(func=wfn)
 
+    p_wdl = work_sub.add_parser("delete-layer", help="Delete an unreferenced promoted layer from the server.")
+    _add_conn_args(p_wdl)
+    p_wdl.add_argument("name", help="Promoted layer name to delete.")
+    p_wdl.add_argument("--toolchain", help="Optional toolchain tag when multiple layers share a name.")
+    p_wdl.add_argument("--json", action="store_true")
+    p_wdl.set_defaults(func=_cmd_work_delete_layer)
+
     p_wstat = work_sub.add_parser("status", help="Show resolved project, workspace, layer, and compile-server status.")
     _add_work_args(p_wstat)
     p_wstat.set_defaults(func=_cmd_work_status)
@@ -379,6 +426,13 @@ def register_work_subcommands(sub: Any) -> None:
     p_wbld = work_sub.add_parser("build", help="Auto-sync and run isolated Lake build for targets or `.lean` file paths.")
     _add_work_args(p_wbld)
     p_wbld.add_argument("targets", nargs="*", help="Lake target names (`Foo.Bar`) or `.lean` file paths (`Foo/Bar.lean`).")
+    p_wbld.add_argument(
+        "--invalidate-dependents-of",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Purge reverse-import closure of changed `.lean` file and append affected modules to build targets (repeatable).",
+    )
     p_wbld.add_argument("--no-sync", action="store_true", help="Skip automatic sync before building.")
     p_wbld.add_argument("--no-old", action="store_true", help="Run `lake build` instead of `lake --old build`.")
     p_wbld.add_argument("--no-supersede", action="store_true", help="Queue behind older builds instead of superseding them.")
@@ -392,6 +446,14 @@ def register_work_subcommands(sub: Any) -> None:
     p_wana.add_argument("files", nargs="*")
     p_wana.add_argument("--no-sync", action="store_true")
     p_wana.set_defaults(func=_cmd_work_analyze)
+
+    p_wax = work_sub.add_parser("axioms", help="Inspect raw kernel axioms for declarations in a prebuilt module (read-only, policy-free).")
+    _add_work_args(p_wax)
+    p_wax.add_argument("module", help="Lean module name (`Mod.Foo`) or `.lean` file path.")
+    p_wax.add_argument("declarations", nargs="+", help="Qualified Lean declaration names to inspect.")
+    p_wax.add_argument("--timeout", type=float, default=60.0)
+    p_wax.add_argument("--sync", action="store_true", help="Sync project files before running kernel axiom inspection.")
+    p_wax.set_defaults(func=_cmd_work_axioms)
 
     p_wmat = work_sub.add_parser("materialize", help="Materialize missing upstream package `.olean`s for a workspace.")
     _add_work_args(p_wmat)
