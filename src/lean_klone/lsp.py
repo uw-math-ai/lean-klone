@@ -32,6 +32,32 @@ WATCHED_FILE_DELETED = 3
 MAX_LSP_STDERR_BYTES = 4 * 1024 * 1024
 
 
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _incremental_text_change(old_text: str, new_text: str) -> dict[str, Any]:
+    """Compute a line-aligned ranged LSP edit so unchanged import headers stay cached."""
+    old_lines, new_lines = old_text.splitlines(keepends=True), new_text.splitlines(keepends=True)
+    prefix = 0
+    for a, b in zip(old_lines, new_lines):
+        if a != b:
+            break
+        prefix += 1
+    if prefix == 0:
+        return {"text": new_text}
+    if old_lines and old_lines[-1].endswith(("\n", "\r")):
+        end_line, end_char = len(old_lines), 0
+    elif old_lines:
+        end_line, end_char = len(old_lines) - 1, _utf16_len(old_lines[-1])
+    else:
+        end_line, end_char = 0, 0
+    return {
+        "range": {"start": {"line": prefix, "character": 0}, "end": {"line": end_line, "character": end_char}},
+        "text": "".join(new_lines[prefix:]),
+    }
+
+
 class LspCancelledError(Exception):
     """Raised when an in-flight LSP request is cancelled by the caller (e.g. client disconnect).
 
@@ -559,13 +585,14 @@ class LeanLspSession:
             self._versions[uri] = ver
             self._versions.move_to_end(uri)
             self._diagnostics[uri] = ()
+            change = _incremental_text_change(self._texts.get(uri, ""), text)
             self._send(
                 {
                     "jsonrpc": "2.0",
                     "method": "textDocument/didChange",
                     "params": {
                         "textDocument": {"uri": uri, "version": ver},
-                        "contentChanges": [{"text": text}],
+                        "contentChanges": [change],
                     },
                 }
             )

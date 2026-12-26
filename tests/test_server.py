@@ -4363,6 +4363,10 @@ while True:
                 (secret_dir / "leak.txt").write_text("LEAK\n", encoding="utf-8")
                 os.symlink(secret_file, ws1_build / "evil-ws-link")
                 os.symlink(secret_dir, ws1_build / "evil-ws-dir")
+                ws1_cfg = ws1_build.parent / "config" / "1"
+                ws1_cfg.mkdir(parents=True, exist_ok=True)
+                (ws1_cfg / "lakefile.olean").write_bytes(b"LAKEFILE-CFG-V2")
+                os.symlink(secret_file, ws1_cfg / "evil-cfg-link")
 
                 prom_res = cli1.promote_layer("ws1", name="warm-v2")
                 self.assertTrue(prom_res["ok"])
@@ -4377,6 +4381,12 @@ while True:
                     (promoted_dir / ".lake" / "build" / "lib" / "lean" / "UWCommons" / "Promoted.olean").read_bytes(),
                     b"PROMOTED-OLEAN-V2",
                 )
+                self.assertEqual(
+                    (promoted_dir / ".lake" / "config" / "1" / "lakefile.olean").read_bytes(),
+                    b"LAKEFILE-CFG-V2",
+                )
+                self.assertFalse((promoted_dir / ".lake" / "config" / "1" / "evil-cfg-link").exists())
+                self.assertFalse((promoted_dir / ".lake" / "config" / "1" / "evil-cfg-link").is_symlink())
 
                 # Also plant an untrusted symlink directly in promoted layer's .lake/build
                 # to verify export_promoted_layer strips symlinks on its own too.
