@@ -87,9 +87,10 @@ from .runtime import (
     Runner,
     read_cgroup_memory_bytes,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
 )
-from .scratch import atomic_publish_file, replace_file
+from .scratch import atomic_publish_file, replace_file, sweep_dead_server_dirs
 from .server import CompileServerEngine, ServerConfig
 from .slurm import CapacityAdvice, advise_cluster_capacity
 from .store import (
@@ -201,11 +202,13 @@ __all__ = [
     "purge_module_artifacts",
     "read_cgroup_memory_bytes",
     "read_host_resource_limits",
+    "read_process_tree_max_vmas",
     "read_process_tree_pss_bytes",
     "replace_file",
     "require_compute_node",
     "scan_workspace_manifest",
     "summarize_check_results",
+    "sweep_dead_server_dirs",
     "validate_build_target",
     "validate_hermetic_project_closure",
     "validate_identifier",

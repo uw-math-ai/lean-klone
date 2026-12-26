@@ -222,6 +222,8 @@ class ServerHealth:
     lsp_threads_per_session: int = 1
     pss_gb: float = 0.0
     load_1m: float | None = None
+    open_fds: int | None = None
+    peak_child_vmas: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -260,6 +262,8 @@ class ServerHealth:
             "lsp_threads_per_session": self.lsp_threads_per_session,
             "pss_gb": round(self.pss_gb, 3),
             "load_1m": None if self.load_1m is None else round(self.load_1m, 2),
+            "open_fds": self.open_fds,
+            "peak_child_vmas": self.peak_child_vmas,
         }
 
 
@@ -836,6 +840,18 @@ class _LspPool:
     def warm_workspace_ids(self) -> set[str]:
         with self._cond:
             return set(self._entries.keys())
+
+    def active_pids(self) -> list[int]:
+        """Return root PIDs of all currently alive warm LSP sessions (non-blocking)."""
+        with self._cond:
+            sessions = [e.session for e in self._entries.values()]
+        pids: list[int] = []
+        for sess in sessions:
+            if sess.is_alive():
+                pid = getattr(sess, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    pids.append(pid)
+        return pids
 
     def session_pss_map(self) -> dict[str, int]:
         with self._cond:

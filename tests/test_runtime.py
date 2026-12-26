@@ -16,6 +16,7 @@ from lean_klone.runtime import (
     _read_cgroup_v2_working_set,
     _with_affinity,
     read_host_resource_limits,
+    read_process_tree_max_vmas,
     read_process_tree_pss_bytes,
     scrub_container_env,
 )
@@ -112,6 +113,35 @@ class RuntimeTests(unittest.TestCase):
 
     def test_pss_reader(self) -> None:
         self.assertGreater(read_process_tree_pss_bytes(os.getpid()), 0)
+
+    def test_read_process_tree_max_vmas_synthetic_and_live(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_proc = Path(td)
+            # Root PID 100 -> children 101, 102; child 101 -> grandchild 103.
+            (fake_proc / "100" / "task" / "100").mkdir(parents=True)
+            (fake_proc / "100" / "task" / "100" / "children").write_text("101 102\n", encoding="ascii")
+            (fake_proc / "100" / "maps").write_text("a\nb\nc\nd\ne\n", encoding="ascii")
+
+            (fake_proc / "101" / "task" / "101").mkdir(parents=True)
+            (fake_proc / "101" / "task" / "101" / "children").write_text("103\n", encoding="ascii")
+            (fake_proc / "101" / "maps").write_text("m\n" * 42, encoding="ascii")
+
+            # Child 102 exists without a maps file (simulates exited/unreadable proc).
+            (fake_proc / "102" / "task" / "102").mkdir(parents=True)
+
+            # Grandchild 103 has the peak VMA count (120 lines, without trailing newline).
+            (fake_proc / "103" / "task" / "103").mkdir(parents=True)
+            (fake_proc / "103" / "maps").write_text("\n".join(f"map-{i}" for i in range(120)), encoding="ascii")
+
+            self.assertEqual(read_process_tree_max_vmas(100, proc_root=fake_proc), 120)
+            self.assertIsNone(read_process_tree_max_vmas(999, proc_root=fake_proc))
+            self.assertIsNone(read_process_tree_max_vmas(0, proc_root=fake_proc))
+
+        if Path("/proc/self/maps").is_file():
+            live_vmas = read_process_tree_max_vmas(os.getpid())
+            self.assertIsInstance(live_vmas, int)
+            assert live_vmas is not None
+            self.assertGreater(live_vmas, 0)
 
     def test_cgroup_working_set_subtracts_inactive_file_page_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
