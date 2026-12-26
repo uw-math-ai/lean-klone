@@ -1,0 +1,10 @@
+name = "lean-eval-verifier"
+version = "0.1.0"
+
+[[lean_lib]]
+name = "Verifier"
+
+[[lean_exe]]
+name = "lean-eval-verifier"
+root = "Main"
+supportInterpreter = true

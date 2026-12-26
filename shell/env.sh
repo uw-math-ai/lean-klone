@@ -156,6 +156,8 @@ inbox() (
     for var in ${!APPTAINER_@} ${!APPTAINERENV_@} ${!SINGULARITY_@} ${!SINGULARITYENV_@}; do
       unset "$var"
     done
+    local _dir_mode="ro"
+    if [[ "${INBOX_RW_DIR:-0}" == "1" ]]; then _dir_mode="rw"; fi
     flags=(
       --containall
       --cleanenv
@@ -163,7 +165,7 @@ inbox() (
       --net
       --network none
       --bind "${LEAN_HOME:?LEAN_HOME must be set}:${LEAN_HOME}:ro"
-      --bind "$dir:$dir:ro"
+      --bind "$dir:$dir:${_dir_mode}"
       --env "PATH=${LEAN_HOME}/bin:/usr/bin:/bin"
       --env "LAKE_NO_CACHE=1"
       --env "LAKE_ARTIFACT_CACHE=false"
@@ -183,6 +185,21 @@ inbox() (
     if [[ -d "$dir/.lake/packages" ]]; then
       pkg_real="$(cd "$dir/.lake/packages" && pwd -P)"
       flags+=(--bind "$pkg_real:$pkg_real:ro")
+    fi
+    if [[ -n "${INBOX_RW_BINDS:-}" || -n "${INBOX_OUT_DIR:-}" ]]; then
+      local _rw_list="${INBOX_RW_BINDS:-$INBOX_OUT_DIR}"
+      local _rw_real
+      while IFS= read -r path; do
+        [[ -z "$path" ]] && continue
+        [[ "$path" == *:* || "$path" == *,* ]] && die "invalid character in INBOX_RW_BINDS: $path"
+        [[ ! -L "$path" && -d "$path" ]] || die "INBOX_RW_BINDS must be a non-symlink directory: $path"
+        _rw_real="$(cd "$path" && pwd -P)"
+        [[ "$_rw_real" == "$LEAN_HOME" || "$_rw_real" == "$LEAN_HOME"/* || "$LEAN_HOME" == "$_rw_real"/* ]] && die "INBOX_RW_BINDS overlaps LEAN_HOME: $_rw_real"
+        if [[ "${INBOX_RW_DIR:-0}" != "1" ]]; then
+          [[ "$_rw_real" == "$dir" || "$_rw_real" == "$dir"/* || "$dir" == "$_rw_real"/* ]] && die "INBOX_RW_BINDS overlaps read-only project dir: $_rw_real"
+        fi
+        flags+=(--bind "$_rw_real:$_rw_real:rw")
+      done <<< "$_rw_list"
     fi
     if [[ -n "${INBOX_RO:-}" ]]; then
       while IFS= read -r path; do

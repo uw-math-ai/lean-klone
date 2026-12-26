@@ -664,6 +664,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     _register_server_subcommands(sub)
     register_work_subcommands(sub)
+    from .eval.cli import register_eval_subparser
+
+    register_eval_subparser(sub)
 
     return parser
 

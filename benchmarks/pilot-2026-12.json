@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "name": "general-lean-pilot-2026-12",
+  "description": "Six modern (December 2026) Lean 4 repositories covering verification, CS, harmonic analysis, number theory, and logic with concrete zero-LLM-judge grading.",
+  "tasks": [
+    {
+      "id": "strata-core-refactor",
+      "kind": "evaluate",
+      "domain": "verification-ir",
+      "description": "Open-ended refactoring, hypothesis weakening, and compile speedup on Strata (non-Mathlib Lean 4 verification platform), pinned right before real Dec 22, 2026 hypothesis-dropping commit aea42814.",
+      "repo_url": "https://github.com/strata-org/Strata",
+      "subdir": "",
+      "baseline_commit": "c889a287d80500d598ca59d982ace9c59aec71ca",
+      "reference_commit": "aea428149b77acdefa3963be491308f3aaaebefa",
+      "toolchain": "leanprover/lean4:v4.35.0",
+      "prompt": "Make this Lean 4 library better. You may optimize compile time and heartbeats, simplify and shorten proofs, strengthen theorems by dropping unnecessary hypotheses, remove verified duplicates, split or organize modules, and clean up warnings. Keep all public computational definitions (`def`, `inductive`, `structure`) semantically unchanged and ensure every original theorem remains entailed without `sorry` or unauthorized axioms.",
+      "eval_options": {
+        "libs": ["Strata"],
+        "strict_api": false,
+        "check_env": true,
+        "build_jobs": 8,
+        "measure_scope": "changed",
+        "repeats": 2,
+        "per_declaration": "changed",
+        "concurrent_jobs": 4
+      }
+    },
+    {
+      "id": "cedar-lean-improve",
+      "kind": "evaluate",
+      "domain": "security-verification",
+      "description": "Open-ended proof speedup, cleanup, and generalization on AWS Cedar's production Lean 4 formalization (`cedar-lean`, non-Mathlib, Lean v4.36.0).",
+      "repo_url": "https://github.com/cedar-policy/cedar-spec",
+      "subdir": "cedar-lean",
+      "baseline_commit": "031ba9512ee863f709a3497b19133da7186c64ab",
+      "reference_commit": null,
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "prompt": "Make this Lean 4 library better. You may optimize compile time and heartbeats, simplify and shorten proofs, strengthen theorems by dropping unnecessary hypotheses, remove verified duplicates, split or organize modules, and clean up warnings. Keep all public computational definitions (`def`, `inductive`, `structure`) semantically unchanged and ensure every original theorem remains entailed without `sorry` or unauthorized axioms.",
+      "eval_options": {
+        "libs": ["Cedar", "SymCC"],
+        "strict_api": false,
+        "check_env": true,
+        "repeats": 2,
+        "per_declaration": "changed",
+        "concurrent_jobs": 2
+      }
+    },
+    {
+      "id": "cslib-shake-cleanup",
+      "kind": "evaluate",
+      "domain": "cs-library",
+      "description": "Open-ended cleanup and import-graph / compile-cost optimization on Lean FRO's CSLib, pinned right before Dec 22, 2026 `lake shake` cleanup PR #1387.",
+      "repo_url": "https://github.com/leanprover/cslib",
+      "subdir": "",
+      "baseline_commit": "f2d2f7df9244603c6473a12a37ed06e1898f8f91",
+      "reference_commit": "b4c4db6e49352b4aafc625fd2a1e793002aca4dd",
+      "toolchain": "leanprover/lean4:v4.38.0-rc2",
+      "prompt": "Make this Lean 4 library better. You may trim unnecessary imports, optimize compile time and heartbeats, simplify proofs, strengthen theorems by dropping unnecessary hypotheses, remove verified duplicates, and clean up warnings. Keep all public computational definitions semantically unchanged and ensure every original theorem remains entailed without `sorry` or unauthorized axioms.",
+      "eval_options": {
+        "strict_api": false,
+        "check_env": true,
+        "repeats": 2,
+        "per_declaration": "changed",
+        "concurrent_jobs": 2
+      }
+    },
+    {
+      "id": "carleson-hyp-cleanup",
+      "kind": "evaluate",
+      "domain": "harmonic-analysis",
+      "description": "Open-ended Mathlib-scale generalization and compile speedup on Carleson, pinned right before Dec 21, 2026 PRs #718-#720 removing AEStronglyMeasurable/AEMeasurable hypotheses.",
+      "repo_url": "https://github.com/fpvandoorn/carleson",
+      "subdir": "",
+      "baseline_commit": "1424949aa8a324f12a35c8a8540bcdd4adae1fce",
+      "reference_commit": "21c44d01f5f4148bee797a01d9788ac55d998b5e",
+      "toolchain": "leanprover/lean4:v4.37.0-rc2",
+      "prompt": "Make this Lean 4 library better. You may optimize compile time and heartbeats, strengthen theorems by dropping unnecessary measurability or integrability hypotheses, remove verified duplicates already in Mathlib, and clean up proofs. Keep all public computational definitions semantically unchanged and ensure every original theorem remains entailed without `sorry` or unauthorized axioms.",
+      "eval_options": {
+        "strict_api": false,
+        "check_env": true,
+        "auto_full_baseline": false,
+        "repeats": 2,
+        "per_declaration": "changed",
+        "concurrent_jobs": 2
+      }
+    },
+    {
+      "id": "flt-v436-to-v437-port",
+      "kind": "port",
+      "domain": "number-theory",
+      "description": "Cross-toolchain Mathlib port of Imperial College London's FLT from v4.36.0 to v4.37.0-rc1 (ground-truth human PR #1223, Dec 21, 2026).",
+      "repo_url": "https://github.com/ImperialCollegeLondon/FLT",
+      "subdir": "",
+      "baseline_commit": "c507a322670425d83dfe50d92647a4a3a6e35812",
+      "reference_commit": "86225c8a025d5407116db2fa120845c56600b885",
+      "toolchain": "leanprover/lean4:v4.36.0",
+      "target_toolchain": "leanprover/lean4:v4.37.0-rc1",
+      "prompt": "Port this Lean 4 repository from `leanprover/lean4:v4.36.0` to `leanprover/lean4:v4.37.0-rc1` (and the matching Mathlib revision). All existing declarations and theorem statements must preserve their kernel meaning (modulo authenticated deprecated Mathlib aliases) without introducing `sorry` or unauthorized axioms.",
+      "eval_options": {}
+    },
+    {
+      "id": "foundation-lk-gate",
+      "kind": "gate",
+      "domain": "mathematical-logic",
+      "description": "Maintainer API preparation on FormalizedFormalLogic/Foundation right before Dec 23, 2026 Craig-Lyndon interpolation PR #1075 (theorems from #1075 serve as held-out targets).",
+      "repo_url": "https://github.com/FormalizedFormalLogic/Foundation",
+      "subdir": "",
+      "baseline_commit": "a26aba0dd80bfc51158d89c20684510873f5146b",
+      "reference_commit": "dcda8ec41e3760db2be9c012f4f02eb046fd7c88",
+      "toolchain": "leanprover/lean4:v4.37.0",
+      "prompt": "Prepare and improve this Lean 4 logic library's API and reusable lemmas for FirstOrder/LK without breaking any existing declarations, statements, or definitions, and without introducing `sorry` or new axioms.",
+      "eval_options": {
+        "allow_defeq": true
+      }
+    }
+  ]
+}
