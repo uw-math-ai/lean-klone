@@ -884,6 +884,9 @@ class LayerManager:
                     src_build = rec.path / ".lake" / "build"
                     if src_build.is_dir() and not src_build.is_symlink():
                         copy_tree_skipping_symlinks(src_build, dst_lake / "build")
+                    src_config = rec.path / ".lake" / "config"
+                    if src_config.is_dir() and not src_config.is_symlink():
+                        copy_tree_skipping_symlinks(src_config, dst_lake / "config")
                     if shared_pkgs is not None:
                         os.symlink(shared_pkgs, dst_lake / "packages")
                     elif (rec.path / ".lake" / "packages").is_dir():

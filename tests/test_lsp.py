@@ -1184,6 +1184,81 @@ while True:
                         ],
                     )
 
+    def test_ranged_did_change_preserves_unchanged_header_prefix(self) -> None:
+        from lean_klone.lsp import _incremental_text_change
+
+        old = "import Mathlib\n\ntheorem t1 : True := trivial\n"
+        new = "import Mathlib\n\ntheorem t2 : 1 + 1 = 2 := rfl\n"
+        chg = _incremental_text_change(old, new)
+        self.assertEqual(
+            chg,
+            {
+                "range": {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}},
+                "text": "theorem t2 : 1 + 1 = 2 := rfl\n",
+            },
+        )
+        # Changing line 0 falls back to full-document replacement.
+        self.assertEqual(_incremental_text_change(old, "import Std\n\ntheorem t2 : True := trivial\n"), {"text": "import Std\n\ntheorem t2 : True := trivial\n"})
+        # Non-BMP characters without trailing newline compute UTF-16 end character.
+        chg_u16 = _incremental_text_change("import Mathlib\n-- 𝔽", "import Mathlib\n-- ok")
+        self.assertEqual(chg_u16["range"], {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}})
+
+        # Wire test: LeanLspSession sends ranged contentChanges when header is unchanged.
+        rec_lsp = r"""
+import json, sys
+log_path = sys.argv[1]
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+def read():
+    hdr = b""
+    while not hdr.endswith(b"\r\n\r\n"):
+        b = sys.stdin.buffer.read(1)
+        if not b: return None
+        hdr += b
+    n = next(int(ln.split(":",1)[1].strip()) for ln in hdr.decode("ascii").split("\r\n") if ln.lower().startswith("content-length:"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+docs = {}
+while True:
+    msg = read()
+    if msg is None: break
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif m == "exit":
+        break
+    elif m == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["version"]
+    elif m == "textDocument/didChange":
+        td = msg["params"]["textDocument"]
+        docs[td["uri"]] = td["version"]
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg["params"]["contentChanges"]) + "\n")
+    elif m == "textDocument/waitForDiagnostics":
+        uri = msg["params"]["uri"]
+        send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "version": docs[uri], "diagnostics": []}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            proj.mkdir()
+            log_file = root / "changes.jsonl"
+            srv = root / "rec_lsp.py"
+            srv.write_text(rec_lsp, encoding="utf-8")
+            (proj / "Scratch.lean").write_text(old, encoding="utf-8")
+            with LeanLspSession(proj, server_argv=[sys.executable, str(srv), str(log_file)], init_timeout=10.0) as sess:
+                self.assertTrue(sess.check("Scratch.lean").ok)
+                (proj / "Scratch.lean").write_text(new, encoding="utf-8")
+                self.assertTrue(sess.check("Scratch.lean").ok)
+            logged = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(logged), 1)
+            self.assertEqual(logged[0][0]["range"]["start"], {"line": 2, "character": 0})
+
 
 if __name__ == "__main__":
     unittest.main()
