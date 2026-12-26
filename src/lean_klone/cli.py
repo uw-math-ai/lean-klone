@@ -307,6 +307,8 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         min_ensure_scratch_free_bytes=int(args.min_ensure_scratch_free_gb * (1024**3)),
         lazy_layers=lazy_layers,
         max_lazy_layers=args.max_lazy_layers,
+        blob_ttl_s=args.blob_ttl,
+        max_blob_store_bytes=int(args.max_blob_store_gb * (1024**3)),
     )
     server = CompileHttpServer(cfg)
     server.serve_forever()
@@ -387,6 +389,12 @@ def _cmd_server_shutdown(args: argparse.Namespace) -> int:
 
 
 def _cmd_server_proxy(args: argparse.Namespace) -> int:
+    if args.listen_port is not None and is_login_node() and not args.allow_login_tcp:
+        raise ValidationError(
+            "refusing unauthenticated loopback TCP (--listen-port) on a shared login node: "
+            "use --listen-socket <path> (0600 inside a 0700 directory) instead, "
+            "or pass --allow-login-tcp explicitly for debugging"
+        )
     proxy = RolloverProxyServer(
         pointer_file=args.pointer_file,
         listen_socket=args.listen_socket,
@@ -465,6 +473,8 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
     p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
+    p_srun.add_argument("--blob-ttl", type=float, default=0.0, help="Prune cached sync blobs older than this many seconds (0 disables).")
+    p_srun.add_argument("--max-blob-store-gb", type=float, default=0.0, help="Cap on-disk sync blob store size in GiB, pruning oldest blobs first (0 disables).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
@@ -538,6 +548,11 @@ def _register_server_subcommands(sub: Any) -> None:
     listen_grp.add_argument("--listen-socket", type=Path, help="Local Unix domain socket path to listen on.")
     listen_grp.add_argument("--listen-port", type=int, help="Local loopback TCP port to listen on.")
     p_sproxy.add_argument("--listen-host", default="127.0.0.1", help="TCP bind host when using --listen-port (default: 127.0.0.1).")
+    p_sproxy.add_argument(
+        "--allow-login-tcp",
+        action="store_true",
+        help="Allow --listen-port loopback TCP binding on a shared login node (debugging only; prefer --listen-socket).",
+    )
     p_sproxy.add_argument("--ssh-target", help="Optional SSH destination (e.g. 'klone' or 'auto') for managed SSH Unix-socket forwarding.")
     p_sproxy.add_argument("--poll-interval", type=float, default=1.0, help="Pointer file poll interval in seconds (default: 1.0).")
     p_sproxy.set_defaults(func=_cmd_server_proxy)

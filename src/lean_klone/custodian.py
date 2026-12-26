@@ -576,6 +576,7 @@ class _LspEntry:
     op_lock: threading.Lock = field(default_factory=threading.Lock)
     in_use: int = 0
     evicted: bool = False
+    force_killed: bool = False
     last_used_mono: float = field(default_factory=time.monotonic)
 
 
@@ -954,6 +955,18 @@ class _LspPool:
         except RuntimeError:
             broken = True
             raise
+        except TimeoutError:
+            if not entry.session.is_alive() or getattr(entry.session, "needs_recycle", False):
+                broken = True
+            raise
+        except BaseException as exc:
+            if (
+                not entry.session.is_alive()
+                or getattr(entry.session, "needs_recycle", False)
+                or isinstance(getattr(exc, "__cause__", None), RuntimeError)
+            ):
+                broken = True
+            raise
         finally:
             close_now: LeanLspSession | None = None
             with self._cond:
@@ -1008,8 +1021,10 @@ class _LspPool:
                 with contextlib.suppress(Exception):
                     close_now.close()
 
-    def evict(self, ws_id: str, *, only_if_idle: bool = False) -> bool:
+    def evict(self, ws_id: str, *, only_if_idle: bool = False, force_kill: bool = False) -> bool:
         close_now: LeanLspSession | None = None
+        kill_now: LeanLspSession | None = None
+        did_force_kill = False
         with self._cond:
             if ws_id in self._spawning_ws and not only_if_idle:
                 self._evicted_while_spawning.add(ws_id)
@@ -1018,16 +1033,25 @@ class _LspPool:
                 return ws_id in self._spawning_ws and not only_if_idle
             if only_if_idle and entry.in_use > 0:
                 return False
+            was_evicted = entry.evicted
             entry.evicted = True
-            self.evictions += 1
+            if not was_evicted:
+                self.evictions += 1
             if entry.in_use == 0:
                 self._entries.pop(ws_id, None)
                 close_now = entry.session
+            elif force_kill and not entry.force_killed:
+                entry.force_killed = True
+                kill_now = entry.session
+                did_force_kill = True
             self._cond.notify_all()
         if close_now is not None:
             with contextlib.suppress(Exception):
                 close_now.close()
-        return True
+        elif kill_now is not None:
+            with contextlib.suppress(Exception):
+                kill_now.force_kill()
+        return (not was_evicted) or did_force_kill
 
     def evict_idle_older_than(self, max_idle_s: float, now: float | None = None) -> list[str]:
         """Evict idle (`in_use == 0`) LSP sessions unused for at least `max_idle_s` seconds."""
