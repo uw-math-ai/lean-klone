@@ -104,6 +104,86 @@ class ShellRuntimeTests(unittest.TestCase):
             self.assertIn(f"--bind {shared_pkgs}:{shared_pkgs}:ro", sym_res.stdout)
             self.assertNotIn(f"--bind {proj_sym / '.lake/packages'}:", sym_res.stdout)
 
+    def test_isolated_inbox_binds_symlinked_lake_build_and_config_ro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_apptainer = root / "fake-apptainer"
+            fake_apptainer.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo \"ARGV:$*\"\n",
+                encoding="utf-8",
+            )
+            fake_apptainer.chmod(fake_apptainer.stat().st_mode | stat.S_IXUSR)
+
+            lean_home = root / "toolchains/v4.36.0"
+            lean_home.mkdir(parents=True)
+
+            # External real targets for symlinked .lake/build (dir) and .lake/config (file).
+            real_build = (root / "shared-build").resolve()
+            real_build.mkdir(parents=True)
+            real_config_file = (root / "shared-config" / "config.json").resolve()
+            real_config_file.parent.mkdir(parents=True)
+            real_config_file.write_text("{}\n", encoding="utf-8")
+
+            ws = root / "ws-sym"
+            (ws / ".lake").mkdir(parents=True)
+            os.symlink(real_build, ws / ".lake/build")
+            os.symlink(real_config_file, ws / ".lake/config")
+
+            env = {
+                **os.environ,
+                "LEAN_KLONE_ASSET_ROOT": str(root / "assets"),
+                "LEAN_KLONE_PROJECT_ROOT": str(root / "project"),
+                "LEAN_KLONE_SCRATCH": str(root / "scr"),
+                "LEAN_KLONE_TMPDIR": str(root / "tmp"),
+                "LEAN_KLONE_SIF": str(root / "noble-scm.sif"),
+                "LEAN_KLONE_ENV_SH": str(ENV_SH),
+                "APPTAINER_BIN": str(fake_apptainer),
+                "LEAN_HOME": str(lean_home),
+            }
+            res = subprocess.run(
+                [str(INBOX_BIN), "--isolated", str(ws), "lake", "serve"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(f"--bind {real_build}:{real_build}:ro", res.stdout)
+            self.assertIn(f"--bind {real_config_file}:{real_config_file}:ro", res.stdout)
+            self.assertNotIn(f"--bind {ws / '.lake/build'}:", res.stdout)
+            self.assertNotIn(f"--bind {ws / '.lake/config'}:", res.stdout)
+
+            # Also verify symlinked .lake/config pointing to a directory.
+            real_config_dir = (root / "shared-config-dir").resolve()
+            real_config_dir.mkdir(parents=True)
+            ws_dir_cfg = root / "ws-sym-dir"
+            (ws_dir_cfg / ".lake").mkdir(parents=True)
+            os.symlink(real_build, ws_dir_cfg / ".lake/build")
+            os.symlink(real_config_dir, ws_dir_cfg / ".lake/config")
+            res_dir = subprocess.run(
+                [str(INBOX_BIN), "--isolated", str(ws_dir_cfg), "lake", "serve"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_dir.returncode, 0, res_dir.stderr)
+            self.assertIn(f"--bind {real_build}:{real_build}:ro", res_dir.stdout)
+            self.assertIn(f"--bind {real_config_dir}:{real_config_dir}:ro", res_dir.stdout)
+
+            # Non-symlinked local .lake/build and .lake/config should not add redundant :ro binds.
+            ws_local = root / "ws-local"
+            (ws_local / ".lake/build").mkdir(parents=True)
+            (ws_local / ".lake/config").write_text("{}\n", encoding="utf-8")
+            res_local = subprocess.run(
+                [str(INBOX_BIN), "--isolated", str(ws_local), "lake", "serve"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_local.returncode, 0, res_local.stderr)
+            self.assertNotIn(f"--bind {ws_local.resolve() / '.lake/build'}:", res_local.stdout)
+            self.assertNotIn(f"--bind {ws_local.resolve() / '.lake/config'}:", res_local.stdout)
+
     def test_base_layer_setup_refreshes_package_git_index(self) -> None:
         if subprocess.run(["which", "git"], capture_output=True).returncode != 0:
             self.skipTest("git not available")

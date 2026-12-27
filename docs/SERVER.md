@@ -204,16 +204,43 @@ The `compile-server` Slurm template (`lean-klone job render compile-server`) enf
 
 ---
 
-## 9. CLI Reference (`lean-klone server` & `lean-klone work`)
+## 9. CLI Reference (`lean-klone serve`, `lean-klone server` & `lean-klone work`)
 
-### Server commands (`lean-klone server ...`)
+### Rust Daemon Backend (`--backend rust`) & Python Burn-In Fallback
 
-- `lean-klone server run` — key flags:
-  - Required: `--work-root`, `--socket`, `--toolchain TAG=PATH` (repeatable), plus `--layer NAME:TC=PATH` and/or `--lazy-layer NAME:TC=ARCHIVE`
-  - Isolation & discovery: `--inbox`, `--isolated`, `--ready-file`, `--pointer-file`, `--job-id`, `--walltime-s`, `--mem-gb`
-  - CPU & concurrency: `--lsp-cpus`, `--build-slots`, `--build-cpus-per-slot`, `--max-lsp-sessions`, `--lsp-threads-per-session`, `--max-concurrent-checks`, `--ephemeral-slots-per-layer`, `--max-open-files`, `--max-queued-builds`, `--max-pending-checks-per-workspace`
+During burn-in, `lean-klone serve` (and `lean-klone server run` / `lean-klone job render compile-server`) defaults to `--backend python` (`CompileHttpServer`) so existing scripts and Slurm workflows remain unchanged. Pass `--backend rust` (or set `LEAN_KLONE_BACKEND=rust`) to exec the compiled Rust `lean-server` daemon instead:
+
+- **Binary resolution order:**
+  1. Explicit `--rust-bin PATH`
+  2. `LEAN_KLONE_RUST_BIN` environment variable
+  3. `<asset_root>/bin/lean-server` (`LEAN_KLONE_ASSET_ROOT` or `lean-klone.toml`)
+  4. `lean-server` on `PATH`
+- **Flag translation:** `--layer` / `--base-layer` (`NAME:TC=PATH` or `NAME=PATH`) maps to `--project NAME=PATH`; `--inbox PATH` maps to `--sandbox inbox --inbox PATH`; `--socket PATH` (without `--host`/`--port`) passes `--host "" --port 0` so `lean-server` binds strictly to the Unix domain socket with zero TCP exposure; TCP listeners (`--host`/`--port`) optionally accept `--token` or `--token-file`.
+- **Slurm `compile-server --backend rust`:** Stages `shell/inbox` and `shell/env.sh` onto node-local `/scr` (`$SERVER_ROOT/shell/`) and launches `lean-klone serve --backend "${LEAN_KLONE_BACKEND:-rust}" ...`, so operators can fall back immediately at submission time via `sbatch --export=ALL,LEAN_KLONE_BACKEND=python compile-server.job`.
+
+```bash
+# Direct compute-node launch with Rust backend over Unix socket
+lean-klone serve --backend rust --rust-bin /gscratch/amath/$USER/lean-klone/bin/lean-server \
+    --work-root /scr/$USER/lean-klone/server/manual \
+    --socket /scr/$USER/lean-klone/server/manual/api.sock \
+    --toolchain v4.36.0=/scr/$USER/lean-klone/toolchains/v4.36.0 \
+    --layer uw-commons:v4.36.0=/scr/$USER/lean-klone/layers/uw-commons-abc123 \
+    --inbox /path/to/lean-klone/shell/inbox --isolated
+
+# Render a Slurm compile-server job using the Rust backend (with LEAN_KLONE_BACKEND=python fallback)
+lean-klone job render compile-server --backend rust --toolchain v4.36.0 \
+    --base-layer uw-commons-v4360 --out compile-server-rust.job
+```
+
+### Server commands (`lean-klone serve` & `lean-klone server ...`)
+
+- `lean-klone serve` / `lean-klone server run` — key flags:
+  - Backend: `--backend {python,rust}` (default `python`, or `LEAN_KLONE_BACKEND`), `--rust-bin PATH` (or `LEAN_KLONE_RUST_BIN`)
+  - Required: `--work-root`, `--socket` (or `--host`/`--port` on `--backend rust`), `--toolchain TAG=PATH` (repeatable; required on `--backend python`), plus `--layer` / `--base-layer` and/or `--lazy-layer NAME:TC=ARCHIVE`
+  - Auth & isolation (Rust/Python): `--token`, `--token-file`, `--sandbox {auto,bwrap,direct,inbox}`, `--inbox`, `--isolated`, `--extra-ro-bind`, `--ready-file`, `--pointer-file`, `--job-id`, `--walltime-s`, `--mem-gb`
+  - CPU & concurrency: `--lsp-cpus`, `--build-slots`, `--build-cpus-per-slot`, `--build-memory-headroom-mb`, `--max-lsp-sessions`, `--lsp-threads-per-session` (`--lsp-threads`), `--max-concurrent-checks`, `--ephemeral-slots-per-layer`, `--max-open-files`, `--max-queued-builds`, `--max-pending-checks-per-workspace`
   - LSP & ephemeral guards: `--lsp-idle-ttl`, `--file-idle-ttl`, `--lsp-max-memory-mb`, `--lsp-max-heartbeats`, `--lsp-dependency-build-mode {always,once,never}`, `--ephemeral-cache-size`
-  - Memory, scratch & GC: `--memory-soft-limit-pct`, `--max-lsp-session-mem-pct`, `--min-scratch-free-gb`, `--idle-timeout`, `--workspace-ttl`, `--max-lazy-layers`, `--max-promoted-layers`, `--promoted-layers-export-dir`, `--sweep-dead-servers`, `--blob-ttl`, `--max-blob-store-gb`
+  - Memory, scratch & GC: `--memory-soft-limit-pct`, `--max-lsp-session-mem-pct`, `--max-session-mem-mb`, `--min-scratch-free-gb`, `--idle-timeout`, `--workspace-ttl`, `--max-lazy-layers`, `--max-promoted-layers`, `--promoted-layers-export-dir`, `--sweep-dead-servers`, `--blob-ttl`, `--max-blob-store-gb`
   - Provisioning & telemetry: `--auto-materialize-imports`, `--materialize-timeout`, `--lake-config-file`, `--toolchain-packs-dir`, `--max-ensure-mem-pct`, `--min-ensure-scratch-free-gb`, `--trace-jsonl`, `--trace-blob-dir`, `--metrics-jsonl`, `--metrics-interval`
 - `lean-klone server advise [--project PATH] [--toolchain TAG] [--account amath] [--min-scratch-gb 25] [--max-mem-pct 75] [--json]`
 - `lean-klone server proxy --pointer-file PATH (--listen-socket PATH | --listen-port PORT) [--listen-host 127.0.0.1] [--allow-login-tcp] [--ssh-target TARGET] [--poll-interval 1.0]`

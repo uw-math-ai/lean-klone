@@ -184,6 +184,16 @@ inbox() (
       pkg_real="$(cd "$dir/.lake/packages" && pwd -P)"
       flags+=(--bind "$pkg_real:$pkg_real:ro")
     fi
+    if [[ -L "$dir/.lake/build" && -d "$dir/.lake/build" ]]; then
+      local build_real
+      build_real="$(cd "$dir/.lake/build" && pwd -P)"
+      flags+=(--bind "$build_real:$build_real:ro")
+    fi
+    if [[ -L "$dir/.lake/config" && -e "$dir/.lake/config" ]]; then
+      local cfg_real
+      cfg_real="$(readlink -f "$dir/.lake/config")"
+      flags+=(--bind "$cfg_real:$cfg_real:ro")
+    fi
     if [[ -n "${INBOX_RO:-}" ]]; then
       while IFS= read -r path; do
         [[ -z "$path" ]] || flags+=(--bind "$path:$path:ro")

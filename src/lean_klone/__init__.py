@@ -91,6 +91,14 @@ from .packs import (
     verify_pack_tar,
 )
 from .proxy import PointerTarget, RolloverProxyServer
+from .rust_backend import (
+    DEFAULT_BACKEND,
+    VALID_BACKENDS,
+    build_rust_serve_argv,
+    exec_rust_daemon,
+    resolve_backend,
+    resolve_rust_binary,
+)
 from .runtime import (
     HostResourceLimits,
     Runner,
@@ -146,6 +154,7 @@ __all__ = [
     "CompileHttpServer",
     "CompileServerClient",
     "CompileServerEngine",
+    "DEFAULT_BACKEND",
     "DEFAULT_FORBIDDEN_TRACE_PREFIXES",
     "DirectSourceTree",
     "HostResourceLimits",
@@ -181,6 +190,7 @@ __all__ = [
     "TraceNormalizePolicy",
     "TrustedBaseLayer",
     "UntrustedDerivedLayer",
+    "VALID_BACKENDS",
     "ValidationError",
     "WATCHED_FILE_CHANGED",
     "WATCHED_FILE_CREATED",
@@ -193,6 +203,7 @@ __all__ = [
     "advise_cluster_capacity",
     "allocate_server_cpu_slices",
     "atomic_publish_file",
+    "build_rust_serve_argv",
     "check_layer_compatibility",
     "classify_error_blame",
     "classify_worker_failure",
@@ -202,6 +213,7 @@ __all__ = [
     "copy_tree_skipping_symlinks",
     "detect_layer_artifact_mode",
     "discover_exported_promoted_layers",
+    "exec_rust_daemon",
     "export_promoted_layer_archive",
     "extract_archive_portable",
     "extract_lean_imports",
@@ -226,6 +238,8 @@ __all__ = [
     "render_axioms_driver",
     "replace_file",
     "require_compute_node",
+    "resolve_backend",
+    "resolve_rust_binary",
     "scan_promoted_layer_exports",
     "scan_workspace_manifest",
     "summarize_check_results",

@@ -32,6 +32,14 @@ from .packs import (
     verify_pack_tar,
 )
 from .proxy import RolloverProxyServer
+from .rust_backend import (
+    DEFAULT_BACKEND,
+    VALID_BACKENDS,
+    VALID_SANDBOX_MODES,
+    build_rust_serve_argv_from_namespace,
+    exec_rust_daemon,
+    resolve_backend,
+)
 from .server import ServerConfig
 from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
 from .store import LazyLayerSpec, TrustedBaseLayer
@@ -192,6 +200,8 @@ def _cmd_job_render(args: argparse.Namespace) -> int:
         raise ValidationError("--base-layer is only supported for 'compile-server' jobs")
     if args.pointer_file and args.kind != "compile-server":
         raise ValidationError("--pointer-file is only supported for 'compile-server' jobs")
+    if (args.backend != DEFAULT_BACKEND or args.rust_bin is not None) and args.kind != "compile-server":
+        raise ValidationError("--backend and --rust-bin are only supported for 'compile-server' jobs")
     cfg: KloneConfig = load_config(args.config)
     script = render_job_script(
         args.kind,
@@ -204,6 +214,8 @@ def _cmd_job_render(args: argparse.Namespace) -> int:
         shell_dir=args.shell_dir,
         use_ckpt=args.ckpt,
         pointer_file=args.pointer_file,
+        backend=args.backend,
+        rust_bin=args.rust_bin,
     )
     if args.out:
         out_path = Path(args.out)
@@ -269,8 +281,27 @@ def _parse_lazy_layer_binding(raw: str) -> LazyLayerSpec:
 
 def _cmd_server_run(args: argparse.Namespace) -> int:
     require_compute_node()
+    backend = resolve_backend(args.backend)
+    if backend == "rust":
+        argv = build_rust_serve_argv_from_namespace(args)
+        return exec_rust_daemon(argv)
+
+    if args.socket is None:
+        raise ValidationError("--socket is required when using --backend python")
+    if args.host is not None or args.port is not None:
+        raise ValidationError(
+            "--host/--port TCP binding is only supported with --backend rust; use --socket with --backend python"
+        )
+    if args.token is not None or args.token_file is not None:
+        raise ValidationError(
+            "--token/--token-file is only supported with --backend rust; --backend python uses 0700 Unix sockets"
+        )
+    if not args.toolchain:
+        raise ValidationError("--toolchain TAG=PATH is required when using --backend python")
+
     toolchains = dict(_parse_toolchain_binding(item) for item in args.toolchain)
-    layers = tuple(_parse_layer_binding(item) for item in (args.layer or ()))
+    raw_layers = tuple(args.base_layer or ()) + tuple(args.layer or ())
+    layers = tuple(_parse_layer_binding(item) for item in raw_layers)
     lazy_layers = tuple(_parse_lazy_layer_binding(item) for item in (args.lazy_layer or ()))
     cfg = ServerConfig(
         work_root=args.work_root,
@@ -285,9 +316,9 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         walltime_s=args.walltime_s,
         mem_gb=args.mem_gb,
         lsp_cpus=args.lsp_cpus,
-        build_slots=args.build_slots,
+        build_slots=1 if args.build_slots is None else args.build_slots,
         build_cpus_per_slot=args.build_cpus_per_slot,
-        max_lsp_sessions=args.max_lsp_sessions,
+        max_lsp_sessions=2 if args.max_lsp_sessions is None else args.max_lsp_sessions,
         lsp_threads_per_session=args.lsp_threads_per_session,
         max_concurrent_checks=args.max_concurrent_checks,
         ephemeral_slots_per_layer=args.ephemeral_slots_per_layer,
@@ -295,17 +326,20 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
         max_queued_builds=args.max_queued_builds,
         default_build_timeout_s=args.build_timeout,
         memory_soft_limit_pct=args.memory_soft_limit_pct,
-        max_lsp_session_mem_pct=args.max_lsp_session_mem_pct,
+        max_lsp_session_mem_pct=35 if args.max_lsp_session_mem_pct is None else args.max_lsp_session_mem_pct,
+        max_lsp_session_mem_bytes=(
+            args.max_session_mem_mb * 1024 * 1024 if args.max_session_mem_mb is not None else None
+        ),
         min_scratch_free_bytes=int(args.min_scratch_free_gb * (1024**3)),
         idle_timeout_s=args.idle_timeout,
-        workspace_ttl_s=args.workspace_ttl,
-        lsp_idle_ttl_s=args.lsp_idle_ttl,
-        file_idle_ttl_s=args.file_idle_ttl,
+        workspace_ttl_s=1800.0 if args.workspace_ttl is None else args.workspace_ttl,
+        lsp_idle_ttl_s=0.0 if args.lsp_idle_ttl is None else args.lsp_idle_ttl,
+        file_idle_ttl_s=0.0 if args.file_idle_ttl is None else args.file_idle_ttl,
         lsp_max_memory_mb=args.lsp_max_memory_mb,
         lsp_max_heartbeats=args.lsp_max_heartbeats,
         lsp_dependency_build_mode=args.lsp_dependency_build_mode,
         max_pending_checks_per_workspace=args.max_pending_checks_per_workspace,
-        ephemeral_cache_size=args.ephemeral_cache_size,
+        ephemeral_cache_size=256 if args.ephemeral_cache_size is None else args.ephemeral_cache_size,
         auto_materialize_imports=args.auto_materialize_imports,
         materialize_timeout_s=args.materialize_timeout,
         lake_config_file=args.lake_config_file,
@@ -477,34 +511,53 @@ def _register_layer_subcommands(sub: Any) -> None:
     p_lc2.set_defaults(func=_cmd_layer_compose)
 
 
-def _register_server_subcommands(sub: Any) -> None:
-    p_srv = sub.add_parser("server", help="Compute-node Lean 4 compile & incremental LSP server over Unix socket.")
-    srv_sub = p_srv.add_subparsers(dest="server_cmd", required=True)
-    p_srun = srv_sub.add_parser("run", help="Run the compile server inside a Klone Slurm allocation.")
+def _add_server_run_args(p_srun: Any) -> None:
+    p_srun.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default=None,
+        help="Server backend: 'python' (default burn-in fallback) or 'rust' (overrides LEAN_KLONE_BACKEND).",
+    )
+    p_srun.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Path to the Rust `lean-server` binary (overrides LEAN_KLONE_RUST_BIN, <asset_root>/bin/lean-server, PATH).",
+    )
     p_srun.add_argument("--work-root", type=Path, required=True)
-    p_srun.add_argument("--socket", type=Path, required=True)
-    p_srun.add_argument("--toolchain", action="append", required=True, help="TAG=/path/to/lean_home (repeatable).")
-    p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (repeatable).")
-    p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use).")
+    p_srun.add_argument("--socket", type=Path, default=None, help="Unix domain socket path (required for --backend python).")
+    p_srun.add_argument("--host", default=None, help="TCP bind host (Rust backend only; omitted for Unix-socket-only mode).")
+    p_srun.add_argument("--port", type=int, default=None, help="TCP bind port (Rust backend only).")
+    p_srun.add_argument("--token", default=None, help="Bearer token for HTTP auth (Rust backend only).")
+    p_srun.add_argument("--token-file", type=Path, default=None, help="Bearer token file path for HTTP auth (Rust backend only).")
+    p_srun.add_argument("--toolchain", action="append", default=[], help="TAG=/path/to/lean_home (repeatable; required for --backend python).")
+    p_srun.add_argument("--layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/layer (or NAME=/path for --backend rust; repeatable).")
+    p_srun.add_argument("--base-layer", action="append", default=[], help="Base project/layer spec (repeatable; alias for --layer).")
+    p_srun.add_argument("--lazy-layer", action="append", default=[], help="NAME:TOOLCHAIN=/path/to/archive.tar (repeatable; unpacked on first use, Python backend).")
     p_srun.add_argument("--max-lazy-layers", type=int, help="Optional LRU cap on concurrently unpacked lazy layers on scratch (default: unlimited).")
     p_srun.add_argument("--sweep-dead-servers", action="store_true", help="At startup, remove dead sibling server dirs whose .server.lock is unheld and older than 60s.")
     p_srun.add_argument("--blob-ttl", type=float, default=0.0, help="Prune cached sync blobs older than this many seconds (0 disables).")
     p_srun.add_argument("--max-blob-store-gb", type=float, default=0.0, help="Cap on-disk sync blob store size in GiB, pruning oldest blobs first (0 disables).")
     p_srun.add_argument("--max-promoted-layers", type=int, help="Optional LRU cap on retained promoted layers on scratch (default: unlimited).")
     p_srun.add_argument("--promoted-layers-export-dir", type=Path, help="Optional shared directory for durable promoted-layer exports and auto-reload on boot.")
+    p_srun.add_argument("--sandbox", choices=VALID_SANDBOX_MODES, default=None, help="Sandbox mode for --backend rust (defaults to 'inbox' when --inbox is set).")
     p_srun.add_argument("--inbox", type=Path, help="Path to `lean-klone/shell/inbox`.")
     p_srun.add_argument("--isolated", action="store_true", help="Run builds & LSP inside `inbox --isolated`.")
+    p_srun.add_argument("--extra-ro-bind", action="append", type=Path, default=[], help="Extra read-only bind path for sandboxed workers (Rust backend, repeatable).")
     p_srun.add_argument("--ready-file", type=Path, help="Optional zero-secret 0600 .ready.json path.")
     p_srun.add_argument("--pointer-file", type=Path, help="Optional shared zero-secret 0600 active-server pointer JSON path.")
     p_srun.add_argument("--job-id", default="local")
     p_srun.add_argument("--walltime-s", type=int)
     p_srun.add_argument("--mem-gb", type=int)
     p_srun.add_argument("--lsp-cpus", type=int)
-    p_srun.add_argument("--build-slots", type=int, default=1)
+    p_srun.add_argument("--build-slots", type=int, default=None, help="Concurrent build slots (default: 1 on Python backend; auto-sized on Rust backend).")
     p_srun.add_argument("--build-cpus-per-slot", type=int)
-    p_srun.add_argument("--max-lsp-sessions", type=int, default=2)
+    p_srun.add_argument("--build-memory-headroom-mb", type=int, default=None, help="Minimum available RAM headroom in MiB before launching a build (Rust backend).")
+    p_srun.add_argument("--max-lsp-sessions", type=int, default=None, help="Max warm LSP sessions (default: 2 on Python backend; auto-sized on Rust backend).")
     p_srun.add_argument(
         "--lsp-threads-per-session",
+        "--lsp-threads",
+        dest="lsp_threads_per_session",
         type=int,
         help="Per-LSP-session LEAN_NUM_THREADS cap (default: max(1, len(lsp_cpus) // max_lsp_sessions)).",
     )
@@ -518,21 +571,22 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--max-queued-builds", type=int, default=128)
     p_srun.add_argument("--build-timeout", type=float, default=900.0)
     p_srun.add_argument("--memory-soft-limit-pct", type=int, default=80)
-    p_srun.add_argument("--max-lsp-session-mem-pct", type=int, default=35, help="Per-LSP-session PSS ceiling as pct of --mem-gb.")
+    p_srun.add_argument("--max-lsp-session-mem-pct", type=int, default=None, help="Per-LSP-session PSS ceiling as pct of --mem-gb (default: 35 on Python backend).")
+    p_srun.add_argument("--max-session-mem-mb", type=int, default=None, help="Optional per-LSP-session PSS memory cap in MiB.")
     p_srun.add_argument("--min-scratch-free-gb", type=float, default=0.0, help="Reject new workspaces/builds below this free scratch floor (GiB).")
     p_srun.add_argument("--idle-timeout", type=float, default=0.0)
-    p_srun.add_argument("--workspace-ttl", type=float, default=1800.0)
+    p_srun.add_argument("--workspace-ttl", type=float, default=None, help="Workspace idle TTL in seconds (default: 1800).")
     p_srun.add_argument(
         "--lsp-idle-ttl",
         type=float,
-        default=0.0,
-        help="Evict idle warm LSP sessions after this many seconds without deleting workspace files (0 disables).",
+        default=None,
+        help="Evict idle warm LSP sessions after this many seconds without deleting workspace files (0 disables on Python backend).",
     )
     p_srun.add_argument(
         "--file-idle-ttl",
         type=float,
-        default=0.0,
-        help="Close idle open documents via textDocument/didClose after this many seconds without closing the LSP session (0 disables).",
+        default=None,
+        help="Close idle open documents via textDocument/didClose after this many seconds without closing the LSP session (0 disables on Python backend).",
     )
     p_srun.add_argument(
         "--lsp-max-memory-mb",
@@ -558,7 +612,7 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument(
         "--ephemeral-cache-size",
         type=int,
-        default=256,
+        default=None,
         help="Bounded in-memory LRU cache entries for stateless ephemeral checks (default: 256, 0 disables).",
     )
     p_srun.add_argument("--auto-materialize-imports", action="store_true", help="Automatically materialize missing upstream package `.olean`s on sync.")
@@ -572,6 +626,13 @@ def _register_server_subcommands(sub: Any) -> None:
     p_srun.add_argument("--max-ensure-mem-pct", type=int, default=75, help="Emit 409 capacity_advisory above this RAM pct on ensure.")
     p_srun.add_argument("--min-ensure-scratch-free-gb", type=float, default=0.0, help="Emit 409 capacity_advisory below this free /scr floor (GiB) on ensure.")
     p_srun.set_defaults(func=_cmd_server_run)
+
+
+def _register_server_subcommands(sub: Any) -> None:
+    p_srv = sub.add_parser("server", help="Compute-node Lean 4 compile & incremental LSP server over Unix socket.")
+    srv_sub = p_srv.add_subparsers(dest="server_cmd", required=True)
+    p_srun = srv_sub.add_parser("run", help="Run the compile server inside a Klone Slurm allocation.")
+    _add_server_run_args(p_srun)
 
     p_sadv = srv_sub.add_parser("advise", help="Inspect current server headroom and live Klone Slurm partitions before scaling out.")
     _add_conn_args(p_sadv)
@@ -659,8 +720,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional shared active-server pointer JSON path for compile-server jobs (enables --requeue with --ckpt).",
     )
+    p_jr.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default=DEFAULT_BACKEND,
+        help="Compile-server backend: 'python' (default burn-in fallback) or 'rust' (compile-server only).",
+    )
+    p_jr.add_argument(
+        "--rust-bin",
+        type=Path,
+        default=None,
+        help="Optional path to Rust `lean-server` binary for compile-server jobs with --backend rust.",
+    )
     p_jr.add_argument("--out", type=Path)
     p_jr.set_defaults(func=_cmd_job_render)
+
+    p_serve = sub.add_parser("serve", help="Run the Lean 4 compile & LSP server (Python default or Rust --backend rust).")
+    _add_server_run_args(p_serve)
 
     _register_server_subcommands(sub)
     register_work_subcommands(sub)

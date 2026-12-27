@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from .config import KloneConfig, ResourceProfile
 from .packs import manifest_pins_are_subset
+from .rust_backend import DEFAULT_BACKEND, VALID_BACKENDS
 from .validation import ValidationError, validate_identifier, validate_slurm_time, validate_version_tag
 
 JOB_KINDS = (
@@ -137,10 +138,25 @@ def render_job_script(
     shell_dir: Path | str | None = None,
     use_ckpt: bool = False,
     pointer_file: Path | str | None = None,
+    backend: str = DEFAULT_BACKEND,
+    rust_bin: Path | str | None = None,
 ) -> str:
     """Render a complete, production-ready Klone Slurm job script for `kind`."""
     if kind not in JOB_KINDS:
         raise ValidationError(f"unknown job kind {kind!r} (expected one of {', '.join(JOB_KINDS)})")
+
+    backend_norm = backend.strip().lower() if isinstance(backend, str) else ""
+    if backend_norm not in VALID_BACKENDS:
+        raise ValidationError(
+            f"unknown compile-server backend {backend!r} (expected one of {', '.join(VALID_BACKENDS)})"
+        )
+    rust_bin_str: str | None = None
+    if rust_bin is not None:
+        rust_bin_str = str(rust_bin).strip()
+        if not rust_bin_str:
+            raise ValidationError("rust_bin must not be empty")
+    if kind != "compile-server" and (backend_norm != DEFAULT_BACKEND or rust_bin_str is not None):
+        raise ValidationError("backend and rust_bin are only supported for 'compile-server' jobs")
 
     default_profile_map = {
         "pack-toolchain": "toolchain",
@@ -342,6 +358,73 @@ def render_job_script(
         '  base_layer_setup "$extra_layer"',
         '  SERVER_ARGS+=(--toolchain "${extra_tc}=${LEAN_HOME}" --layer "${extra_layer}:${extra_tc}=${LEAN_KLONE_BASE_LAYER}")',
         'done',
+    ]
+    if backend_norm == "rust":
+        rust_bin_default = rust_bin_str or ""
+        lines += [
+            f'INBOX_SRC="${{LEAN_KLONE_INBOX:-{inbox_default}}}"',
+            'mkdir -p "$SERVER_ROOT/shell"',
+            'cp -L "$INBOX_SRC" "$SERVER_ROOT/shell/inbox"',
+            'cp -L "$(dirname "$INBOX_SRC")/env.sh" "$SERVER_ROOT/shell/env.sh"',
+            'chmod 0755 "$SERVER_ROOT/shell/inbox"',
+            'export LEAN_KLONE_ENV_SH="$SERVER_ROOT/shell/env.sh"',
+            'INBOX_BIN="$SERVER_ROOT/shell/inbox"',
+            'SERVER_BACKEND="${LEAN_KLONE_BACKEND:-rust}"',
+            f'RUST_BIN="${{LEAN_KLONE_RUST_BIN:-{rust_bin_default}}}"',
+            'BACKEND_ARGS=(--backend "$SERVER_BACKEND")',
+            'if [[ -n "$RUST_BIN" ]]; then BACKEND_ARGS+=(--rust-bin "$RUST_BIN"); fi',
+            'if [[ -n "${METRICS_JSONL:-}" ]]; then SERVER_ARGS+=(--metrics-jsonl "$METRICS_JSONL"); fi',
+            'if [[ "$SERVER_BACKEND" == "python" ]]; then',
+            '  SERVER_ARGS+=(--ready-file "$READY_FILE" --job-id "$JOB_ID" \\',
+            f'    --walltime-s "{walltime_s}" \\',
+            '    --max-open-files "${MAX_OPEN_FILES:-12}" \\',
+            '    --min-scratch-free-gb "${MIN_SCRATCH_FREE_GB:-1}" \\',
+            '    --min-ensure-scratch-free-gb "${MIN_ENSURE_SCRATCH_FREE_GB:-25}" \\',
+            '    --max-ensure-mem-pct "${MAX_ENSURE_MEM_PCT:-75}" \\',
+            f'    --idle-timeout "${{IDLE_TIMEOUT_S:-{default_idle_timeout}}}")',
+            '  if [[ "${AUTO_MATERIALIZE_IMPORTS:-1}" == "1" ]]; then SERVER_ARGS+=(--auto-materialize-imports); fi',
+            '  if [[ -n "${LAKE_CONFIG:-}" ]]; then SERVER_ARGS+=(--lake-config-file "$LAKE_CONFIG"); fi',
+            '  if [[ -n "${TRACE_JSONL:-}" ]]; then SERVER_ARGS+=(--trace-jsonl "$TRACE_JSONL"); fi',
+            '  if [[ -n "${TRACE_BLOB_DIR:-}" ]]; then SERVER_ARGS+=(--trace-blob-dir "$TRACE_BLOB_DIR"); fi',
+        ]
+        if pointer_str is not None:
+            lines += [
+                f'  POINTER_FILE="${{POINTER_FILE:-{pointer_str}}}"',
+                '  if [[ -n "$POINTER_FILE" ]]; then SERVER_ARGS+=(--pointer-file "$POINTER_FILE"); fi',
+            ]
+        lines += [
+            '  TC_PACKS_DIR="${TOOLCHAIN_PACKS_DIR:-$LEAN_KLONE_ASSET_ROOT/packs/toolchains}"',
+            '  if [[ -d "$TC_PACKS_DIR" ]]; then SERVER_ARGS+=(--toolchain-packs-dir "$TC_PACKS_DIR"); fi',
+            'fi',
+            'echo "STARTING compile-server backend=$SERVER_BACKEND host=$(hostname) job=$JOB_ID layer=$LAYER_NAME toolchain=$V socket=$SOCKET_PATH $(date -u +%FT%TZ)"',
+            'SRV_PID=""',
+            'SRV_RC=0',
+            'trap \'[[ -n "${SRV_PID:-}" ]] && kill -TERM "$SRV_PID" 2>/dev/null || true\' TERM INT',
+            '"$LEAN_KLONE_PY" -m lean_klone serve \\',
+            '  "${BACKEND_ARGS[@]}" \\',
+            '  --work-root "$SERVER_ROOT" \\',
+            '  --socket "$SOCKET_PATH" \\',
+            f'  --mem-gb "{prof.mem_gb}" \\',
+            '  --inbox "$INBOX_BIN" \\',
+            '  --isolated \\',
+            '  "${SERVER_ARGS[@]}" \\',
+            '  --build-slots "${BUILD_SLOTS:-1}" \\',
+            f'  --max-lsp-sessions "${{MAX_LSP_SESSIONS:-{default_max_lsp}}}" \\',
+            '  --max-lsp-session-mem-pct "${MAX_LSP_SESSION_MEM_PCT:-20}" 6>&- &',
+            'SRV_PID=$!',
+            'set +e',
+            'wait "$SRV_PID"',
+            'SRV_RC=$?',
+            'while kill -0 "$SRV_PID" 2>/dev/null; do',
+            '  wait "$SRV_PID"',
+            '  SRV_RC=$?',
+            'done',
+            'set -e',
+            'exit "$SRV_RC"',
+        ]
+        return "\n".join(lines) + "\n"
+
+    lines += [
         f'INBOX_BIN="${{LEAN_KLONE_INBOX:-{inbox_default}}}"',
         'if [[ "${AUTO_MATERIALIZE_IMPORTS:-1}" == "1" ]]; then SERVER_ARGS+=(--auto-materialize-imports); fi',
         'if [[ -n "${LAKE_CONFIG:-}" ]]; then SERVER_ARGS+=(--lake-config-file "$LAKE_CONFIG"); fi',
