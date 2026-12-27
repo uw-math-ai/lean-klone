@@ -374,10 +374,15 @@ def render_job_script(
             'BACKEND_ARGS=(--backend "$SERVER_BACKEND")',
             'if [[ -n "$RUST_BIN" ]]; then BACKEND_ARGS+=(--rust-bin "$RUST_BIN"); fi',
             'if [[ -n "${METRICS_JSONL:-}" ]]; then SERVER_ARGS+=(--metrics-jsonl "$METRICS_JSONL"); fi',
+        ]
+        if pointer_str is not None:
+            lines += [
+                f'POINTER_FILE="${{POINTER_FILE:-{pointer_str}}}"',
+                'if [[ -n "$POINTER_FILE" ]]; then SERVER_ARGS+=(--pointer-file "$POINTER_FILE"); fi',
+            ]
+        lines += [
             'if [[ "$SERVER_BACKEND" == "python" ]]; then',
-            '  SERVER_ARGS+=(--ready-file "$READY_FILE" --job-id "$JOB_ID" \\',
-            f'    --walltime-s "{walltime_s}" \\',
-            '    --max-open-files "${MAX_OPEN_FILES:-12}" \\',
+            '  SERVER_ARGS+=(--max-open-files "${MAX_OPEN_FILES:-12}" \\',
             '    --min-scratch-free-gb "${MIN_SCRATCH_FREE_GB:-1}" \\',
             '    --min-ensure-scratch-free-gb "${MIN_ENSURE_SCRATCH_FREE_GB:-25}" \\',
             '    --max-ensure-mem-pct "${MAX_ENSURE_MEM_PCT:-75}" \\',
@@ -386,13 +391,6 @@ def render_job_script(
             '  if [[ -n "${LAKE_CONFIG:-}" ]]; then SERVER_ARGS+=(--lake-config-file "$LAKE_CONFIG"); fi',
             '  if [[ -n "${TRACE_JSONL:-}" ]]; then SERVER_ARGS+=(--trace-jsonl "$TRACE_JSONL"); fi',
             '  if [[ -n "${TRACE_BLOB_DIR:-}" ]]; then SERVER_ARGS+=(--trace-blob-dir "$TRACE_BLOB_DIR"); fi',
-        ]
-        if pointer_str is not None:
-            lines += [
-                f'  POINTER_FILE="${{POINTER_FILE:-{pointer_str}}}"',
-                '  if [[ -n "$POINTER_FILE" ]]; then SERVER_ARGS+=(--pointer-file "$POINTER_FILE"); fi',
-            ]
-        lines += [
             '  TC_PACKS_DIR="${TOOLCHAIN_PACKS_DIR:-$LEAN_KLONE_ASSET_ROOT/packs/toolchains}"',
             '  if [[ -d "$TC_PACKS_DIR" ]]; then SERVER_ARGS+=(--toolchain-packs-dir "$TC_PACKS_DIR"); fi',
             'fi',
@@ -404,6 +402,9 @@ def render_job_script(
             '  "${BACKEND_ARGS[@]}" \\',
             '  --work-root "$SERVER_ROOT" \\',
             '  --socket "$SOCKET_PATH" \\',
+            '  --ready-file "$READY_FILE" \\',
+            '  --job-id "$JOB_ID" \\',
+            f'  --walltime-s "{walltime_s}" \\',
             f'  --mem-gb "{prof.mem_gb}" \\',
             '  --inbox "$INBOX_BIN" \\',
             '  --isolated \\',

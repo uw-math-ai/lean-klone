@@ -266,12 +266,14 @@ class CompileServerClient:
         socket_path: Path | str | None = None,
         url: str | None = None,
         timeout: float = 150.0,
+        token: str | None = None,
     ) -> None:
         if (socket_path is None) == (url is None):
             raise ValidationError("CompileServerClient requires exactly one of socket_path or url")
         self.socket_path = Path(socket_path) if socket_path is not None else None
         self.url = url.rstrip("/") if url is not None else None
         self.timeout = timeout
+        self._token = token.strip() if isinstance(token, str) and token.strip() else None
         if self.url is not None:
             parsed = urlparse(self.url)
             if parsed.scheme != "http" or not parsed.hostname:
@@ -307,6 +309,8 @@ class CompileServerClient:
     ) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else b""
         headers = {"Accept": "application/json"}
+        if self._token is not None:
+            headers["Authorization"] = f"Bearer {self._token}"
         if payload is not None:
             headers["Content-Type"] = "application/json; charset=utf-8"
             headers["Content-Length"] = str(len(body))

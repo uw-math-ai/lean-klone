@@ -6,16 +6,19 @@ import contextlib
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from lean_klone.cli import main as cli_main
 from lean_klone.config import load_config
+from lean_klone.proxy import PointerTarget
 from lean_klone.rust_backend import (
     DEFAULT_BACKEND,
     ENV_BACKEND,
@@ -24,6 +27,7 @@ from lean_klone.rust_backend import (
     exec_rust_daemon,
     resolve_backend,
     resolve_rust_binary,
+    run_rust_daemon,
 )
 from lean_klone.slurm import render_job_script
 from lean_klone.validation import ValidationError
@@ -363,7 +367,18 @@ class SlurmRustBackendRenderTests(unittest.TestCase):
         self.assertIn('SERVER_BACKEND="${LEAN_KLONE_BACKEND:-rust}"', rust_script)
         self.assertIn('RUST_BIN="${LEAN_KLONE_RUST_BIN:-/gscratch/amath/alice/lean-klone/bin/lean-server}"', rust_script)
         self.assertIn('"$LEAN_KLONE_PY" -m lean_klone serve \\', rust_script)
+        self.assertIn('  --ready-file "$READY_FILE" \\', rust_script)
+        self.assertIn('  --job-id "$JOB_ID" \\', rust_script)
+        self.assertIn('  --walltime-s "', rust_script)
+        self.assertIn('POINTER_FILE="${POINTER_FILE:-/gscratch/amath/runs/active-server.json}"', rust_script)
+        self.assertIn('if [[ -n "$POINTER_FILE" ]]; then SERVER_ARGS+=(--pointer-file "$POINTER_FILE"); fi', rust_script)
         self.assertIn('if [[ "$SERVER_BACKEND" == "python" ]]; then', rust_script)
+        # Discovery flags must appear outside the Python-only guard.
+        py_branch_idx = rust_script.index('if [[ "$SERVER_BACKEND" == "python" ]]; then')
+        self.assertLess(
+            rust_script.index('POINTER_FILE="${POINTER_FILE:-/gscratch/amath/runs/active-server.json}"'),
+            py_branch_idx,
+        )
 
         # Invalid backend / non-compile-server kind rejected cleanly.
         with self.assertRaises(ValidationError):
@@ -410,6 +425,7 @@ class SlurmRustBackendRenderTests(unittest.TestCase):
                 toolchain="v4.36.0",
                 base_layer="uw-commons-v4360",
                 shell_dir=shell_dir,
+                pointer_file=str(root / "active-server.json"),
                 backend="rust",
                 rust_bin="/opt/bin/lean-server",
             )
@@ -427,7 +443,7 @@ class SlurmRustBackendRenderTests(unittest.TestCase):
             base_env.pop(ENV_BACKEND, None)
             base_env.pop(ENV_RUST_BIN, None)
 
-            # 1. Default executes with --backend rust and node-local staged shell/inbox.
+            # 1. Default executes with --backend rust, node-local staged shell/inbox, and discovery flags.
             res_rust = subprocess.run(["bash", str(script_path)], env=base_env, capture_output=True, text=True)
             self.assertEqual(res_rust.returncode, 0, res_rust.stderr)
             rec_rust = json.loads(args_file.read_text(encoding="utf-8"))
@@ -437,7 +453,17 @@ class SlurmRustBackendRenderTests(unittest.TestCase):
             self.assertIn("/scr/server/4242/shell/inbox", argv_rust[argv_rust.index("--inbox") + 1])
             self.assertEqual(argv_rust[argv_rust.index("--backend") + 1], "rust")
             self.assertEqual(argv_rust[argv_rust.index("--rust-bin") + 1], "/opt/bin/lean-server")
-            self.assertNotIn("--ready-file", argv_rust)
+            self.assertIn("--ready-file", argv_rust)
+            self.assertIn("--job-id", argv_rust)
+            self.assertIn("--walltime-s", argv_rust)
+            self.assertIn("--pointer-file", argv_rust)
+            self.assertEqual(argv_rust[argv_rust.index("--pointer-file") + 1], str(root / "active-server.json"))
+            # Python-only flags must not be passed in Rust mode.
+            self.assertNotIn("--max-open-files", argv_rust)
+            self.assertNotIn("--min-scratch-free-gb", argv_rust)
+            self.assertNotIn("--min-ensure-scratch-free-gb", argv_rust)
+            self.assertNotIn("--toolchain-packs-dir", argv_rust)
+            self.assertNotIn("--idle-timeout", argv_rust)
 
             # 2. Setting LEAN_KLONE_BACKEND=python falls back to Python with full Python flags.
             res_py = subprocess.run(
@@ -451,6 +477,9 @@ class SlurmRustBackendRenderTests(unittest.TestCase):
             argv_py = rec_py["argv"]
             self.assertEqual(argv_py[argv_py.index("--backend") + 1], "python")
             self.assertIn("--ready-file", argv_py)
+            self.assertIn("--pointer-file", argv_py)
+            self.assertIn("--max-open-files", argv_py)
+            self.assertIn("--min-scratch-free-gb", argv_py)
             self.assertIn("--idle-timeout", argv_py)
 
 
@@ -628,6 +657,57 @@ class CliServeDispatchTests(unittest.TestCase):
                 self.assertEqual(rc_tcp, 2)
                 self.assertIn("--backend rust", err_tcp)
 
+    def test_cli_serve_backend_rust_with_discovery_files_dispatches_to_supervisor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rust_bin = _make_exec(root / "bin" / "lean-server")
+            sock = root / "work" / "api.sock"
+            ready_file = root / "runs" / "99.ready.json"
+            pointer_file = root / "runs" / "active.json"
+
+            with (
+                mock.patch("lean_klone.cli.require_compute_node"),
+                mock.patch("lean_klone.cli.exec_rust_daemon") as mock_exec,
+                mock.patch("lean_klone.cli.run_rust_daemon", return_value=0) as mock_run,
+            ):
+                rc, _, err = _run_cli(
+                    [
+                        "serve",
+                        "--backend",
+                        "rust",
+                        "--rust-bin",
+                        str(rust_bin),
+                        "--work-root",
+                        str(root / "work"),
+                        "--socket",
+                        str(sock),
+                        "--ready-file",
+                        str(ready_file),
+                        "--pointer-file",
+                        str(pointer_file),
+                        "--job-id",
+                        "job-99",
+                        "--walltime-s",
+                        "3600",
+                        "--mem-gb",
+                        "64",
+                        "--toolchain",
+                        f"v4.36.0={root / 'tc'}",
+                        "--layer",
+                        f"uwc:v4.36.0={root / 'layer'}",
+                    ]
+                )
+                self.assertEqual(rc, 0, err)
+                mock_exec.assert_not_called()
+                mock_run.assert_called_once()
+                kwargs = mock_run.call_args.kwargs
+                self.assertEqual(kwargs["ready_file"], ready_file)
+                self.assertEqual(kwargs["pointer_file"], pointer_file)
+                self.assertEqual(kwargs["job_id"], "job-99")
+                self.assertEqual(kwargs["walltime_s"], 3600)
+                self.assertEqual(kwargs["mem_gb"], 64)
+                self.assertEqual(kwargs["socket_path"], sock)
+
     def test_cli_job_render_backend_rust_and_rejection_for_other_kinds(self) -> None:
         rc, out, err = _run_cli(
             [
@@ -665,6 +745,418 @@ class CliServeDispatchTests(unittest.TestCase):
         )
         self.assertEqual(rc_bad, 2)
         self.assertIn("--backend", err_bad)
+
+
+MOCK_HEALTH_SERVER_SCRIPT = r"""
+import argparse
+import http.server
+import json
+import os
+import pathlib
+import signal
+import socketserver
+import sys
+import threading
+
+
+class _Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        _ = (fmt, args)
+
+    def _send(self, code, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        req_tok = self.server.require_token
+        if req_tok:
+            auth = self.headers.get("Authorization", "")
+            if auth != f"Bearer {req_tok}":
+                self._send(401, {"ok": False, "error": {"code": "unauthorized", "message": "bad token"}})
+                return
+        if self.path == "/v1/health":
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "host": "mock-node-01",
+                    "cpus": 8,
+                    "toolchains": ["v4.36.0"],
+                },
+            )
+            return
+        if self.path == "/v1/layers":
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "layers": [
+                        {"name": "uwc", "toolchain": "v4.36.0", "path": "/scr/layers/uwc"}
+                    ],
+                },
+            )
+            return
+        self._send(404, {"ok": False, "error": {"code": "not_found", "message": self.path}})
+
+
+class _UnixSrv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class _TcpSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--socket")
+    p.add_argument("--host")
+    p.add_argument("--port", type=int)
+    p.add_argument("--require-token")
+    p.add_argument("--pointer-observe")
+    p.add_argument("--draining-log")
+    p.add_argument("--sigterm-mode", choices=("clean", "default"), default="clean")
+    args = p.parse_args()
+
+    if args.socket:
+        sp = pathlib.Path(args.socket)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.unlink(missing_ok=True)
+        srv = _UnixSrv(str(sp), _Handler)
+        os.chmod(sp, 0o600)
+    else:
+        srv = _TcpSrv((args.host or "127.0.0.1", args.port), _Handler)
+    srv.require_token = args.require_token
+
+    if args.sigterm_mode == "clean":
+        def _on_term(_signum, _frame):
+            if args.pointer_observe and args.draining_log:
+                try:
+                    data = json.loads(pathlib.Path(args.pointer_observe).read_text(encoding="utf-8"))
+                    obs = str(data.get("state", ""))
+                except Exception as exc:
+                    obs = f"ERR:{exc}"
+                pathlib.Path(args.draining_log).write_text(obs, encoding="utf-8")
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _on_term)
+
+    try:
+        srv.serve_forever(poll_interval=0.02)
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+SUPERVISOR_DRIVER_SCRIPT = r"""
+import json
+import pathlib
+import sys
+from lean_klone.rust_backend import run_rust_daemon
+
+cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+rc = run_rust_daemon(
+    cfg["argv"],
+    work_root=cfg["work_root"],
+    socket_path=cfg.get("socket_path"),
+    host=cfg.get("host"),
+    port=cfg.get("port"),
+    token=cfg.get("token"),
+    token_file=cfg.get("token_file"),
+    ready_file=cfg.get("ready_file"),
+    pointer_file=cfg.get("pointer_file"),
+    job_id=cfg.get("job_id", "local"),
+    walltime_s=cfg.get("walltime_s"),
+    mem_gb=cfg.get("mem_gb"),
+    toolchains=cfg.get("toolchains", ()),
+    layers=cfg.get("layers", ()),
+    startup_timeout_s=cfg.get("startup_timeout_s", 10.0),
+    health_poll_interval_s=cfg.get("health_poll_interval_s", 0.02),
+    instance_id=cfg.get("instance_id"),
+)
+sys.exit(rc)
+"""
+
+
+def _wait_for(predicate, *, timeout_s: float = 5.0, interval_s: float = 0.02) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval_s)
+    return bool(predicate())
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class RustDaemonSupervisorTests(unittest.TestCase):
+    def _spawn_supervisor(self, root: Path, cfg: dict[str, object]) -> subprocess.Popen[str]:
+        driver = root / "supervisor_driver.py"
+        if not driver.exists():
+            driver.write_text(SUPERVISOR_DRIVER_SCRIPT, encoding="utf-8")
+        cfg_path = root / f"cfg-{time.monotonic_ns()}.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+        return subprocess.Popen(
+            [sys.executable, str(driver), str(cfg_path)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def test_run_rust_daemon_unix_socket_ready_pointer_draining_and_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            sock = root / "work" / "api.sock"
+            ready_file = root / "runs" / "77.ready.json"
+            pointer_file = root / "runs" / "active.json"
+            draining_log = root / "draining.txt"
+
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [
+                        sys.executable,
+                        str(mock_srv),
+                        "--socket",
+                        str(sock),
+                        "--pointer-observe",
+                        str(pointer_file),
+                        "--draining-log",
+                        str(draining_log),
+                        "--sigterm-mode",
+                        "clean",
+                    ],
+                    "work_root": str(root / "work"),
+                    "socket_path": str(sock),
+                    "ready_file": str(ready_file),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-77",
+                    "walltime_s": 7200,
+                    "mem_gb": 64,
+                },
+            )
+            try:
+                self.assertTrue(
+                    _wait_for(lambda: ready_file.is_file() and pointer_file.is_file(), timeout_s=5.0),
+                    f"ready/pointer files not published; poll={sup.poll()}",
+                )
+                self.assertEqual(stat.S_IMODE(ready_file.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(pointer_file.stat().st_mode), 0o600)
+
+                ready = json.loads(ready_file.read_text(encoding="utf-8"))
+                pointer = json.loads(pointer_file.read_text(encoding="utf-8"))
+                expected_keys = {
+                    "schema",
+                    "state",
+                    "backend",
+                    "job_id",
+                    "instance_id",
+                    "host",
+                    "socket_path",
+                    "started_utc",
+                    "walltime_s",
+                    "cpus",
+                    "mem_gb",
+                    "toolchains",
+                    "layers",
+                }
+                self.assertEqual(set(ready.keys()), expected_keys)
+                self.assertEqual(set(pointer.keys()), expected_keys)
+                self.assertEqual(ready["schema"], 1)
+                self.assertEqual(ready["state"], "ready")
+                self.assertEqual(ready["backend"], "rust")
+                self.assertEqual(ready["job_id"], "job-77")
+                self.assertTrue(ready["instance_id"])
+                self.assertEqual(ready["host"], "mock-node-01")
+                self.assertEqual(ready["socket_path"], str(sock))
+                self.assertEqual(ready["walltime_s"], 7200)
+                self.assertEqual(ready["cpus"], 8)
+                self.assertEqual(ready["mem_gb"], 64)
+                self.assertEqual(ready["toolchains"], ["v4.36.0"])
+                self.assertEqual(
+                    ready["layers"],
+                    [{"name": "uwc", "toolchain": "v4.36.0", "path": "/scr/layers/uwc"}],
+                )
+                self.assertEqual(pointer, ready)
+
+                # Must parse cleanly with RolloverProxyServer's PointerTarget contract.
+                parsed_target = PointerTarget.from_dict(pointer)
+                self.assertTrue(parsed_target.is_ready)
+                self.assertEqual(parsed_target.job_id, "job-77")
+                self.assertEqual(parsed_target.instance_id, pointer["instance_id"])
+
+                # SIGTERM must mark state="draining" BEFORE forwarding SIGTERM, then state="stopped" on exit.
+                sup.terminate()
+                out, err = sup.communicate(timeout=5.0)
+                self.assertEqual(sup.returncode, 0, f"stdout={out!r} stderr={err!r}")
+                self.assertEqual(draining_log.read_text(encoding="utf-8"), "draining")
+                self.assertFalse(ready_file.exists())
+
+                final_pointer = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(stat.S_IMODE(pointer_file.stat().st_mode), 0o600)
+                self.assertEqual(final_pointer["state"], "stopped")
+                self.assertEqual(final_pointer["instance_id"], pointer["instance_id"])
+                self.assertEqual(final_pointer["backend"], "rust")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
+
+    def test_run_rust_daemon_pointer_owner_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            sock = root / "work" / "api.sock"
+            pointer_file = root / "runs" / "active.json"
+
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [sys.executable, str(mock_srv), "--socket", str(sock)],
+                    "work_root": str(root / "work"),
+                    "socket_path": str(sock),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-88",
+                    "instance_id": "inst-old-a",
+                },
+            )
+            try:
+                self.assertTrue(_wait_for(pointer_file.is_file, timeout_s=5.0))
+                initial = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(initial["instance_id"], "inst-old-a")
+                self.assertEqual(initial["state"], "ready")
+
+                # A newer server takes ownership of pointer_file (even with same job_id & socket_path).
+                newer_payload = {**initial, "instance_id": "inst-new-b", "state": "ready"}
+                pointer_file.write_text(json.dumps(newer_payload, indent=2) + "\n", encoding="utf-8")
+                os.chmod(pointer_file, 0o600)
+
+                sup.terminate()
+                out, err = sup.communicate(timeout=5.0)
+                self.assertEqual(sup.returncode, 0, f"stdout={out!r} stderr={err!r}")
+
+                after = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(after["instance_id"], "inst-new-b")
+                self.assertEqual(after["state"], "ready")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
+
+    def test_run_rust_daemon_early_crash_and_startup_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ready_file = root / "runs" / "crash.ready.json"
+            pointer_file = root / "runs" / "crash.pointer.json"
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = run_rust_daemon(
+                    [sys.executable, "-c", "import sys; sys.exit(17)"],
+                    work_root=root / "work",
+                    socket_path=root / "work" / "api.sock",
+                    ready_file=ready_file,
+                    pointer_file=pointer_file,
+                    job_id="job-crash",
+                    startup_timeout_s=5.0,
+                    health_poll_interval_s=0.02,
+                )
+            self.assertEqual(rc, 17)
+            self.assertIn("exit code 17", err_buf.getvalue())
+            self.assertFalse(ready_file.exists())
+            self.assertFalse(pointer_file.exists())
+
+            with self.assertRaises(TimeoutError):
+                run_rust_daemon(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    work_root=root / "work-timeout",
+                    socket_path=root / "work-timeout" / "api.sock",
+                    ready_file=ready_file,
+                    pointer_file=pointer_file,
+                    job_id="job-timeout",
+                    startup_timeout_s=0.25,
+                    health_poll_interval_s=0.02,
+                )
+            self.assertFalse(ready_file.exists())
+            self.assertFalse(pointer_file.exists())
+
+    def test_run_rust_daemon_tcp_bearer_token_zero_secret_and_signal_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            port = _free_tcp_port()
+            token_file = root / "secret.tok"
+            token_file.write_text("super-secret-token\n", encoding="utf-8")
+            os.chmod(token_file, 0o600)
+            ready_file = root / "runs" / "tcp.ready.json"
+            pointer_file = root / "runs" / "tcp.pointer.json"
+
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [
+                        sys.executable,
+                        str(mock_srv),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--require-token",
+                        "super-secret-token",
+                        "--sigterm-mode",
+                        "default",
+                    ],
+                    "work_root": str(root / "work"),
+                    "host": "127.0.0.1",
+                    "port": port,
+                    "token_file": str(token_file),
+                    "ready_file": str(ready_file),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-tcp",
+                },
+            )
+            try:
+                self.assertTrue(
+                    _wait_for(lambda: ready_file.is_file() and pointer_file.is_file(), timeout_s=5.0),
+                    f"TCP ready/pointer not published; poll={sup.poll()}",
+                )
+                ready_raw = ready_file.read_text(encoding="utf-8")
+                pointer_raw = pointer_file.read_text(encoding="utf-8")
+                self.assertNotIn("super-secret-token", ready_raw)
+                self.assertNotIn("super-secret-token", pointer_raw)
+                self.assertEqual(stat.S_IMODE(ready_file.stat().st_mode), 0o600)
+
+                # Unhandled SIGTERM in child -> return code 128 + 15 = 143 and pointer state="stopped".
+                sup.terminate()
+                out, err = sup.communicate(timeout=5.0)
+                self.assertEqual(sup.returncode, 143, f"stdout={out!r} stderr={err!r}")
+                final_pointer = json.loads(pointer_file.read_text(encoding="utf-8"))
+                self.assertEqual(final_pointer["state"], "stopped")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
 
 
 if __name__ == "__main__":

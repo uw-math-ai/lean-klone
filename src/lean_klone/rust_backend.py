@@ -1,20 +1,40 @@
-"""Rust `lean-server` daemon discovery, argv translation, and exec launcher.
+"""Rust `lean-server` daemon discovery, argv translation, exec launcher, and discovery supervisor.
 
 Provides a clean, zero-dependency bridge so `lean-klone serve` (and `lean-klone server run`
 / `compile-server` Slurm jobs) can launch the Rust `lean-server` daemon when `--backend rust`
 or `LEAN_KLONE_BACKEND=rust` is selected, while keeping the Python `CompileHttpServer` as the
 default burn-in fallback.
+
+When neither `--ready-file` nor `--pointer-file` is passed, `exec_rust_daemon` replaces the
+process directly via `os.execvpe` with zero wrapper overhead. When Slurm discovery or
+`RolloverProxyServer` pointer management is requested, `run_rust_daemon` supervises the child
+process, polls `/v1/health`, and publishes `0600` atomic `schema: 1` discovery metadata.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import http.client
+import json
 import os
-import shutil
 from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
 from typing import Any, Callable, Mapping, Sequence
+import uuid
 
+from .blobs import utc_now
+from .client import ClientApiError, CompileServerClient
 from .config import load_config
+from .http_api import _pointer_matches_owner
+from .scratch import atomic_publish_file
 from .validation import ValidationError, validate_non_negative_int, validate_positive_int
 
 VALID_BACKENDS = ("python", "rust")
@@ -378,3 +398,461 @@ def exec_rust_daemon(
     launcher = os.execvpe if exec_fn is None else exec_fn
     res = launcher(argv_list[0], argv_list, env_dict)
     return 0 if res is None else int(res)
+
+
+def _normalize_exit_code(returncode: int) -> int:
+    """Map `Popen.returncode` to a POSIX exit code (`128 + sig` for signal deaths)."""
+    return 128 + (-returncode) if returncode < 0 else int(returncode)
+
+
+def _resolve_bearer_token(
+    token: str | None,
+    token_file: Path | str | None,
+) -> str | None:
+    """Resolve optional HTTP bearer token for `/v1/health` polling (never persisted to discovery files)."""
+    if token is not None and token_file is not None:
+        raise ValidationError("--token and --token-file are mutually exclusive")
+    if token is not None:
+        cleaned = token.strip()
+        if not cleaned:
+            raise ValidationError("--token must not be empty")
+        return cleaned
+    if token_file is not None:
+        raw = Path(token_file).read_text(encoding="utf-8").strip()
+        return raw or None
+    return None
+
+
+def _resolve_health_endpoint(
+    socket_path: Path | str | None,
+    host: str | None,
+    port: int | None,
+) -> tuple[Path | None, str | None, str, str]:
+    """Return `(client_socket, client_url, socket_path_field, endpoint_desc)`."""
+    if socket_path is not None:
+        sock = Path(socket_path)
+        return sock, None, str(sock), str(sock)
+    if host is not None or port is not None:
+        raw_host = (host or "127.0.0.1").strip()
+        connect_host = "127.0.0.1" if raw_host in ("", "0.0.0.0", "::", "[::]") else raw_host
+        if ":" in connect_host and not connect_host.startswith("["):
+            connect_host = f"[{connect_host}]"
+        connect_port = 8765 if port is None else int(port)
+        validate_positive_int(connect_port, "port")
+        url = f"http://{connect_host}:{connect_port}"
+        return None, url, url, url
+    raise ValidationError("run_rust_daemon requires socket_path or host/port")
+
+
+def _resolve_cpus(
+    explicit_cpus: int | None,
+    health_data: Mapping[str, Any],
+    env: Mapping[str, str],
+) -> int:
+    if explicit_cpus is not None:
+        validate_positive_int(explicit_cpus, "cpus")
+        return int(explicit_cpus)
+    health_cpus = health_data.get("cpus")
+    if isinstance(health_cpus, int) and not isinstance(health_cpus, bool) and health_cpus > 0:
+        return int(health_cpus)
+    slurm_cpus = (env.get("SLURM_CPUS_PER_TASK") or "").strip()
+    if slurm_cpus:
+        try:
+            parsed = int(slurm_cpus)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    if hasattr(os, "sched_getaffinity"):
+        with contextlib.suppress(OSError):
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                return len(affinity)
+    return max(1, os.cpu_count() or 1)
+
+
+def _fallback_layer_entries(
+    base_layers: Sequence[str],
+    layers: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Build lightweight layer descriptors from CLI specs if `/v1/layers` is unavailable."""
+    out: list[dict[str, Any]] = []
+    for raw in (*base_layers, *layers):
+        if "=" not in raw:
+            continue
+        left, path_str = raw.split("=", 1)
+        if ":" in left:
+            name, tc = left.split(":", 1)
+        else:
+            name, tc = left, ""
+        name_clean = name.strip()
+        path_clean = path_str.strip()
+        if not name_clean or not path_clean:
+            continue
+        entry: dict[str, Any] = {"name": name_clean, "path": path_clean}
+        if tc.strip():
+            entry["toolchain"] = tc.strip()
+        out.append(entry)
+    return out
+
+
+def _resolve_toolchains(
+    health_data: Mapping[str, Any],
+    layers_list: Sequence[Mapping[str, Any]],
+    toolchains: Sequence[str],
+    base_layers: Sequence[str],
+    layers: Sequence[str],
+) -> list[str]:
+    tags: set[str] = set()
+    raw_health_tcs = health_data.get("toolchains")
+    if isinstance(raw_health_tcs, Sequence) and not isinstance(raw_health_tcs, (str, bytes)):
+        for item in raw_health_tcs:
+            if isinstance(item, str) and item.strip():
+                tags.add(item.strip())
+    for layer in layers_list:
+        tc = layer.get("toolchain")
+        if isinstance(tc, str) and tc.strip():
+            tags.add(tc.strip())
+    for raw in toolchains:
+        if "=" in raw:
+            tag = raw.split("=", 1)[0].strip()
+            if tag:
+                tags.add(tag)
+    for raw in (*base_layers, *layers):
+        if "=" in raw:
+            left = raw.split("=", 1)[0]
+            if ":" in left:
+                tc = left.split(":", 1)[1].strip()
+                if tc:
+                    tags.add(tc)
+    return sorted(tags)
+
+
+def _build_discovery_payload(
+    *,
+    state: str,
+    job_id: str,
+    instance_id: str,
+    host: str,
+    socket_path: str,
+    started_utc: str,
+    walltime_s: int | None,
+    cpus: int,
+    mem_gb: int | None,
+    toolchains: Sequence[str],
+    layers: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Build a zero-secret `schema: 1` discovery payload matching `http_api.py`'s contract."""
+    return {
+        "schema": 1,
+        "state": state,
+        "backend": "rust",
+        "job_id": job_id,
+        "instance_id": instance_id,
+        "host": host,
+        "socket_path": socket_path,
+        "started_utc": started_utc,
+        "walltime_s": walltime_s,
+        "cpus": cpus,
+        "mem_gb": mem_gb,
+        "toolchains": list(toolchains),
+        "layers": [dict(item) for item in layers],
+    }
+
+
+def _atomic_write_json_0600(
+    work_root: Path,
+    destination: Path,
+    payload: Mapping[str, Any],
+) -> Path:
+    """Atomically publish a `0600` JSON file via `atomic_publish_file`."""
+    work_root.mkdir(parents=True, exist_ok=True)
+    tmp = work_root / f".meta-{uuid.uuid4().hex[:8]}.json"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        published = atomic_publish_file(tmp, destination)
+        os.chmod(published, 0o600)
+        return published
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_rust_pointer_metadata(
+    work_root: Path,
+    pointer_file: Path,
+    payload: Mapping[str, Any],
+    *,
+    only_if_owner: bool = False,
+) -> Path | None:
+    """Atomically publish a `0600` active-server pointer file with optional owner fencing."""
+    if only_if_owner and not _pointer_matches_owner(
+        pointer_file,
+        job_id=str(payload["job_id"]),
+        socket_path=str(payload["socket_path"]),
+        instance_id=str(payload["instance_id"]),
+    ):
+        return None
+    return _atomic_write_json_0600(work_root, pointer_file, payload)
+
+
+def _terminate_child_safely(proc: subprocess.Popen[Any], *, grace_s: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2.0)
+
+
+def run_rust_daemon(
+    argv: Sequence[str],
+    *,
+    work_root: Path | str,
+    socket_path: Path | str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    token_file: Path | str | None = None,
+    ready_file: Path | str | None = None,
+    pointer_file: Path | str | None = None,
+    job_id: str = "local",
+    walltime_s: int | None = None,
+    mem_gb: int | None = None,
+    cpus: int | None = None,
+    toolchains: Sequence[str] = (),
+    layers: Sequence[str] = (),
+    base_layers: Sequence[str] = (),
+    env: Mapping[str, str] | None = None,
+    startup_timeout_s: float = 60.0,
+    health_poll_interval_s: float = 0.05,
+    instance_id: str | None = None,
+) -> int:
+    """Supervise the Rust `lean-server` daemon with Slurm `.ready.json` & rollover pointer lifecycle.
+
+    Spawns `argv` via `subprocess.Popen` (inheriting stdout/stderr), polls `/v1/health` until
+    `ok == True`, atomically publishes `0600` `schema: 1` `ready_file` and `pointer_file`
+    metadata, forwards `SIGTERM`/`SIGINT` (marking `pointer_file` `state="draining"`
+    owner-checked before forwarding), and marks `pointer_file` `state="stopped"` (owner-checked)
+    and cleans up `ready_file` on exit.
+    """
+    argv_list = [str(a) for a in argv]
+    if not argv_list:
+        raise ValidationError("cannot run Rust daemon with empty argv")
+    if startup_timeout_s <= 0:
+        raise ValidationError(f"startup_timeout_s must be positive, got {startup_timeout_s}")
+    if health_poll_interval_s <= 0:
+        raise ValidationError(f"health_poll_interval_s must be positive, got {health_poll_interval_s}")
+
+    work_root_path = Path(work_root)
+    client_socket, client_url, socket_path_str, endpoint_desc = _resolve_health_endpoint(
+        socket_path, host, port
+    )
+    resolved_token = _resolve_bearer_token(token, token_file)
+    ready_path = Path(ready_file) if ready_file is not None else None
+    pointer_path = Path(pointer_file) if pointer_file is not None else None
+    eff_job_id = (job_id or "local").strip() or "local"
+    eff_instance_id = (instance_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
+    started_utc = utc_now()
+    env_dict = dict(os.environ if env is None else env)
+
+    wake_r: int | None = None
+    wake_w: int | None = None
+    prev_term: Any = None
+    prev_int: Any = None
+    proc: subprocess.Popen[Any] | None = None
+    ready_published = False
+    pointer_published = False
+    draining_marked = False
+    published_payload: dict[str, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            if wake_w is not None:
+                with contextlib.suppress(OSError):
+                    os.write(wake_w, bytes([signum & 0xFF]))
+
+        prev_term = signal.signal(signal.SIGTERM, _on_signal)
+        prev_int = signal.signal(signal.SIGINT, _on_signal)
+
+    def _drain_signals() -> list[int]:
+        if wake_r is None:
+            return []
+        sigs: list[int] = []
+        while True:
+            try:
+                chunk = os.read(wake_r, 64)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            sigs.extend(chunk)
+        return sigs
+
+    def _wait_slice(timeout_s: float) -> None:
+        if timeout_s <= 0:
+            return
+        if wake_r is not None:
+            with contextlib.suppress(InterruptedError, OSError):
+                select.select([wake_r], [], [], timeout_s)
+        else:
+            time.sleep(timeout_s)
+
+    def _forward_signal(signum: int) -> None:
+        nonlocal draining_marked
+        if (
+            pointer_published
+            and pointer_path is not None
+            and not draining_marked
+            and signum in (signal.SIGTERM, signal.SIGINT)
+        ):
+            draining_marked = True
+            with contextlib.suppress(Exception):
+                _write_rust_pointer_metadata(
+                    work_root_path,
+                    pointer_path,
+                    {**published_payload, "state": "draining"},
+                    only_if_owner=True,
+                )
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.send_signal(signum)
+
+    try:
+        proc = subprocess.Popen(argv_list, env=env_dict)
+        client = CompileServerClient(
+            socket_path=client_socket,
+            url=client_url,
+            timeout=min(5.0, max(1.0, startup_timeout_s)),
+            token=resolved_token,
+        )
+
+        # 1. Poll /v1/health until ok == True, guarding against early crash, signals, and timeout.
+        deadline = time.monotonic() + startup_timeout_s
+        health_data: dict[str, Any] | None = None
+        last_err = "no response yet"
+        signalled_during_startup = False
+
+        while True:
+            pending_sigs = _drain_signals()
+            if pending_sigs:
+                signalled_during_startup = True
+                for sig in pending_sigs:
+                    _forward_signal(sig)
+                break
+
+            rc = proc.poll()
+            if rc is not None:
+                exit_code = _normalize_exit_code(rc)
+                if rc != 0:
+                    print(
+                        f"lean-klone: Rust lean-server exited before becoming healthy (exit code {exit_code})",
+                        file=sys.stderr,
+                    )
+                    return exit_code
+                raise RuntimeError("Rust lean-server exited with code 0 before /v1/health became ready")
+
+            try:
+                resp = client.health()
+                if isinstance(resp, Mapping) and resp.get("ok") is True:
+                    health_data = dict(resp)
+                    break
+                last_err = f"unexpected /v1/health payload: {resp!r}"
+            except (OSError, http.client.HTTPException, ClientApiError, ValueError) as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_child_safely(proc)
+                raise TimeoutError(
+                    f"timed out after {startup_timeout_s:.1f}s waiting for Rust lean-server "
+                    f"/v1/health at {endpoint_desc} (last error: {last_err})"
+                )
+            _wait_slice(min(health_poll_interval_s, remaining))
+
+        # 2. Publish 0600 atomic schema: 1 discovery metadata once healthy.
+        if not signalled_during_startup and health_data is not None:
+            try:
+                raw_layers = client.layers()
+                layers_list: list[dict[str, Any]] = [
+                    dict(item) for item in raw_layers if isinstance(item, Mapping)
+                ]
+            except Exception:
+                layers_list = _fallback_layer_entries(base_layers, layers)
+
+            raw_host = health_data.get("host")
+            resolved_host = (
+                raw_host.strip()
+                if isinstance(raw_host, str) and raw_host.strip()
+                else socket.gethostname()
+            )
+            resolved_cpus = _resolve_cpus(cpus, health_data, env_dict)
+            resolved_toolchains = _resolve_toolchains(
+                health_data, layers_list, toolchains, base_layers, layers
+            )
+            published_payload = _build_discovery_payload(
+                state="ready",
+                job_id=eff_job_id,
+                instance_id=eff_instance_id,
+                host=resolved_host,
+                socket_path=socket_path_str,
+                started_utc=started_utc,
+                walltime_s=walltime_s,
+                cpus=resolved_cpus,
+                mem_gb=mem_gb,
+                toolchains=resolved_toolchains,
+                layers=layers_list,
+            )
+            if ready_path is not None:
+                _atomic_write_json_0600(work_root_path, ready_path, published_payload)
+                ready_published = True
+            if pointer_path is not None:
+                _write_rust_pointer_metadata(
+                    work_root_path, pointer_path, published_payload, only_if_owner=False
+                )
+                pointer_published = True
+
+        # 3. Supervise child process until exit, forwarding any signals cleanly.
+        while proc.poll() is None:
+            for sig in _drain_signals():
+                _forward_signal(sig)
+            if proc.poll() is not None:
+                break
+            _wait_slice(0.05)
+
+        return _normalize_exit_code(proc.wait())
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if prev_int is not None:
+            signal.signal(signal.SIGINT, prev_int)
+        if wake_r is not None:
+            with contextlib.suppress(OSError):
+                os.close(wake_r)
+        if wake_w is not None:
+            with contextlib.suppress(OSError):
+                os.close(wake_w)
+        if proc is not None and proc.poll() is None:
+            _terminate_child_safely(proc)
+        if pointer_published and pointer_path is not None:
+            with contextlib.suppress(Exception):
+                _write_rust_pointer_metadata(
+                    work_root_path,
+                    pointer_path,
+                    {**published_payload, "state": "stopped"},
+                    only_if_owner=True,
+                )
+        if ready_published and ready_path is not None:
+            with contextlib.suppress(OSError):
+                ready_path.unlink(missing_ok=True)

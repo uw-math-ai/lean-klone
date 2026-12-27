@@ -98,6 +98,7 @@ from .rust_backend import (
     exec_rust_daemon,
     resolve_backend,
     resolve_rust_binary,
+    run_rust_daemon,
 )
 from .runtime import (
     HostResourceLimits,
@@ -240,6 +241,7 @@ __all__ = [
     "require_compute_node",
     "resolve_backend",
     "resolve_rust_binary",
+    "run_rust_daemon",
     "scan_promoted_layer_exports",
     "scan_workspace_manifest",
     "summarize_check_results",

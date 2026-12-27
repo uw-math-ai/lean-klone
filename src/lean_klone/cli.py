@@ -39,6 +39,7 @@ from .rust_backend import (
     build_rust_serve_argv_from_namespace,
     exec_rust_daemon,
     resolve_backend,
+    run_rust_daemon,
 )
 from .server import ServerConfig
 from .slurm import JOB_KINDS, advise_cluster_capacity, render_job_script
@@ -284,7 +285,25 @@ def _cmd_server_run(args: argparse.Namespace) -> int:
     backend = resolve_backend(args.backend)
     if backend == "rust":
         argv = build_rust_serve_argv_from_namespace(args)
-        return exec_rust_daemon(argv)
+        if args.ready_file is None and args.pointer_file is None:
+            return exec_rust_daemon(argv)
+        return run_rust_daemon(
+            argv,
+            work_root=args.work_root,
+            socket_path=args.socket,
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            token_file=args.token_file,
+            ready_file=args.ready_file,
+            pointer_file=args.pointer_file,
+            job_id=args.job_id,
+            walltime_s=args.walltime_s,
+            mem_gb=args.mem_gb,
+            toolchains=tuple(args.toolchain or ()),
+            layers=tuple(args.layer or ()),
+            base_layers=tuple(args.base_layer or ()),
+        )
 
     if args.socket is None:
         raise ValidationError("--socket is required when using --backend python")

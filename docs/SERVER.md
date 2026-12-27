@@ -216,7 +216,16 @@ During burn-in, `lean-klone serve` (and `lean-klone server run` / `lean-klone jo
   3. `<asset_root>/bin/lean-server` (`LEAN_KLONE_ASSET_ROOT` or `lean-klone.toml`)
   4. `lean-server` on `PATH`
 - **Flag translation:** `--layer` / `--base-layer` (`NAME:TC=PATH` or `NAME=PATH`) maps to `--project NAME=PATH`; `--inbox PATH` maps to `--sandbox inbox --inbox PATH`; `--socket PATH` (without `--host`/`--port`) passes `--host "" --port 0` so `lean-server` binds strictly to the Unix domain socket with zero TCP exposure; TCP listeners (`--host`/`--port`) optionally accept `--token` or `--token-file`.
-- **Slurm `compile-server --backend rust`:** Stages `shell/inbox` and `shell/env.sh` onto node-local `/scr` (`$SERVER_ROOT/shell/`) and launches `lean-klone serve --backend "${LEAN_KLONE_BACKEND:-rust}" ...`, so operators can fall back immediately at submission time via `sbatch --export=ALL,LEAN_KLONE_BACKEND=python compile-server.job`.
+- **Slurm discovery & rollover contract (`--ready-file` / `--pointer-file`):** When neither `--ready-file` nor `--pointer-file` is passed, `lean-klone serve --backend rust` replaces the process directly via `os.execvpe` with zero wrapper overhead. When `--ready-file` or `--pointer-file` is set, a thin supervisor waits for `/v1/health` (`ok == true`), atomically publishes the exact same `0600` zero-secret `schema: 1` `ready_file` and `pointer_file` metadata (`state: "ready"` → `"draining"` → `"stopped"`, owner-fenced by `(job_id, socket_path, instance_id)`, plus `backend: "rust"`), and integrates seamlessly with Slurm discovery and `RolloverProxyServer`.
+- **Slurm `compile-server --backend rust`:** Stages `shell/inbox` and `shell/env.sh` onto node-local `/scr` (`$SERVER_ROOT/shell/`), passes `--ready-file`, `--job-id`, `--walltime-s`, and `--pointer-file` (when configured) to both `rust` and `python` backends, and launches `lean-klone serve --backend "${LEAN_KLONE_BACKEND:-rust}" ...`, so operators can fall back immediately at submission time via `sbatch --export=ALL,LEAN_KLONE_BACKEND=python compile-server.job`.
+- **Installing `lean-server` on Klone (compute node only — never compile on login nodes):**
+  ```bash
+  # Request a short interactive compute allocation (do NOT run `cargo build` on klone-login nodes)
+  salloc --account=amath --partition=cpu-g2 --cpus-per-task=8 --mem=16G --time=00:30:00
+  cd /path/to/lean-server
+  CARGO_TARGET_DIR=/scr/$USER/cargo-target cargo build --release --bin lean-server
+  install -D -m 0755 /scr/$USER/cargo-target/release/lean-server "$LEAN_KLONE_ASSET_ROOT/bin/lean-server"
+  ```
 
 ```bash
 # Direct compute-node launch with Rust backend over Unix socket
