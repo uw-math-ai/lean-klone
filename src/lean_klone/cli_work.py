@@ -354,7 +354,7 @@ def _cmd_work_close(args: argparse.Namespace) -> int:
         try:
             res = _make_client(args).delete_workspace(ws_id)
         except ClientApiError as exc:
-            if exc.status == 404 and exc.code == "workspace_not_found":
+            if exc.status == 404 and exc.code in ("workspace_not_found", "unknown_workspace"):
                 res = {"ok": True, "deleted": ws_id, "already_absent": True}
             else:
                 raise
@@ -373,7 +373,7 @@ def _cmd_work_clean(args: argparse.Namespace) -> int:
         try:
             res = _make_client(args).delete_workspace(args.workspace)
         except ClientApiError as exc:
-            if exc.status == 404 and exc.code == "workspace_not_found":
+            if exc.status == 404 and exc.code in ("workspace_not_found", "unknown_workspace"):
                 res = {"ok": True, "deleted": args.workspace, "already_absent": True}
             else:
                 raise

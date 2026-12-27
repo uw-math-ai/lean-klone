@@ -377,7 +377,7 @@ class WorkClient:
                 if (
                     allow_resync
                     and exc.status == 404
-                    and exc.code == "workspace_not_found"
+                    and exc.code in ("workspace_not_found", "unknown_workspace")
                     and not resynced_since_rollover
                     and resync_count < 3
                 ):
@@ -607,7 +607,7 @@ class WorkClient:
         try:
             return self.client.delete_workspace(self.context.workspace_id)
         except ClientApiError as exc:
-            if exc.status == 404 and exc.code == "workspace_not_found":
+            if exc.status == 404 and exc.code in ("workspace_not_found", "unknown_workspace"):
                 return {"ok": True, "deleted": self.context.workspace_id, "already_absent": True}
             raise
 

@@ -42,6 +42,20 @@ DEFAULT_BACKEND = "python"
 ENV_BACKEND = "LEAN_KLONE_BACKEND"
 ENV_RUST_BIN = "LEAN_KLONE_RUST_BIN"
 VALID_SANDBOX_MODES = ("auto", "bwrap", "direct", "inbox")
+SCRUBBED_SERVER_ENV_VARS = (
+    "LEAN_SERVER_URL",
+    "LEAN_SERVER_SOCKET",
+    "LEAN_SERVER_TOKEN",
+    "LEAN_SERVER_TOKEN_FILE",
+)
+
+
+def _scrub_rust_server_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a copy of `env` stripped of `LEAN_SERVER_*` vars so CLI flags are authoritative."""
+    env_dict = dict(os.environ if env is None else env)
+    for key in SCRUBBED_SERVER_ENV_VARS:
+        env_dict.pop(key, None)
+    return env_dict
 
 
 def resolve_backend(
@@ -261,8 +275,17 @@ def build_rust_serve_argv(
         argv += ["--inbox", str(inbox)]
 
     # Projects (--base-layer / --layer -> --project NAME=PATH) and toolchains.
+    seen_projects: dict[str, str] = {}
     for item in (*base_layers, *layers):
-        argv += ["--project", _normalize_project_spec(item)]
+        spec = _normalize_project_spec(item)
+        proj_name = spec.split("=", 1)[0]
+        if proj_name in seen_projects:
+            raise ValidationError(
+                f"duplicate project/layer name {proj_name!r} for Rust lean-server "
+                f"({seen_projects[proj_name]!r} and {item!r}); Rust --project names must be unique"
+            )
+        seen_projects[proj_name] = item
+        argv += ["--project", spec]
     for item in toolchains:
         argv += ["--toolchain", _normalize_toolchain_spec(item)]
 
@@ -303,8 +326,7 @@ def build_rust_serve_argv(
         if fval is not None:
             if fval < 0:
                 raise ValidationError(f"{label} must be non-negative")
-            if fval > 0:
-                argv += [flag, str(fval)]
+            argv += [flag, str(fval)]
 
     if ephemeral_cache_size is not None:
         validate_non_negative_int(ephemeral_cache_size, "ephemeral_cache_size")
@@ -394,7 +416,7 @@ def exec_rust_daemon(
     argv_list = [str(a) for a in argv]
     if not argv_list:
         raise ValidationError("cannot exec Rust daemon with empty argv")
-    env_dict = dict(os.environ if env is None else env)
+    env_dict = _scrub_rust_server_env(env)
     launcher = os.execvpe if exec_fn is None else exec_fn
     res = launcher(argv_list[0], argv_list, env_dict)
     return 0 if res is None else int(res)
@@ -631,23 +653,33 @@ def run_rust_daemon(
     env: Mapping[str, str] | None = None,
     startup_timeout_s: float = 60.0,
     health_poll_interval_s: float = 0.05,
+    shutdown_grace_s: float = 25.0,
+    drain_poll_interval_s: float = 1.0,
     instance_id: str | None = None,
 ) -> int:
     """Supervise the Rust `lean-server` daemon with Slurm `.ready.json` & rollover pointer lifecycle.
 
-    Spawns `argv` via `subprocess.Popen` (inheriting stdout/stderr), polls `/v1/health` until
-    `ok == True`, atomically publishes `0600` `schema: 1` `ready_file` and `pointer_file`
-    metadata, forwards `SIGTERM`/`SIGINT` (marking `pointer_file` `state="draining"`
-    owner-checked before forwarding), and marks `pointer_file` `state="stopped"` (owner-checked)
-    and cleans up `ready_file` on exit.
+    Spawns `argv` via `subprocess.Popen(..., start_new_session=True)` (inheriting stdout/stderr),
+    polls `/v1/health` until `ok == True`, atomically publishes `0600` `schema: 1` `ready_file`
+    and `pointer_file` metadata, forwards `SIGTERM`/`SIGINT` (marking `pointer_file`
+    `state="draining"` owner-checked before forwarding and escalating to `SIGKILL` after
+    `shutdown_grace_s`), observes `/v1/health` `state="draining"` transitions (e.g. from
+    `POST /v1/admin/drain`), and marks `pointer_file` `state="stopped"` (owner-checked) and
+    cleans up `ready_file` on exit.
     """
     argv_list = [str(a) for a in argv]
     if not argv_list:
         raise ValidationError("cannot run Rust daemon with empty argv")
+    if pointer_file is not None and socket_path is None:
+        raise ValidationError("--pointer-file requires --socket PATH")
     if startup_timeout_s <= 0:
         raise ValidationError(f"startup_timeout_s must be positive, got {startup_timeout_s}")
     if health_poll_interval_s <= 0:
         raise ValidationError(f"health_poll_interval_s must be positive, got {health_poll_interval_s}")
+    if shutdown_grace_s <= 0:
+        raise ValidationError(f"shutdown_grace_s must be positive, got {shutdown_grace_s}")
+    if drain_poll_interval_s <= 0:
+        raise ValidationError(f"drain_poll_interval_s must be positive, got {drain_poll_interval_s}")
 
     work_root_path = Path(work_root)
     client_socket, client_url, socket_path_str, endpoint_desc = _resolve_health_endpoint(
@@ -659,7 +691,7 @@ def run_rust_daemon(
     eff_job_id = (job_id or "local").strip() or "local"
     eff_instance_id = (instance_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
     started_utc = utc_now()
-    env_dict = dict(os.environ if env is None else env)
+    env_dict = _scrub_rust_server_env(env)
 
     wake_r: int | None = None
     wake_w: int | None = None
@@ -669,6 +701,7 @@ def run_rust_daemon(
     ready_published = False
     pointer_published = False
     draining_marked = False
+    shutdown_deadline: float | None = None
     published_payload: dict[str, Any] = {}
 
     if threading.current_thread() is threading.main_thread():
@@ -710,27 +743,25 @@ def run_rust_daemon(
             time.sleep(timeout_s)
 
     def _forward_signal(signum: int) -> None:
-        nonlocal draining_marked
-        if (
-            pointer_published
-            and pointer_path is not None
-            and not draining_marked
-            and signum in (signal.SIGTERM, signal.SIGINT)
-        ):
-            draining_marked = True
-            with contextlib.suppress(Exception):
-                _write_rust_pointer_metadata(
-                    work_root_path,
-                    pointer_path,
-                    {**published_payload, "state": "draining"},
-                    only_if_owner=True,
-                )
+        nonlocal draining_marked, shutdown_deadline
+        if signum in (signal.SIGTERM, signal.SIGINT):
+            if pointer_published and pointer_path is not None and not draining_marked:
+                draining_marked = True
+                with contextlib.suppress(Exception):
+                    _write_rust_pointer_metadata(
+                        work_root_path,
+                        pointer_path,
+                        {**published_payload, "state": "draining"},
+                        only_if_owner=True,
+                    )
+            if shutdown_deadline is None:
+                shutdown_deadline = time.monotonic() + shutdown_grace_s
         if proc is not None and proc.poll() is None:
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.send_signal(signum)
 
     try:
-        proc = subprocess.Popen(argv_list, env=env_dict)
+        proc = subprocess.Popen(argv_list, env=env_dict, start_new_session=True)
         client = CompileServerClient(
             socket_path=client_socket,
             url=client_url,
@@ -823,13 +854,45 @@ def run_rust_daemon(
                 )
                 pointer_published = True
 
-        # 3. Supervise child process until exit, forwarding any signals cleanly.
+        # 3. Supervise child process until exit, forwarding signals with bounded grace
+        #    and polling /v1/health so /v1/admin/drain transitions pointer_file promptly.
+        next_drain_poll = time.monotonic() + drain_poll_interval_s
         while proc.poll() is None:
             for sig in _drain_signals():
                 _forward_signal(sig)
             if proc.poll() is not None:
                 break
-            _wait_slice(0.05)
+
+            now = time.monotonic()
+            if shutdown_deadline is not None and now >= shutdown_deadline:
+                _terminate_child_safely(proc, grace_s=min(0.05, shutdown_grace_s))
+                break
+
+            if (
+                pointer_published
+                and pointer_path is not None
+                and not draining_marked
+                and now >= next_drain_poll
+            ):
+                next_drain_poll = now + drain_poll_interval_s
+                with contextlib.suppress(
+                    OSError, http.client.HTTPException, ClientApiError, ValueError
+                ):
+                    resp = client.health()
+                    if isinstance(resp, Mapping) and resp.get("state") == "draining":
+                        draining_marked = True
+                        with contextlib.suppress(Exception):
+                            _write_rust_pointer_metadata(
+                                work_root_path,
+                                pointer_path,
+                                {**published_payload, "state": "draining"},
+                                only_if_owner=True,
+                            )
+
+            wait_s = 0.05
+            if shutdown_deadline is not None:
+                wait_s = min(wait_s, max(0.0, shutdown_deadline - time.monotonic()))
+            _wait_slice(wait_s)
 
         return _normalize_exit_code(proc.wait())
     finally:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -17,12 +20,14 @@ from pathlib import Path
 from unittest import mock
 
 from lean_klone.cli import main as cli_main
+from lean_klone.client import ClientApiError, CompileServerClient
 from lean_klone.config import load_config
 from lean_klone.proxy import PointerTarget
 from lean_klone.rust_backend import (
     DEFAULT_BACKEND,
     ENV_BACKEND,
     ENV_RUST_BIN,
+    SCRUBBED_SERVER_ENV_VARS,
     build_rust_serve_argv,
     exec_rust_daemon,
     resolve_backend,
@@ -31,6 +36,7 @@ from lean_klone.rust_backend import (
 )
 from lean_klone.slurm import render_job_script
 from lean_klone.validation import ValidationError
+from lean_klone.work_client import WorkClient, WorkContext
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -311,7 +317,46 @@ class RustServeArgvTranslationTests(unittest.TestCase):
                 layers=("missing-equals",),
             )
 
-    def test_exec_rust_daemon_invokes_launcher(self) -> None:
+    def test_explicit_zero_ttls_and_duplicate_project_rejection(self) -> None:
+        # P2-1: Explicit 0 / 0.0 TTLs must be forwarded to lean-server serve (not silently dropped).
+        argv = build_rust_serve_argv(
+            "/opt/bin/lean-server",
+            work_root="/tmp/w",
+            socket_path="/tmp/w/api.sock",
+            lsp_idle_ttl=0,
+            file_idle_ttl=0.0,
+            workspace_ttl=0,
+        )
+        self.assertEqual(argv[argv.index("--lsp-idle-ttl") + 1], "0")
+        self.assertEqual(argv[argv.index("--file-idle-ttl") + 1], "0.0")
+        self.assertEqual(argv[argv.index("--workspace-ttl") + 1], "0")
+
+        # Negative TTLs are still rejected.
+        for kw in ({"lsp_idle_ttl": -1.0}, {"file_idle_ttl": -0.5}, {"workspace_ttl": -10}):
+            with self.assertRaises(ValidationError):
+                build_rust_serve_argv("/opt/bin/lean-server", work_root="/tmp/w", socket_path="/tmp/w/api.sock", **kw)
+
+        # P2-1: Duplicate project/layer names across layers or base_layers + layers must raise ValidationError.
+        with self.assertRaises(ValidationError) as dup_layers:
+            build_rust_serve_argv(
+                "/opt/bin/lean-server",
+                work_root="/tmp/w",
+                socket_path="/tmp/w/api.sock",
+                layers=("mathlib:v4.36.0=/layers/m36", "mathlib:v4.37.0=/layers/m37"),
+            )
+        self.assertIn("duplicate project/layer name 'mathlib'", str(dup_layers.exception))
+
+        with self.assertRaises(ValidationError) as dup_cross:
+            build_rust_serve_argv(
+                "/opt/bin/lean-server",
+                work_root="/tmp/w",
+                socket_path="/tmp/w/api.sock",
+                base_layers=("mathlib=/layers/base",),
+                layers=("mathlib:v4.36.0=/layers/extra",),
+            )
+        self.assertIn("duplicate project/layer name 'mathlib'", str(dup_cross.exception))
+
+    def test_exec_rust_daemon_invokes_launcher_and_scrubs_server_env(self) -> None:
         captured: dict[str, object] = {}
 
         def fake_exec(exe: str, argv: list[str], env: dict[str, str]) -> int:
@@ -320,11 +365,24 @@ class RustServeArgvTranslationTests(unittest.TestCase):
             captured["env"] = env
             return 0
 
-        rc = exec_rust_daemon(["/opt/lean-server", "serve", "--work-root", "/tmp/w"], env={"FOO": "bar"}, exec_fn=fake_exec)
+        dirty_env = {
+            "FOO": "bar",
+            "LEAN_SERVER_URL": "http://127.0.0.1:9999",
+            "LEAN_SERVER_SOCKET": "/tmp/leaked.sock",
+            "LEAN_SERVER_TOKEN": "leaked-secret",
+            "LEAN_SERVER_TOKEN_FILE": "/tmp/leaked.tok",
+        }
+        rc = exec_rust_daemon(
+            ["/opt/lean-server", "serve", "--work-root", "/tmp/w"],
+            env=dirty_env,
+            exec_fn=fake_exec,
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(captured["exe"], "/opt/lean-server")
         self.assertEqual(captured["argv"], ["/opt/lean-server", "serve", "--work-root", "/tmp/w"])
         self.assertEqual(captured["env"], {"FOO": "bar"})
+        for key in SCRUBBED_SERVER_ENV_VARS:
+            self.assertNotIn(key, captured["env"])
 
 
 class SlurmRustBackendRenderTests(unittest.TestCase):
@@ -786,6 +844,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "state": self.server.health_state,
                     "host": "mock-node-01",
                     "cpus": 8,
                     "toolchains": ["v4.36.0"],
@@ -802,6 +861,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     ],
                 },
             )
+            return
+        self._send(404, {"ok": False, "error": {"code": "not_found", "message": self.path}})
+
+    def do_POST(self):
+        clen = int(self.headers.get("Content-Length", "0") or "0")
+        if clen > 0:
+            self.rfile.read(clen)
+        if self.path == "/v1/admin/drain":
+            self.server.health_state = "draining"
+            self._send(200, {"ok": True, "state": "draining"})
             return
         self._send(404, {"ok": False, "error": {"code": "not_found", "message": self.path}})
 
@@ -823,8 +892,29 @@ def main():
     p.add_argument("--require-token")
     p.add_argument("--pointer-observe")
     p.add_argument("--draining-log")
-    p.add_argument("--sigterm-mode", choices=("clean", "default"), default="clean")
+    p.add_argument("--sigterm-count-log")
+    p.add_argument("--env-dump")
+    p.add_argument("--sigterm-mode", choices=("clean", "default", "ignore"), default="clean")
     args = p.parse_args()
+
+    if args.env_dump:
+        info = {
+            "pid": os.getpid(),
+            "pgid": os.getpgid(0),
+            "sid": os.getsid(0),
+            "env": {
+                k: os.environ.get(k)
+                for k in (
+                    "LEAN_SERVER_URL",
+                    "LEAN_SERVER_SOCKET",
+                    "LEAN_SERVER_TOKEN",
+                    "LEAN_SERVER_TOKEN_FILE",
+                    "KEEP_SENTINEL",
+                )
+                if k in os.environ
+            },
+        }
+        pathlib.Path(args.env_dump).write_text(json.dumps(info), encoding="utf-8")
 
     if args.socket:
         sp = pathlib.Path(args.socket)
@@ -835,9 +925,14 @@ def main():
     else:
         srv = _TcpSrv((args.host or "127.0.0.1", args.port), _Handler)
     srv.require_token = args.require_token
+    srv.health_state = "ready"
+    sigterm_count = [0]
 
     if args.sigterm_mode == "clean":
         def _on_term(_signum, _frame):
+            sigterm_count[0] += 1
+            if args.sigterm_count_log:
+                pathlib.Path(args.sigterm_count_log).write_text(str(sigterm_count[0]), encoding="utf-8")
             if args.pointer_observe and args.draining_log:
                 try:
                     data = json.loads(pathlib.Path(args.pointer_observe).read_text(encoding="utf-8"))
@@ -848,6 +943,8 @@ def main():
             threading.Thread(target=srv.shutdown, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _on_term)
+    elif args.sigterm_mode == "ignore":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
     try:
         srv.serve_forever(poll_interval=0.02)
@@ -881,8 +978,11 @@ rc = run_rust_daemon(
     mem_gb=cfg.get("mem_gb"),
     toolchains=cfg.get("toolchains", ()),
     layers=cfg.get("layers", ()),
+    env=cfg.get("env"),
     startup_timeout_s=cfg.get("startup_timeout_s", 10.0),
     health_poll_interval_s=cfg.get("health_poll_interval_s", 0.02),
+    shutdown_grace_s=cfg.get("shutdown_grace_s", 25.0),
+    drain_poll_interval_s=cfg.get("drain_poll_interval_s", 1.0),
     instance_id=cfg.get("instance_id"),
 )
 sys.exit(rc)
@@ -905,19 +1005,29 @@ def _free_tcp_port() -> int:
 
 
 class RustDaemonSupervisorTests(unittest.TestCase):
-    def _spawn_supervisor(self, root: Path, cfg: dict[str, object]) -> subprocess.Popen[str]:
+    def _spawn_supervisor(
+        self,
+        root: Path,
+        cfg: dict[str, object],
+        *,
+        extra_env: dict[str, str] | None = None,
+        start_new_session: bool = False,
+    ) -> subprocess.Popen[str]:
         driver = root / "supervisor_driver.py"
         if not driver.exists():
             driver.write_text(SUPERVISOR_DRIVER_SCRIPT, encoding="utf-8")
         cfg_path = root / f"cfg-{time.monotonic_ns()}.json"
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+        if extra_env:
+            env.update(extra_env)
         return subprocess.Popen(
             [sys.executable, str(driver), str(cfg_path)],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=start_new_session,
         )
 
     def test_run_rust_daemon_unix_socket_ready_pointer_draining_and_stopped(self) -> None:
@@ -1110,8 +1220,8 @@ class RustDaemonSupervisorTests(unittest.TestCase):
             token_file.write_text("super-secret-token\n", encoding="utf-8")
             os.chmod(token_file, 0o600)
             ready_file = root / "runs" / "tcp.ready.json"
-            pointer_file = root / "runs" / "tcp.pointer.json"
 
+            # P1-4: TCP --ready-file without --pointer-file remains allowed.
             sup = self._spawn_supervisor(
                 root,
                 {
@@ -1132,31 +1242,430 @@ class RustDaemonSupervisorTests(unittest.TestCase):
                     "port": port,
                     "token_file": str(token_file),
                     "ready_file": str(ready_file),
-                    "pointer_file": str(pointer_file),
                     "job_id": "job-tcp",
                 },
             )
             try:
                 self.assertTrue(
-                    _wait_for(lambda: ready_file.is_file() and pointer_file.is_file(), timeout_s=5.0),
-                    f"TCP ready/pointer not published; poll={sup.poll()}",
+                    _wait_for(ready_file.is_file, timeout_s=5.0),
+                    f"TCP ready file not published; poll={sup.poll()}",
                 )
                 ready_raw = ready_file.read_text(encoding="utf-8")
-                pointer_raw = pointer_file.read_text(encoding="utf-8")
                 self.assertNotIn("super-secret-token", ready_raw)
-                self.assertNotIn("super-secret-token", pointer_raw)
                 self.assertEqual(stat.S_IMODE(ready_file.stat().st_mode), 0o600)
 
-                # Unhandled SIGTERM in child -> return code 128 + 15 = 143 and pointer state="stopped".
+                # Unhandled SIGTERM in child -> return code 128 + 15 = 143 and ready_file removed.
                 sup.terminate()
                 out, err = sup.communicate(timeout=5.0)
                 self.assertEqual(sup.returncode, 143, f"stdout={out!r} stderr={err!r}")
-                final_pointer = json.loads(pointer_file.read_text(encoding="utf-8"))
-                self.assertEqual(final_pointer["state"], "stopped")
+                self.assertFalse(ready_file.exists())
             finally:
                 if sup.poll() is None:
                     sup.kill()
                     sup.wait(timeout=2.0)
+
+    def test_run_rust_daemon_rejects_tcp_pointer_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pointer_file = root / "runs" / "tcp.pointer.json"
+            with self.assertRaises(ValidationError) as ctx:
+                run_rust_daemon(
+                    [sys.executable, "-c", "pass"],
+                    work_root=root / "work",
+                    host="127.0.0.1",
+                    port=8765,
+                    pointer_file=pointer_file,
+                )
+            self.assertIn("--pointer-file requires --socket PATH", str(ctx.exception))
+
+            rust_bin = _make_exec(root / "bin" / "lean-server")
+            with mock.patch("lean_klone.cli.require_compute_node"):
+                rc, _, err = _run_cli(
+                    [
+                        "serve",
+                        "--backend",
+                        "rust",
+                        "--rust-bin",
+                        str(rust_bin),
+                        "--work-root",
+                        str(root / "work"),
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        "8765",
+                        "--pointer-file",
+                        str(pointer_file),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("--pointer-file requires --socket PATH", err)
+
+    def test_run_rust_daemon_scrubs_server_env_and_isolates_child_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            sock = root / "work" / "api.sock"
+            pointer_file = root / "runs" / "active.json"
+            env_dump = root / "child_env.json"
+            draining_log = root / "draining.txt"
+            sigterm_count_log = root / "sigterm_count.txt"
+
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [
+                        sys.executable,
+                        str(mock_srv),
+                        "--socket",
+                        str(sock),
+                        "--env-dump",
+                        str(env_dump),
+                        "--pointer-observe",
+                        str(pointer_file),
+                        "--draining-log",
+                        str(draining_log),
+                        "--sigterm-count-log",
+                        str(sigterm_count_log),
+                        "--sigterm-mode",
+                        "clean",
+                    ],
+                    "work_root": str(root / "work"),
+                    "socket_path": str(sock),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-env-sess",
+                },
+                extra_env={
+                    "LEAN_SERVER_URL": "http://127.0.0.1:9999",
+                    "LEAN_SERVER_SOCKET": "/tmp/leaked.sock",
+                    "LEAN_SERVER_TOKEN": "leaked-tok",
+                    "LEAN_SERVER_TOKEN_FILE": "/tmp/leaked.tok",
+                    "KEEP_SENTINEL": "present",
+                },
+                start_new_session=True,
+            )
+            try:
+                self.assertTrue(
+                    _wait_for(lambda: pointer_file.is_file() and env_dump.is_file(), timeout_s=5.0),
+                    f"child did not publish pointer/env dump; poll={sup.poll()}",
+                )
+                child_info = json.loads(env_dump.read_text(encoding="utf-8"))
+                # P1-1: LEAN_SERVER_* vars must never leak into spawned child.
+                self.assertEqual(child_info["env"], {"KEEP_SENTINEL": "present"})
+                # P1-3: Child runs in its own session / process group (start_new_session=True).
+                self.assertEqual(child_info["sid"], child_info["pid"])
+                self.assertEqual(child_info["pgid"], child_info["pid"])
+                self.assertNotEqual(child_info["pgid"], os.getpgid(sup.pid))
+
+                # Process-group SIGTERM hits supervisor first -> draining -> forwarded once to child.
+                os.killpg(os.getpgid(sup.pid), signal.SIGTERM)
+                out, err = sup.communicate(timeout=5.0)
+                self.assertEqual(sup.returncode, 0, f"stdout={out!r} stderr={err!r}")
+                self.assertEqual(draining_log.read_text(encoding="utf-8"), "draining")
+                self.assertEqual(sigterm_count_log.read_text(encoding="utf-8"), "1")
+                self.assertEqual(json.loads(pointer_file.read_text(encoding="utf-8"))["state"], "stopped")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
+
+    def test_run_rust_daemon_shutdown_grace_escalates_to_sigkill_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            sock = root / "work" / "api.sock"
+            ready_file = root / "runs" / "stuck.ready.json"
+            pointer_file = root / "runs" / "stuck.pointer.json"
+
+            # Steady-state child ignores SIGTERM -> supervisor must escalate to SIGKILL after shutdown_grace_s.
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [
+                        sys.executable,
+                        str(mock_srv),
+                        "--socket",
+                        str(sock),
+                        "--sigterm-mode",
+                        "ignore",
+                    ],
+                    "work_root": str(root / "work"),
+                    "socket_path": str(sock),
+                    "ready_file": str(ready_file),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-stuck",
+                    "shutdown_grace_s": 0.25,
+                },
+            )
+            try:
+                self.assertTrue(
+                    _wait_for(lambda: ready_file.is_file() and pointer_file.is_file(), timeout_s=5.0),
+                    f"ready/pointer not published; poll={sup.poll()}",
+                )
+                t0 = time.monotonic()
+                sup.terminate()
+                out, err = sup.communicate(timeout=4.0)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(sup.returncode, 137, f"stdout={out!r} stderr={err!r}")
+                self.assertLess(elapsed, 3.0)
+                self.assertFalse(ready_file.exists())
+                self.assertEqual(json.loads(pointer_file.read_text(encoding="utf-8"))["state"], "stopped")
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
+
+            # Startup-phase child ignores SIGTERM -> supervisor also escalates after shutdown_grace_s.
+            sock2 = root / "work2" / "api.sock"
+            ready2 = root / "runs" / "startup-stuck.ready.json"
+            pointer2 = root / "runs" / "startup-stuck.pointer.json"
+            started2 = root / "startup_child_started.txt"
+            sup2 = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import pathlib, signal, time; "
+                            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                            f"pathlib.Path({str(started2)!r}).write_text('ok', encoding='utf-8'); "
+                            "time.sleep(60)"
+                        ),
+                    ],
+                    "work_root": str(root / "work2"),
+                    "socket_path": str(sock2),
+                    "ready_file": str(ready2),
+                    "pointer_file": str(pointer2),
+                    "job_id": "job-stuck-startup",
+                    "startup_timeout_s": 10.0,
+                    "shutdown_grace_s": 0.25,
+                },
+            )
+            try:
+                self.assertTrue(_wait_for(started2.is_file, timeout_s=5.0), f"child not started; poll={sup2.poll()}")
+                t0 = time.monotonic()
+                sup2.terminate()
+                out2, err2 = sup2.communicate(timeout=4.0)
+                elapsed2 = time.monotonic() - t0
+                self.assertEqual(sup2.returncode, 137, f"stdout={out2!r} stderr={err2!r}")
+                self.assertLess(elapsed2, 3.0)
+                self.assertFalse(ready2.exists())
+                self.assertFalse(pointer2.exists())
+            finally:
+                if sup2.poll() is None:
+                    sup2.kill()
+                    sup2.wait(timeout=2.0)
+
+    def test_run_rust_daemon_admin_drain_updates_pointer_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mock_srv = root / "mock_rust_srv.py"
+            mock_srv.write_text(MOCK_HEALTH_SERVER_SCRIPT, encoding="utf-8")
+            sock = root / "work" / "api.sock"
+            ready_file = root / "runs" / "drain.ready.json"
+            pointer_file = root / "runs" / "drain.pointer.json"
+
+            sup = self._spawn_supervisor(
+                root,
+                {
+                    "argv": [sys.executable, str(mock_srv), "--socket", str(sock), "--sigterm-mode", "clean"],
+                    "work_root": str(root / "work"),
+                    "socket_path": str(sock),
+                    "ready_file": str(ready_file),
+                    "pointer_file": str(pointer_file),
+                    "job_id": "job-drain",
+                    "drain_poll_interval_s": 0.05,
+                },
+            )
+            try:
+                self.assertTrue(_wait_for(pointer_file.is_file, timeout_s=5.0))
+                self.assertEqual(json.loads(pointer_file.read_text(encoding="utf-8"))["state"], "ready")
+
+                # Trigger POST /v1/admin/drain directly on the daemon (no SIGTERM yet).
+                cli = CompileServerClient(socket_path=sock)
+                drain_resp = cli._request("POST", "/v1/admin/drain", {})
+                self.assertEqual(drain_resp.get("state"), "draining")
+
+                # Supervisor's steady-state health poll must update pointer_file to state="draining".
+                self.assertTrue(
+                    _wait_for(
+                        lambda: json.loads(pointer_file.read_text(encoding="utf-8")).get("state") == "draining",
+                        timeout_s=3.0,
+                    ),
+                    f"pointer_file did not transition to draining: {pointer_file.read_text(encoding='utf-8')}",
+                )
+                self.assertIsNone(sup.poll())
+
+                sup.terminate()
+                out, err = sup.communicate(timeout=5.0)
+                self.assertEqual(sup.returncode, 0, f"stdout={out!r} stderr={err!r}")
+                self.assertEqual(json.loads(pointer_file.read_text(encoding="utf-8"))["state"], "stopped")
+                self.assertFalse(ready_file.exists())
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=2.0)
+
+
+class RustClientCompatibilityTests(unittest.TestCase):
+    def test_sync_handshake_handles_409_missing_blobs_single_shot_and_chunked(self) -> None:
+        raw_a = b"def a : Nat := 1\n"
+        raw_b = b"def b : Nat := 2\n"
+        sha_a = hashlib.sha256(raw_a).hexdigest()
+        sha_b = hashlib.sha256(raw_b).hexdigest()
+        blobs_by_sha = {sha_a: raw_a, sha_b: raw_b}
+
+        # 1. Single-shot path: initial sync raises 409 missing_blobs -> retry includes inline blobs.
+        cli = CompileServerClient(url="http://127.0.0.1:8765")
+        calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def fake_req_single(method: str, path: str, payload=None, *, timeout=None):
+            _ = timeout
+            calls.append((method, path, dict(payload or {})))
+            if len(calls) == 1:
+                raise ClientApiError(
+                    409,
+                    "missing_blobs",
+                    "missing blobs",
+                    details={"need_blobs": [sha_a]},
+                )
+            return {"ok": True, "applied": True, "manifest_sha256": "mf-1"}
+
+        with mock.patch.object(cli, "_request", side_effect=fake_req_single):
+            res = cli.sync_manifest(
+                "ws-rust",
+                toolchain="v4.36.0",
+                base_layer="uwc",
+                manifest={"A.lean": sha_a},
+                blob_lookup=blobs_by_sha.__getitem__,
+                use_delta=False,
+            )
+        self.assertTrue(res["applied"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1][2]["blobs"],
+            {sha_a: base64.b64encode(raw_a).decode("ascii")},
+        )
+
+        # 2. Chunked path (chunk_files=1, 2 blobs): uploads chunks via POST /v1/blobs then retries sync.
+        calls_chunked: list[tuple[str, str, dict[str, object]]] = []
+
+        def fake_req_chunked(method: str, path: str, payload=None, *, timeout=None):
+            _ = timeout
+            calls_chunked.append((method, path, dict(payload or {})))
+            if len(calls_chunked) == 1:
+                raise ClientApiError(
+                    409,
+                    "missing_blobs",
+                    "missing blobs",
+                    details={"need_blobs": [sha_a, sha_b]},
+                )
+            if path == "/v1/blobs":
+                return {"ok": True, "stored": len((payload or {}).get("blobs", {}))}
+            return {"ok": True, "applied": True, "manifest_sha256": "mf-2"}
+
+        with mock.patch.object(cli, "_request", side_effect=fake_req_chunked):
+            res2 = cli.sync_manifest(
+                "ws-rust",
+                toolchain="v4.36.0",
+                base_layer="uwc",
+                manifest={"A.lean": sha_a, "B.lean": sha_b},
+                blob_lookup=blobs_by_sha.__getitem__,
+                chunk_files=1,
+                use_delta=False,
+            )
+        self.assertTrue(res2["applied"])
+        self.assertEqual(
+            [path for _, path, _ in calls_chunked],
+            [
+                "/v1/workspaces/ws-rust/sync",
+                "/v1/blobs",
+                "/v1/blobs",
+                "/v1/workspaces/ws-rust/sync",
+            ],
+        )
+
+        # 3. 409 missing_blobs with empty need_blobs must re-raise rather than retry blindly.
+        with mock.patch.object(
+            cli,
+            "_request",
+            side_effect=ClientApiError(409, "missing_blobs", "empty", details={"need_blobs": []}),
+        ):
+            with self.assertRaises(ClientApiError) as empty_ctx:
+                cli.sync_manifest(
+                    "ws-rust",
+                    toolchain="v4.36.0",
+                    base_layer="uwc",
+                    manifest={"A.lean": sha_a},
+                    blob_lookup=blobs_by_sha.__getitem__,
+                    use_delta=False,
+                )
+        self.assertEqual(empty_ctx.exception.code, "missing_blobs")
+
+    def test_unknown_workspace_triggers_auto_resync_and_idempotent_clean_close(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            proj.mkdir()
+            (proj / "A.lean").write_text("def a := 1\n", encoding="utf-8")
+
+            fake_cli = mock.MagicMock()
+            ctx = WorkContext(
+                project_dir=proj,
+                workspace_id="ws-rust",
+                toolchain="v4.36.0",
+                base_layer="uwc",
+            )
+            wc = WorkClient(fake_cli, ctx, rollover_timeout_s=5.0, max_backoff_s=0.02)
+
+            # 1. WorkClient._call_with_retry auto-resyncs on 404 unknown_workspace (Rust code).
+            check_calls = 0
+
+            def fake_check(_ws, _files, *, timeout_s=120.0):
+                nonlocal check_calls
+                _ = timeout_s
+                check_calls += 1
+                if check_calls == 1:
+                    raise ClientApiError(404, "unknown_workspace", "workspace evicted")
+                return {"ok": True, "results": []}
+
+            fake_cli.check.side_effect = fake_check
+            fake_cli.sync.return_value = {"ok": True, "applied": True}
+
+            res = wc.check(["A.lean"], auto_sync=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(check_calls, 2)
+            fake_cli.sync.assert_called_once()
+
+            # 2. WorkClient.clean() and close() treat 404 unknown_workspace as already_absent.
+            fake_cli.delete_workspace.side_effect = ClientApiError(
+                404, "unknown_workspace", "already gone"
+            )
+            clean_res = wc.clean()
+            self.assertEqual(clean_res, {"ok": True, "deleted": "ws-rust", "already_absent": True})
+            close_res = wc.close()
+            self.assertEqual(close_res, {"ok": True, "deleted": "ws-rust", "already_absent": True})
+
+            # 3. CLI `work clean --workspace` and `work close --workspace` also handle unknown_workspace.
+            with mock.patch("lean_klone.cli_work._make_client", return_value=fake_cli):
+                rc_clean, out_clean, err_clean = _run_cli(
+                    ["work", "clean", "--workspace", "ws-rust", "--json"]
+                )
+                self.assertEqual(rc_clean, 0, err_clean)
+                self.assertEqual(
+                    json.loads(out_clean),
+                    {"ok": True, "deleted": "ws-rust", "already_absent": True},
+                )
+
+                rc_close, out_close, err_close = _run_cli(
+                    ["work", "close", "--workspace", "ws-rust", "--json"]
+                )
+                self.assertEqual(rc_close, 0, err_close)
+                self.assertEqual(
+                    json.loads(out_close),
+                    {"ok": True, "deleted": "ws-rust", "already_absent": True},
+                )
 
 
 if __name__ == "__main__":

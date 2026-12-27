@@ -370,10 +370,18 @@ class CompileServerClient:
         chunk_files: int,
         chunk_bytes: int,
     ) -> dict[str, Any]:
-        first = self._request("POST", f"/v1/workspaces/{workspace_id}/sync", payload)
-        if first.get("applied"):
-            return first
-        need = list(first.get("need_blobs") or ())
+        try:
+            first = self._request("POST", f"/v1/workspaces/{workspace_id}/sync", payload)
+            if first.get("applied"):
+                return first
+            need = list(first.get("need_blobs") or ())
+        except ClientApiError as exc:
+            if exc.status == 409 and exc.code == "missing_blobs":
+                need = list((exc.details or {}).get("need_blobs") or ())
+                if not need:
+                    raise
+            else:
+                raise
 
         # Fast single-shot path for small diffs; bounded chunked `POST /v1/blobs` for large repos.
         chunk_map: dict[str, str] = {}
