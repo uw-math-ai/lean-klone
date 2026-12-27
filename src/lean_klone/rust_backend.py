@@ -203,6 +203,7 @@ def build_rust_serve_argv(
     lsp_threads: int | None = None,
     lsp_max_memory_mb: int | None = None,
     lsp_max_heartbeats: int | None = None,
+    lsp_dependency_build_mode: str | None = None,
     max_session_mem_mb: int | None = None,
     mem_gb: int | None = None,
     max_lsp_session_mem_pct: int | None = None,
@@ -303,6 +304,14 @@ def build_rust_serve_argv(
             validate_positive_int(val, label)
             argv += [flag, str(val)]
 
+    if lsp_dependency_build_mode is not None:
+        dep_mode = lsp_dependency_build_mode.strip().lower()
+        if dep_mode not in ("never", "once", "always"):
+            raise ValidationError(
+                f"--lsp-dependency-build-mode must be one of never, once, always; got {lsp_dependency_build_mode!r}"
+            )
+        argv += ["--lsp-dependency-build-mode", dep_mode]
+
     eff_session_mem_mb = max_session_mem_mb
     if eff_session_mem_mb is not None:
         validate_positive_int(eff_session_mem_mb, "max_session_mem_mb")
@@ -392,6 +401,7 @@ def build_rust_serve_argv_from_namespace(
         lsp_threads=getattr(args, "lsp_threads_per_session", None),
         lsp_max_memory_mb=getattr(args, "lsp_max_memory_mb", None),
         lsp_max_heartbeats=getattr(args, "lsp_max_heartbeats", None),
+        lsp_dependency_build_mode=getattr(args, "lsp_dependency_build_mode", None),
         max_session_mem_mb=getattr(args, "max_session_mem_mb", None),
         mem_gb=getattr(args, "mem_gb", None),
         max_lsp_session_mem_pct=getattr(args, "max_lsp_session_mem_pct", None),
